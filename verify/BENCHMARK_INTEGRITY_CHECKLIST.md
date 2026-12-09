@@ -2,13 +2,10 @@
 
 **Scope:** Benchmark & Verification Integrity Audit  
 **Suite Paths:**
-- Correctness, Soundness, Isolation & Resilience Verifier: `/Users/paws/personal/af_dataset/lean_server_opt/verify/verify_suite.py`
-- Automated Benchmark & Graph Integrity Auditor: `/Users/paws/personal/af_dataset/lean_server_opt/verify/audit_benchmark.py`
+- Correctness, Soundness, Isolation & Resilience Verifier: `verify/verify_suite.py`
+- Automated Benchmark & Graph Integrity Auditor: `verify/audit_benchmark.py`
 
-**Target VM:** `instance-20261201-052044` (`asia-south1-c`, project `mathbench`)  
-- **Hardware:** AMD EPYC 9B45 (Zen 5), 48 physical cores / 96 vCPUs, 1 NUMA node, 365.9 GiB RAM (0 B swap), 1.5 TB NVMe SSD  
-- **Toolchain:** Lean 4 & Mathlib `v4.34.0-rc1`  
-- **Protected VM Services (DO NOT TOUCH):** `:8091` (`~/researchAF/server.py`), `:443` (`caddy`), and existing user directories (`~/arxivmeta`, `~/mathressumm`, `~/researchAF`, `~/venv`, `~/zbmath`).
+**Reference Hardware:** AMD EPYC 9B45 (Zen 5), 48 physical cores / 96 vCPUs, 1 NUMA node, 365.9 GiB RAM (0 B swap), 1.5 TB NVMe SSD, Lean 4 & Mathlib `v4.34.0-rc1`.
 
 ---
 
@@ -78,10 +75,10 @@ python3 audit_benchmark.py \
 ```
 
 ### Mandatory Benchmark Honesty Checks
-- [ ] **2.1 Localhost Execution Only:** Benchmarks execute directly on `instance-20261201-052044` targeting `http://127.0.0.1:8000` (zero WAN/SSH tunnel latency jitter).
-- [ ] **2.2 Quiescent VM Pre-Flight:**
+- [ ] **2.1 Localhost Execution Only:** Benchmarks execute directly on the target host targeting `http://127.0.0.1:8000` (zero WAN/SSH tunnel latency jitter).
+- [ ] **2.2 Quiescent Host Pre-Flight:**
   - No background `lake build`, `git`, `apt`, or competing benchmark/verification load running during timed phases (`preflight_cpu_busy_pct <= 15%`, ideally `< 3%`).
-  - Protected user services (`:8091`, `:443`) undisturbed.
+  - Co-tenant services on the host undisturbed.
   - CommitLimit / memory pressure monitored (`0 B` swap on VM with `vm.overcommit_memory=0`).
 - [ ] **2.3 True Uncached Elaboration Measurement:**
   - Every uncached proof uses a unique per-run `run_nonce` + `idx` theorem identifier AND sends `X-Bypass-Cache: 1` (plus schema cache-bypass flag once caching is added).

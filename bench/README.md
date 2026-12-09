@@ -11,8 +11,7 @@ Rigorous, reproducible benchmark suite, Linux `/proc` telemetry collector, exper
 | `telemetry.py` | Linux `/proc` telemetry sampler (host CPU %, RAM, swap, KSM, per-worker RSS & PSS via `/proc/<pid>/smaps_rollup`, worker count, zombie REPL detection). |
 | `ledger.py` | Canonical `results.jsonl` schema manager, deterministic `results.csv` exporter, integrity auditor, and Markdown progression summary table. |
 | `run_bench.py` | Main CLI runner (run directly on VM over `http://127.0.0.1:<port>` to eliminate WAN/SSH jitter). Includes `--validate-corpus` and `--dry-run-mock`. |
-| `plot_results.py` | Generates 5 high-DPI (300 DPI) progression charts in `../graphs/`. |
-| `remote_bench.sh` | Syncs harness scripts to GCP VM `instance-20261201-052044`, runs over localhost, pulls back the step record, updates `results.jsonl` + `results.csv`, and regenerates all charts. |
+| `plot_results.py` | Generates 5 high-DPI (300 DPI) progression charts in `../assets/graphs/`. |
 
 ## Benchmark Integrity Guarantees
 
@@ -28,18 +27,19 @@ Rigorous, reproducible benchmark suite, Linux `/proc` telemetry collector, exper
 # Local end-to-end dry run (in-process mock server, no GCP VM access):
 python3 run_bench.py --dry-run-mock --step-id dryrun_0 --label "Mock Dry Run" --profile smoke --include-cached --no-ledger-write
 
-# Validate all Mathlib templates on the VM before Step 0:
-./remote_bench.sh --validate-corpus --url http://127.0.0.1:8000
+# Validate all Mathlib templates locally against a running server:
+python3 run_bench.py --validate-corpus --url http://127.0.0.1:8000
 
-# Run a tracked optimization step on the VM and regenerate graphs:
-./remote_bench.sh \
+# Run a tracked optimization step on localhost:
+python3 run_bench.py \
   --url http://127.0.0.1:8000 \
-  --step-id step00_baseline \
+  --step-id step0_baseline \
   --label "Step 0: Baseline Kimina" \
   --category baseline \
   --git-sha-or-config "kimina-main default" \
-  --profile standard
+  --profile standard \
+  --include-cached
 
 # Regenerate charts locally from results.jsonl:
-.venv/bin/python plot_results.py --input results.jsonl --output-dir ../graphs
+python3 plot_results.py --input results.jsonl --output-dir ../assets/graphs
 ```

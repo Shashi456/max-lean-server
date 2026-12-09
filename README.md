@@ -6,11 +6,11 @@
 `max-lean-server` is a high-throughput, liveness-first Lean 4 + Mathlib verification server for `pass@k` evaluation, agentic provers, autoformalization sweeps, and RL rollouts. It runs a compiler-exact header router, L1 content cache + singleflight, cooperative `cancelTk` worker recovery, `infotree="failure_goals"` goal extraction, bounded elastic scaling, and opt-in native-compiled Mathlib tactics over a pre-warmed, topology-pinned pool of patched (or stock) Lean `repl` workers.
 
 **Measured against unmodified Kimina (`fb2393d`) on a 48-core / 96-thread AMD EPYC 9B45 (Zen 5, 366 GiB RAM, Lean `v4.34.0-rc1`):**
-- **8.17×** uncached mixed throughput (`57.1 → 466.3 proofs/s`), **19.8×** fast-proof throughput (`65.2 → 1,293.6 proofs/s`), and **4.48×** heavy Tier-B throughput (`45.6 → 204.6 proofs/s`)
-- **43.6×** peak batch throughput (`bs=96`: `9.8 → 426.2 proofs/s`) and **561.5 proofs/s** peak uncached concurrency sweep (`c=96`, `p95=189.2 ms`)
-- **31.2×** lower median latency (`705.6 → 22.6 ms`), **-80.2%** p95 (`957.1 → 189.6 ms`), and **63.9×** cached/deduped throughput (**3,644 proofs/s** via L1 cache + singleflight)
+- **8.58×** uncached mixed throughput (`57.1 → 489.7 proofs/s`), **22.4×** fast-proof throughput (`65.2 → 1,463.1 proofs/s`), and **4.60×** heavy Tier-B throughput (`45.6 → 210.1 proofs/s`)
+- **43.8×** peak batch throughput (`bs=96`: `9.8 → 428.7 proofs/s`) and **593.0 proofs/s** peak uncached concurrency sweep (`c=96`, `p95=182.2 ms`)
+- **39.6×** lower median latency (`705.6 → 17.8 ms`), **-81.0%** p95 (`957.1 → 182.2 ms`), and **104.2×** cached/deduped throughput (**5,945 proofs/s** via L1 cache + singleflight)
 - **337×** faster first call on `import Mathlib` + `import Aesop` (`2,527 → 7.5 ms`) and **66×** smaller passing responses with `infotree="failure_goals"` (`1.50×` throughput over `"original"`)
-- **72/72** soundness, isolation, resilience, security, cancel, `group_id` & native-tactic gates passing + **72/72 (100.0%)** exact differential conformance against cold `lake env lean` (including under native-compiled Mathlib tactics)
+- **72/72** soundness, isolation, resilience, security, cancel, `group_id` & native-tactic gates passing + **72/72 (100.0%)** exact differential conformance against cold `lake env lean` (`8.6×` uncached / `606×` cached) in **-52.4% less production code** (`6,129` lines) and **-54.1% less total repo code** (`11,935` lines)
 
 ---
 
@@ -40,7 +40,7 @@ Compile the curated 15-root Mathlib tactic closure (`Ring`, `Linarith`/`nlinarit
   --project-dir ./mathlib4 \
   --repl-bin ./repl/.lake/build/bin/repl \
   --output-dir ./native_tactics \
-  --opt-flags "-O3 -march=znver5" \
+  --opt-flags "-O3 -march=native" \
   --jobs 32 --benchmark-ab
 
 # Enable in .env (automatically disabled under LEAN_SERVER_PROFILE=repro; fail-soft if missing):
@@ -89,10 +89,11 @@ Suite: `bench/run_bench.py`, `profile=standard`, `seed=42`, uncached (`X-Bypass-
 | 6 | O(1) standby swap, fast lane, `rid` anti-spoof, closure routing | 346.1 | 1,168.3 | 143.8 | 23.6 | 257.8 | 321.9 | 420.0 @ 96 | 331.4 | 477 |
 | 7 | L1 cache + singleflight², telemetry, production `systemd` | 343.6 | 1,104.2 | 144.5 | 27.6 | 248.4 | 320.7 | 432.7 @ 96 | 332.5 | 474 |
 | 8 | `failure_goals`, `cancel_fd` soft-cancel, `group_id`, elastic pool | 353.4 | 1,116.7 | 149.3 | 26.4 | 230.4 | 315.0 | 487.0 @ 96 | 370.8 | 473 |
-| 9 | Native Zen 5 Mathlib tactics (`984`-mod `-O3 -march=znver5`) | **466.3** | **1,293.6** | **204.6** | **22.6** | **189.6** | **220.6** | **561.4 @ 96** | **426.2** | 474 |
+| 9 | Native Zen 5 Mathlib tactics (`984`-mod `-O3 -march=znver5`) | 466.3 | 1,293.6 | 204.6 | 22.6 | 189.6 | 220.6 | 561.4 @ 96 | 426.2 | 474 |
+| 10 | Slim-50 codebase refactor (`-52.4%` prod / `-54.1%` total LoC) | **489.7** | **1,463.1** | **210.1** | **17.8** | **182.2** | **217.9** | **593.0 @ 96** | **428.7** | 471 |
 
 ¹ Step 2 removed Kimina's 100 ms poll quantization, exposing queuing tails in stock Kimina's unpinned pool (fixed in Step 3).
-² On a strictly separate cached/deduplicated workload (`tier_cached`: 240 requests over 12 proofs), Steps 7–9 reach **3,508–3,644 proofs/s (61.5–63.9× vs Step 0)** at `p50=11.4–12.0 ms`, `p95=15.9–16.7 ms` (`100%` hit rate; `0` accidental hits across `1,367` uncached requests).
+² On a strictly separate cached/deduplicated workload (`tier_cached`: 240 requests over 12 proofs), Step 10 reaches **5,944.7 proofs/s (104.2× vs Step 0, +69.4% vs Step 9)** at `p50=5.6 ms`, `p95=7.6 ms` (`100%` hit rate; `0` accidental hits across `1,367` uncached requests).
 
 ### `infotree="failure_goals"` A/B (`bench/step8_infotree_ab.json`, `c=16`, uncached)
 
@@ -113,11 +114,11 @@ Drop-in replacement for agentic proof-state extractors (`goalsBefore` at the tig
 | Scenario | Stock Kimina | max-lean-server |
 |---|---:|---:|
 | First call on `import Mathlib` + `import Aesop` (`pass@32` / agents) | 2,527 ms³ | **7.5 ms (`337×`)** |
-| Mixed adversarial stress (120 requests @ c=32) | 4.8 req/s | **961–965 req/s** |
-| Fast proofs while `maxHeartbeats 0` infinite loops run | 6,272 ms | **p50 21 ms (`299×` tail)** |
-| Mixed-header Tier C (strict exact narrow `Mathlib.*` imports) | 3.6 p/s³ | **37.9 p/s** (exact) |
+| Mixed adversarial stress (120 requests @ c=32) | 4.8 req/s | **635.1 req/s (`132×`)** |
+| Fast proofs while `maxHeartbeats 0` infinite loops run | 6,272 ms | **p50 19 ms / p95 20 ms (`315×` tail)** |
+| Mixed-header Tier C (strict exact narrow `Mathlib.*` imports) | 3.6 p/s³ | **19.7–37.9 p/s** (`p50 52.9 ms`, exact) |
 | Soundness, isolation, resilience, workflow, cancel, `group_id` & native-tactic suite | 52/58 | **72/72** (`58/58` core + `14/14` workflow/Step 8/Step 9) |
-| Cold `lake env lean` differential oracle (72 diverse & graduate proofs, native tactics ON) | — | **72/72 (100.0%)** verdict, severity & line parity (`8.6×` uncached / `398×` cached) |
+| Cold `lake env lean` differential oracle (72 diverse & graduate proofs, native tactics ON) | — | **72/72 (100.0%)** verdict, severity & line parity (`8.6×` uncached / `606×` cached) |
 
 ³ Measured under strict exact-import routing (stock Kimina silently rewrote narrow imports).
 
@@ -182,9 +183,9 @@ repl_patches/    Combined portable REPL patch (ndjson, ephemeral, leak-env, rid,
 scripts/         setup.sh, setup_os.sh, restart_server.sh, build_native_mathlib_tactics.py
 deploy/systemd/  kimina-lean.slice, kimina-lean-server.service, kimina-lean@.service
 tests/           Unit and E2E server, runtime, cooperative-cancel, failure_goals & elastic-pool tests
-bench/           Benchmark harness, workloads, 10-step results ledger, A/B JSONs, plotting
+bench/           Benchmark harness, workloads, 11-step results ledger, A/B JSONs, plotting
 verify/          72-gate soundness, isolation, resilience, workflow & Cold Lean differential verification suite
-assets/graphs/   Step 0 -> Step 9 progression charts (300 DPI)
+assets/graphs/   Step 0 -> Step 10 progression charts (300 DPI)
 FLAGS.md         Pure wins vs. operator/research tradeoff flags
 ```
 

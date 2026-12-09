@@ -1584,7 +1584,7 @@ def run_self_tests() -> int:
                     "schema": "leanpool.health/1", "status": "ok", "state": "ready", "pool_ready": True, "wave2_settled": True,
                     "fingerprint": mock_fp, "pins": {"fingerprint": mock_fp,
                         "repl": {"native_tactics_sha": "abcdef0123456789abcdef01"}},
-                    "lean_version": "v4.34.0-rc1", "mathlib_rev": "de5ce8a", "project_dir": "/home/paws/kimina-lean-server/mathlib4", "verifier_version": "2.0.0-opt",
+                    "lean_version": "v4.34.0-rc1", "mathlib_rev": "de5ce8a", "project_dir": "/srv/max-lean-server/mathlib4", "verifier_version": "2.0.0-opt",
                     "capabilities": {"ndjson": True, "ephemeral": True, "failure_goals_native": True, "cancel_fd": True,
                         "group_cancel": True, "native_tactics": True,
                         "infotree": ["full", "tactics", "original", "substantive", "failure_goals"]},

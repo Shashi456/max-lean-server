@@ -478,8 +478,8 @@ def run_self_tests() -> int:
 def main(argv: Optional[list[str]] = None) -> int:
     p = argparse.ArgumentParser(description="Cold `lake env lean` Differential Conformance Gate")
     p.add_argument("--base-url", default=os.environ.get("KIMINA_URL", "http://127.0.0.1:8000"))
-    p.add_argument("--project-dir", type=Path, default=Path("/home/paws/kimina-lean-server/mathlib4"))
-    p.add_argument("--lake-bin", default="/home/paws/.elan/bin/lake")
+    p.add_argument("--project-dir", type=Path, default=Path("./mathlib4"))
+    p.add_argument("--lake-bin", default=str(Path.home() / ".elan/bin/lake"))
     p.add_argument("--server-concurrency", type=int, default=24)
     p.add_argument("--oracle-concurrency", type=int, default=24)
     p.add_argument("--output", type=Path, default=None)
