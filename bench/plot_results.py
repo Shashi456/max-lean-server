@@ -626,7 +626,7 @@ def plot_04_concurrency_scaling(records: Sequence[Dict[str, Any]], out_path: Pat
     _despine(ax_l)
     _despine(ax_r)
 
-    palette = ["#475569", "#2563EB", "#0D9488", "#EA580C", "#059669"]
+    palette = ["#475569", "#2563EB", "#7C3AED", "#EA580C", "#059669"]
     markers = ["o", "s", "^", "D", "P"]
 
     if not milestones:
@@ -706,6 +706,7 @@ def plot_04_concurrency_scaling(records: Sequence[Dict[str, Any]], out_path: Pat
 
         if all_p95 and max(all_p95) / max(min(all_p95), 1e-3) > 10.0:
             ax_r.set_yscale("log")
+            ax_r.set_ylim(min(all_p95) * 0.72, max(all_p95) * 2.15)
             ax_r.yaxis.set_major_formatter(mticker.FuncFormatter(lambda y, _: f"{y:g}"))
             ax_r.set_ylabel("p95 Latency (ms, log scale)", fontweight="bold")
         else:
@@ -839,7 +840,7 @@ def plot_05_dashboard_summary(records: Sequence[Dict[str, Any]], out_path: Path)
             zorder=8,
         )
     ax1.set_xticks(x)
-    ax1.set_xticklabels(_short_labels(records, width=13, max_lines=2), fontsize=8.0)
+    ax1.set_xticklabels(_short_labels(records, width=11, max_lines=2), fontsize=7.2)
     ax1.set_ylabel("Uncached Proofs / sec", fontweight="bold")
     ax1_r.set_ylabel("Speedup (×)", fontweight="bold", color="#DC2626")
     ax1_r.tick_params(axis="y", colors="#DC2626")

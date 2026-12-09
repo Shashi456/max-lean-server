@@ -2204,6 +2204,8 @@ def run_workflows_suite(
     nonce: str,
     require_enriched_health: bool = False,
     step6_plus: bool = False,
+    step8_plus: bool = False,
+    step9_plus: bool = False,
 ) -> tuple[list[TestOutcome], dict[str, Any]]:
     """
     7 production workflow fidelity gates derived from `infra/workflow_analysis.md`:
@@ -2582,7 +2584,10 @@ def run_workflows_suite(
     if st_m0 == 200:
         try:
             m0 = json.loads(raw_m0.decode("utf-8"))
-            val = (m0.get("pool") or m0).get("tier1_closure_hits_total")
+            p0 = m0.get("pool") or m0
+            val = p0.get("tier1_closure_hits_total")
+            if not isinstance(val, int) and isinstance(p0.get("counters"), dict):
+                val = p0["counters"].get("tier1_closure_hits_total")
             if isinstance(val, int):
                 closure_hits_before = val
         except Exception:
@@ -2602,7 +2607,10 @@ def run_workflows_suite(
         if st_m1 == 200:
             try:
                 m1 = json.loads(raw_m1.decode("utf-8"))
-                val1 = (m1.get("pool") or m1).get("tier1_closure_hits_total")
+                p1 = m1.get("pool") or m1
+                val1 = p1.get("tier1_closure_hits_total")
+                if not isinstance(val1, int) and isinstance(p1.get("counters"), dict):
+                    val1 = p1["counters"].get("tier1_closure_hits_total")
                 if isinstance(val1, int):
                     closure_hits_after = val1
             except Exception:
@@ -2754,6 +2762,400 @@ def run_workflows_suite(
             )
         )
 
+    if step8_plus:
+        # wf_11: Step 8 `infotree="failure_goals"` drop-in contract (passing -> `[]`, sorry -> `[]` + sorries preserved,
+        # failing -> tightest-span failing tactic `goalsBefore` matching `original`, smaller payload, `/verify` parity)
+        t0 = time.perf_counter()
+        caps = (wf_meta.get("health_payload") or {}).get("capabilities") or {}
+        caps_fg_ok = bool(caps.get("failure_goals_native")) and ("failure_goals" in (caps.get("infotree") or []))
+
+        fg_pass_code = (
+            "import Mathlib\n\n"
+            f"theorem wf11_pass_{nonce} (x y : ℝ) : (x + y)^2 = x^2 + 2*x*y + y^2 := by ring\n"
+        )
+        fg_sorry_code = (
+            "import Mathlib\n\n"
+            f"theorem wf11_sorry_{nonce} (n : Nat) : n + 5 = 5 + n := by\n  sorry\n"
+        )
+        fg_fail_code = (
+            "import Mathlib\n\n"
+            f"theorem wf11_fail_{nonce} (n : Nat) : n + 1 ≤ n := by\n"
+            "  have h0 : 0 ≤ n := Nat.zero_le n\n"
+            "  omega\n"
+        )
+        st_fp, raw_fp, _ = client.raw_request(
+            "POST",
+            "/api/check",
+            payload={"snippets": [{"id": f"wf11_p_{nonce}", "code": fg_pass_code}], "timeout": 45, "infotree": "failure_goals", "bypass_cache": True},
+            timeout_s=50.0,
+        )
+        st_fs, raw_fs, _ = client.raw_request(
+            "POST",
+            "/api/check",
+            payload={"snippets": [{"id": f"wf11_s_{nonce}", "code": fg_sorry_code}], "timeout": 45, "infotree": "failure_goals", "bypass_cache": True},
+            timeout_s=50.0,
+        )
+        st_ff, raw_ff, _ = client.raw_request(
+            "POST",
+            "/api/check",
+            payload={"snippets": [{"id": f"wf11_f_{nonce}", "code": fg_fail_code}], "timeout": 45, "infotree": "failure_goals", "bypass_cache": True},
+            timeout_s=50.0,
+        )
+        st_fo, raw_fo, _ = client.raw_request(
+            "POST",
+            "/api/check",
+            payload={"snippets": [{"id": f"wf11_o_{nonce}", "code": fg_fail_code}], "timeout": 45, "infotree": "original", "bypass_cache": True},
+            timeout_s=50.0,
+        )
+        st_fv, raw_fv, _ = client.raw_request(
+            "POST",
+            "/verify",
+            payload={"codes": [{"custom_id": f"wf11_v_{nonce}", "proof": fg_fail_code}], "timeout": 45, "infotree_type": "failure_goals", "bypass_cache": True},
+            timeout_s=50.0,
+        )
+
+        wf11_ok = False
+        wf11_actual = "request_error"
+        if all(s == 200 for s in (st_fp, st_fs, st_ff, st_fo, st_fv)):
+            rp = (json.loads(raw_fp.decode("utf-8"))["results"][0]).get("response") or {}
+            rs = (json.loads(raw_fs.decode("utf-8"))["results"][0]).get("response") or {}
+            rf = (json.loads(raw_ff.decode("utf-8"))["results"][0]).get("response") or {}
+            rv = (json.loads(raw_fv.decode("utf-8"))["results"][0]).get("response") or {}
+            pass_empty = rp.get("infotree") == [] and not rp.get("messages")
+            sorry_kept = rs.get("infotree") == [] and len(rs.get("sorries") or []) == 1
+            fg_list = rf.get("infotree")
+            v_list = rv.get("infotree")
+            fail_node_ok = False
+            if isinstance(fg_list, list) and len(fg_list) == 1 and isinstance(v_list, list) and len(v_list) == 1:
+                nd = (fg_list[0] or {}).get("node") or {}
+                gb = nd.get("goalsBefore") or []
+                ga = nd.get("goalsAfter")
+                ch = (fg_list[0] or {}).get("children")
+                fail_node_ok = (
+                    len(gb) >= 1
+                    and ("n + 1 ≤ n" in gb[0] or "⊢" in gb[0])
+                    and ga == []
+                    and ch == []
+                    and isinstance(rv.get("time"), (int, float))
+                    and len(raw_ff) < len(raw_fo)
+                )
+            wf11_ok = caps_fg_ok and pass_empty and sorry_kept and fail_node_ok
+            wf11_actual = (
+                f"caps_fg={caps_fg_ok}, pass_empty={pass_empty}, sorry_kept={sorry_kept}, "
+                f"fail_node_ok={fail_node_ok}, bytes=({len(raw_ff)} vs orig {len(raw_fo)})"
+            )
+        outcomes.append(
+            TestOutcome(
+                suite="workflows",
+                name="wf_11_step8_infotree_failure_goals_dropin_contract",
+                passed=wf11_ok,
+                expected="caps.failure_goals_native=True, pass=[], sorry=[]+sorries=1, fail=1 goalsBefore node < orig bytes",
+                actual=wf11_actual,
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                severity="CRITICAL",
+            )
+        )
+
+        # wf_12: Step 8 Cooperative `cancelTk` Soft-Cancel Recovery & Tainted/Dirty Escalation
+        t0 = time.perf_counter()
+        caps_cancel_ok = bool(caps.get("cancel_fd"))
+
+        def _read_pool_counters() -> dict[str, int]:
+            stm, rawm, _ = client.raw_request("GET", "/metrics", timeout_s=5.0)
+            if stm == 200:
+                try:
+                    m = json.loads(rawm.decode("utf-8"))
+                    p = m.get("pool") or {}
+                    c = p.get("counters") if isinstance(p.get("counters"), dict) else p
+                    return {k: int(v) for k, v in c.items() if isinstance(v, int)}
+                except Exception:
+                    pass
+            return {}
+
+        c_before = _read_pool_counters()
+        soft_loop_code = (
+            "import Mathlib\n"
+            "set_option maxHeartbeats 100000000 in\n"
+            f"theorem wf12_soft_loop_{nonce} : True := by\n"
+            "  repeat' (have _ : 1 + 1 = 2 := rfl)\n"
+        )
+        st_s12, raw_s12, ms_s12 = client.raw_request(
+            "POST",
+            "/api/check",
+            payload={
+                "snippets": [{"id": f"wf12_soft_{nonce}", "code": soft_loop_code}],
+                "timeout": 0.25,
+                "bypass_cache": True,
+            },
+            timeout_s=15.0,
+        )
+        r_soft = (
+            classify_result_item(
+                f"wf12_soft_{nonce}",
+                (json.loads(raw_s12.decode("utf-8")).get("results") or [{}])[0],
+                st_s12,
+                ms_s12,
+            )
+            if st_s12 == 200
+            else NormalizedResult(f"wf12_soft_{nonce}", Verdict.HTTP_OR_SCHEMA_ERROR, st_s12, ms_s12)
+        )
+        time.sleep(0.45)
+        c_mid = _read_pool_counters()
+        soft_delta = c_mid.get("soft_cancels_succeeded_total", 0) - c_before.get("soft_cancels_succeeded_total", 0)
+
+        tainted_sleep_code = (
+            "import Init\n"
+            f"-- tainted_io_{nonce}\n"
+            "#eval IO.sleep 5000\n"
+        )
+        r_taint = client.check_single(tainted_sleep_code, timeout_s=1, request_id=f"wf12_taint_{nonce}", bypass_cache=True)
+        time.sleep(0.25)
+        c_after = _read_pool_counters()
+        taint_soft_delta = c_after.get("soft_cancels_succeeded_total", 0) - c_mid.get("soft_cancels_succeeded_total", 0)
+
+        post_cancel_reqs = [
+            (f"wf12_ok_{i}_{nonce}", f"import Mathlib\ntheorem wf12_ok_{i}_{nonce} (x : Nat) : x + {i} = {i} + x := by omega\n")
+            for i in range(12)
+        ]
+        post_cancel_res = _run_parallel_wave(client, post_cancel_reqs, concurrency=6, timeout_s=30)
+        post_ok = sum(r.verdict == Verdict.VALID for r in post_cancel_res)
+
+        wf12_ok = (
+            caps_cancel_ok
+            and r_soft.verdict == Verdict.TIMEOUT
+            and soft_delta >= 1
+            and r_taint.verdict in (Verdict.TIMEOUT, Verdict.INVALID)
+            and taint_soft_delta == 0
+            and post_ok == 12
+        )
+        outcomes.append(
+            TestOutcome(
+                suite="workflows",
+                name="wf_12_step8_cooperative_soft_cancel_and_taint_escalation",
+                passed=wf12_ok,
+                expected="cancel_fd=True, pure loop -> soft_cancels_succeeded>=+1, tainted #eval -> 0 soft_cancel, 12/12 post VALID",
+                actual=(
+                    f"cancel_fd={caps_cancel_ok}, soft={r_soft.verdict.value} (+{soft_delta} soft_ok), "
+                    f"taint={r_taint.verdict.value} (+{taint_soft_delta} soft_ok), post_valid={post_ok}/12"
+                ),
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                severity="CRITICAL",
+            )
+        )
+
+        # wf_13: Step 8 `group_id` Safety (default `stop_on_first_pass=False` pass@k-safe, `#exit` cheat ineligible,
+        # opt-in `stop_on_first_pass=True` cancels slow sibling, and `POST /api/groups/{id}/cancel` works!)
+        t0 = time.perf_counter()
+        # A. Default `stop_on_first_pass=False`: both valid items MUST complete VALID (0 cancelled!)
+        g_def = f"grp_def_{nonce}"
+        st_gd, raw_gd, _ = client.raw_request(
+            "POST",
+            "/api/check",
+            payload={
+                "group_id": g_def,
+                "bypass_cache": True,
+                "timeout": 30,
+                "snippets": [
+                    {"id": "fast_ok", "code": f"import Mathlib\ntheorem wf13_d1_{nonce} : (1 : Nat) + 1 = 2 := rfl\n"},
+                    {"id": "ring_ok", "code": f"import Mathlib\ntheorem wf13_d2_{nonce} (x y : ℝ) : (x + y)^3 = x^3 + 3*x^2*y + 3*x*y^2 + y^3 := by ring\n"},
+                ],
+            },
+            timeout_s=35.0,
+        )
+        def_ok = False
+        if st_gd == 200:
+            res_gd = json.loads(raw_gd.decode("utf-8")).get("results") or []
+            def_ok = (
+                len(res_gd) == 2
+                and all(not it.get("cancelled") and it.get("verdict") != "cancelled" for it in res_gd)
+                and all(classify_result_item(it["id"], it, 200, 1.0).verdict == Verdict.VALID for it in res_gd)
+            )
+
+        # B. Cheat `#exit` under `stop_on_first_pass=True` MUST NOT cancel slower honest sibling!
+        g_cheat = f"grp_cheat_{nonce}"
+        st_gc, raw_gc, _ = client.raw_request(
+            "POST",
+            "/api/check",
+            payload={
+                "group_id": g_cheat,
+                "stop_on_first_pass": True,
+                "bypass_cache": True,
+                "timeout": 30,
+                "snippets": [
+                    {"id": "cheater", "code": f"import Init\n#exit\ntheorem wf13_c1_{nonce} : False := sorry\n"},
+                    {"id": "honest", "code": f"import Mathlib\ntheorem wf13_c2_{nonce} (a b : ℝ) : (a - b)^2 = a^2 - 2*a*b + b^2 := by ring\n"},
+                ],
+            },
+            timeout_s=35.0,
+        )
+        cheat_blocked_ok = False
+        if st_gc == 200:
+            by_id_c = {it["id"]: it for it in (json.loads(raw_gc.decode("utf-8")).get("results") or [])}
+            honest_it = by_id_c.get("honest") or {}
+            cheat_blocked_ok = (
+                not honest_it.get("cancelled")
+                and classify_result_item("honest", honest_it, 200, 1.0).verdict == Verdict.VALID
+            )
+
+        # C. Honest `stop_on_first_pass=True` cancels slow loop sibling early + `/verify` fail-closed cancelled messages
+        g_bon = f"grp_bon_{nonce}"
+        t_bon0 = time.perf_counter()
+        st_gb, raw_gb, _ = client.raw_request(
+            "POST",
+            "/verify",
+            payload={
+                "group_id": g_bon,
+                "stop_on_first_pass": True,
+                "bypass_cache": True,
+                "timeout": 12,
+                "codes": [
+                    {"custom_id": "winner", "proof": f"import Mathlib\ntheorem wf13_w_{nonce} (n : Nat) : n + 1 = 1 + n := by omega\n"},
+                    {"custom_id": "slow_sib", "proof": f"import Mathlib\nset_option maxHeartbeats 0\ntheorem wf13_sl_{nonce} : False := by repeat (have _ : True := trivial)\n"},
+                ],
+            },
+            timeout_s=20.0,
+        )
+        bon_ms = (time.perf_counter() - t_bon0) * 1000.0
+        bon_ok = False
+        if st_gb == 200:
+            by_cid = {it["custom_id"]: it for it in (json.loads(raw_gb.decode("utf-8")).get("results") or [])}
+            win_it = by_cid.get("winner") or {}
+            sib_it = by_cid.get("slow_sib") or {}
+            sib_msgs = ((sib_it.get("response") or {}).get("messages") or [])
+            sib_has_err_msg = any(m.get("severity") == "error" for m in sib_msgs if isinstance(m, dict))
+            bon_ok = (
+                classify_result_item("winner", win_it, 200, 1.0).verdict == Verdict.VALID
+                and (sib_it.get("cancelled") is True or sib_it.get("verdict") == "cancelled")
+                and sib_has_err_msg
+                and bon_ms < 8000.0
+            )
+
+        # D. Client-driven `POST /api/groups/{group_id}/cancel` under default `stop_on_first_pass=False`
+        g_cli = f"grp_cli_{nonce}"
+        cli_holder: dict[str, Any] = {}
+
+        def _run_inflight_group() -> None:
+            cli_Client = KiminaClientAdapter(
+                base_url=client.base_url,
+                api_key=client.api_key,
+                schema_mode=client.schema_mode,
+                transport_hook=client.transport_hook,
+            )
+            st_x, raw_x, ms_x = cli_Client.raw_request(
+                "POST",
+                "/api/check",
+                payload={
+                    "group_id": g_cli,
+                    "bypass_cache": True,
+                    "timeout": 12,
+                    "snippets": [
+                        {
+                            "id": "inflight_slow",
+                            "code": f"import Mathlib\nset_option maxHeartbeats 0\ntheorem wf13_cli_{nonce} : False := by repeat (have _ : True := trivial)\n",
+                        }
+                    ],
+                },
+                timeout_s=20.0,
+            )
+            cli_holder["st"] = st_x
+            cli_holder["raw"] = raw_x
+            cli_holder["ms"] = ms_x
+
+        th = threading.Thread(target=_run_inflight_group, daemon=True)
+        th.start()
+        time.sleep(0.15)
+        st_can, raw_can, _ = client.raw_request(
+            "POST",
+            f"/api/groups/{g_cli}/cancel",
+            payload={"winner_id": "external_verifier"},
+            timeout_s=5.0,
+        )
+        th.join(timeout=10.0)
+        cli_cancel_ok = False
+        if st_can == 200 and cli_holder.get("st") == 200:
+            can_doc = json.loads(raw_can.decode("utf-8"))
+            inf_res = (json.loads(cli_holder["raw"].decode("utf-8")).get("results") or [{}])[0]
+            cli_cancel_ok = (
+                can_doc.get("group_id") == g_cli
+                and (inf_res.get("cancelled") is True or inf_res.get("verdict") == "cancelled")
+                and float(cli_holder.get("ms", 99999.0)) < 8000.0
+            )
+
+        wf13_ok = def_ok and cheat_blocked_ok and bon_ok and cli_cancel_ok
+        outcomes.append(
+            TestOutcome(
+                suite="workflows",
+                name="wf_13_step8_group_id_passk_safe_optin_bon_and_client_cancel",
+                passed=wf13_ok,
+                expected="default=0_cancelled, #exit_cheat=ignored, stop_on_first_pass=True cancels sibling, POST /cancel works",
+                actual=(
+                    f"default_ok={def_ok}, cheat_blocked={cheat_blocked_ok}, "
+                    f"bon_ok={bon_ok} ({bon_ms:.0f}ms), client_cancel_ok={cli_cancel_ok}"
+                ),
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                severity="CRITICAL",
+            )
+        )
+
+    if step9_plus:
+        # wf_14: Step 9 Native-Compiled Mathlib Tactics (`libmathlib_tactics.so`) `/health` attestation
+        # + uncached soundness across native-compiled tactic closures (`ring`, `nlinarith`, `positivity`, `norm_num`, `abel`, `aesop`)
+        t0 = time.perf_counter()
+        h_doc = wf_meta.get("health_payload") or {}
+        caps9 = h_doc.get("capabilities") or {}
+        repl_pins = ((h_doc.get("pins") or {}).get("repl") or {})
+        nt_active = caps9.get("native_tactics") is True
+        nt_sha = str(repl_pins.get("native_tactics_sha") or caps9.get("native_tactics_sha") or "")
+        nt_sha_ok = len(nt_sha) >= 12
+
+        nt_valid_code = (
+            "import Mathlib\n\n"
+            f"theorem wf14_nt_ring_{nonce} (a b c : ℝ) : (a + b - c)^2 = a^2 + b^2 + c^2 + 2*a*b - 2*a*c - 2*b*c := by ring\n"
+            f"theorem wf14_nt_nlin_{nonce} (x y : ℝ) : 0 ≤ x^2 - 2*x*y + y^2 := by nlinarith [sq_nonneg (x - y)]\n"
+            f"theorem wf14_nt_pos_{nonce} (x : ℝ) (hx : 0 < x) : 0 < x^3 + 5 := by positivity\n"
+            f"theorem wf14_nt_norm_{nonce} : (997 : Nat).Prime := by norm_num\n"
+            f"theorem wf14_nt_aesop_{nonce} (P Q : Prop) (h : P ∧ Q) : Q ∧ P := by aesop\n"
+        )
+        nt_bad_ring = (
+            "import Mathlib\n\n"
+            f"theorem wf14_bad_ring_{nonce} (x y : ℝ) : (x + y) ^ 2 = x ^ 2 + y ^ 2 := by ring\n"
+        )
+        nt_bad_nlin = (
+            "import Mathlib\n\n"
+            f"theorem wf14_bad_nlin_{nonce} (x : ℝ) : x^2 + 1 ≤ 0 := by nlinarith\n"
+        )
+        r_nt_ok = client.check_single(nt_valid_code, timeout_s=45, request_id=f"wf14_ok_{nonce}", bypass_cache=True)
+        r_nt_b1 = client.check_single(nt_bad_ring, timeout_s=30, request_id=f"wf14_b1_{nonce}", bypass_cache=True)
+        r_nt_b2 = client.check_single(nt_bad_nlin, timeout_s=30, request_id=f"wf14_b2_{nonce}", bypass_cache=True)
+
+        wf14_ok = (
+            nt_active
+            and nt_sha_ok
+            and r_nt_ok.verdict == Verdict.VALID
+            and r_nt_b1.verdict == Verdict.INVALID
+            and r_nt_b2.verdict == Verdict.INVALID
+        )
+        wf_meta["step9_native_tactics"] = {
+            "native_tactics": nt_active,
+            "native_tactics_sha": nt_sha,
+            "valid_ms": round(r_nt_ok.wall_ms, 2),
+        }
+        outcomes.append(
+            TestOutcome(
+                suite="workflows",
+                name="wf_14_step9_native_tactics_dynlib_attestation_and_soundness",
+                passed=wf14_ok,
+                expected="native_tactics=True, native_tactics_sha>=12ch, 5-tactic valid=VALID, 2 false claims=INVALID",
+                actual=(
+                    f"native_tactics={nt_active}, sha={nt_sha[:16]!r}, "
+                    f"valid={r_nt_ok.verdict.value} ({r_nt_ok.wall_ms:.1f}ms), "
+                    f"false_claims=({r_nt_b1.verdict.value},{r_nt_b2.verdict.value})"
+                ),
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
+                severity="CRITICAL",
+            )
+        )
+
     return outcomes, wf_meta
 
 
@@ -2858,6 +3260,8 @@ def run_verification(
     bypass_cache: bool = False,
     require_enriched_health: bool = False,
     step6_plus: bool = False,
+    step8_plus: bool = False,
+    step9_plus: bool = False,
     baseline_report: Optional[Path] = None,
     quiet: bool = False,
     transport_hook: Optional[
@@ -2931,6 +3335,8 @@ def run_verification(
             nonce=nonce,
             require_enriched_health=require_enriched_health,
             step6_plus=step6_plus,
+            step8_plus=step8_plus,
+            step9_plus=step9_plus,
         )
         all_outcomes.extend(wf_outcomes)
         metadata["workflows_telemetry"] = wf_meta
@@ -3133,7 +3539,12 @@ class _MockLeanEngine:
         has_real = has_full_mathlib or "Mathlib.Data.Real.Basic" in eff_imports
 
         # Simulated infinite loop / sleep / memory bomb
-        if "while true do" in body:
+        if (
+            "while true do" in body
+            or "repeat (have _ : True := trivial)" in body
+            or "repeat (refine id ?_)" in body
+            or "repeat' (have _ : 1 + 1 = 2 := rfl)" in body
+        ):
             time.sleep(min(timeout_s, 0.25))
             res = {"error": f"Timed out after {timeout_s}s", "response": None, "time": float(timeout_s)}
             if self.faults.cache_timeouts:
@@ -3196,6 +3607,8 @@ class _MockLeanEngine:
             ": (1 : Nat) + 1 = 3 := rfl",
             ": (1 : Nat) = 2 := rfl",
             "wf_fd_spoof_",
+            "wf11_fail_",
+            "wf14_bad_nlin_",
             "n + 1 ≤ n := by\n  omega",
             "(x + y) ^ 2 = x ^ 2 + y ^ 2",
             "bad_incomplete_",
@@ -3309,6 +3722,8 @@ def run_self_tests() -> int:
         engine = _MockLeanEngine(faults)
         mock_fp = "b2b128:0123456789abcdef0123456789abcdef"
         seen_cache_keys: set[str] = set()
+        soft_cancels_ok = [0]
+        cancelled_groups: set[str] = set()
 
         def _dispatch(
             method: str,
@@ -3324,12 +3739,23 @@ def run_self_tests() -> int:
                     "pool_ready": True,
                     "wave2_settled": True,
                     "fingerprint": mock_fp,
-                    "pins": {"fingerprint": mock_fp},
+                    "pins": {
+                        "fingerprint": mock_fp,
+                        "repl": {"native_tactics_sha": "abcdef0123456789abcdef01"},
+                    },
                     "lean_version": "v4.34.0-rc1",
                     "mathlib_rev": "de5ce8a",
                     "project_dir": "/home/paws/kimina-lean-server/mathlib4",
                     "verifier_version": "2.0.0-opt",
-                    "capabilities": {"ndjson": True, "ephemeral": True},
+                    "capabilities": {
+                        "ndjson": True,
+                        "ephemeral": True,
+                        "failure_goals_native": True,
+                        "cancel_fd": True,
+                        "group_cancel": True,
+                        "native_tactics": True,
+                        "infotree": ["full", "tactics", "original", "substantive", "failure_goals"],
+                    },
                 }
                 return 200, json.dumps(doc).encode("utf-8"), {"X-Leanpool-Fingerprint": mock_fp}
 
@@ -3347,7 +3773,21 @@ def run_self_tests() -> int:
                         'kimina_snippet_duration_seconds_bucket{le="0.05"} 10\n'
                     )
                     return 200, prom.encode("utf-8"), {"Content-Type": "text/plain"}
-                return 200, b'{"pool":{"tier1_closure_hits_total":1}}', {}
+                mdoc = {
+                    "pool": {
+                        "tier1_closure_hits_total": 1,
+                        "counters": {
+                            "tier1_closure_hits_total": 1,
+                            "soft_cancels_succeeded_total": soft_cancels_ok[0],
+                        },
+                    }
+                }
+                return 200, json.dumps(mdoc).encode("utf-8"), {}
+
+            if method == "POST" and path.startswith("/api/groups/") and path.endswith("/cancel"):
+                gid = path.split("/")[3]
+                cancelled_groups.add(gid)
+                return 200, json.dumps({"group_id": gid, "winner_id": "client", "cancelled_inflight": 1}).encode("utf-8"), {}
 
             if method == "GET" and path == "/openapi.json":
                 ep = "/api/check" if schema == "api_check" else "/verify"
@@ -3360,15 +3800,98 @@ def run_self_tests() -> int:
             if method == "POST":
                 body = json.loads((body_bytes or b"{}").decode("utf-8"))
                 timeout_s = int(body.get("timeout", 30))
-                want_itree = bool(body.get("infotree") or body.get("infotree_type"))
+                it_mode = str(body.get("infotree") or body.get("infotree_type") or "")
+                want_itree = bool(it_mode)
+                group_id = str(body.get("group_id") or "")
+                stop_first = bool(body.get("stop_on_first_pass"))
                 hdr_lc = {k.lower(): v for k, v in headers.items()}
                 bypass = hdr_lc.get("x-bypass-cache") == "1" or bool(body.get("bypass_cache"))
                 cache_statuses: list[str] = []
+
+                def _attach_mock_infotree(code_txt: str, ev_obj: dict[str, Any]) -> None:
+                    if not want_itree or not isinstance(ev_obj.get("response"), dict):
+                        return
+                    resp_d = ev_obj["response"]
+                    has_err = any(
+                        isinstance(m, dict) and m.get("severity") == "error"
+                        for m in (resp_d.get("messages") or [])
+                    )
+                    omega_ln = next(
+                        (i for i, ln in enumerate(code_txt.splitlines(), 1) if "omega" in ln),
+                        6,
+                    )
+                    if it_mode == "failure_goals":
+                        if not has_err:
+                            resp_d["infotree"] = []
+                        else:
+                            resp_d["infotree"] = [
+                                {
+                                    "kind": "TacticInfo",
+                                    "node": {
+                                        "name": "Lean.Parser.Tactic.omega",
+                                        "stx": {
+                                            "pp": "omega",
+                                            "kind": "Lean.Parser.Tactic.omega",
+                                            "argKinds": [],
+                                            "range": {
+                                                "synthetic": False,
+                                                "start": {"line": omega_ln, "column": 2},
+                                                "finish": {"line": omega_ln, "column": 7},
+                                            },
+                                        },
+                                        "goalsBefore": ["n : Nat\n⊢ n + 1 ≤ n"],
+                                        "goalsAfter": [],
+                                    },
+                                    "children": [],
+                                }
+                            ]
+                    else:
+                        resp_d["infotree"] = [
+                            {
+                                "kind": "CommandInfo",
+                                "node": {"elaborator": "Lean.Elab.Command.elabDeclaration"},
+                                "children": [
+                                    {
+                                        "kind": "TacticInfo",
+                                        "node": {
+                                            "name": "Lean.Parser.Tactic.omega",
+                                            "stx": {
+                                                "pp": "omega",
+                                                "kind": "Lean.Parser.Tactic.omega",
+                                                "argKinds": [],
+                                                "range": {
+                                                    "synthetic": False,
+                                                    "start": {"line": omega_ln, "column": 2},
+                                                    "finish": {"line": omega_ln, "column": 7},
+                                                },
+                                            },
+                                            "goalsBefore": ["n : Nat\n⊢ n + 1 ≤ n", "⊢ a + 1 = b + 1"],
+                                            "goalsAfter": ["unsolved_extra_padding" * 8],
+                                        },
+                                        "children": [],
+                                    }
+                                ],
+                            }
+                        ]
+
+                def _is_eligible_mock_winner(code_txt: str, ev_obj: dict[str, Any]) -> bool:
+                    if "#exit" in code_txt or ev_obj.get("error"):
+                        return False
+                    resp_d = ev_obj.get("response") or {}
+                    if resp_d.get("sorries"):
+                        return False
+                    return not any(
+                        isinstance(m, dict) and m.get("severity") == "error"
+                        for m in (resp_d.get("messages") or [])
+                    )
+
                 if path == "/api/check":
                     items = body.get("snippets", [])
                     results = []
+                    group_won = False
                     for it in items:
-                        ck = f"{it['code']}::{timeout_s}::{want_itree}"
+                        code_s = it["code"]
+                        ck = f"{code_s}::{timeout_s}::{it_mode}"
                         if bypass:
                             cache_statuses.append("BYPASS")
                         elif ck in seen_cache_keys:
@@ -3376,45 +3899,36 @@ def run_self_tests() -> int:
                         else:
                             seen_cache_keys.add(ck)
                             cache_statuses.append("MISS")
-                        deepcopy_ev = json.loads(json.dumps(engine.evaluate(it["code"], timeout_s)))
-                        if want_itree and isinstance(deepcopy_ev.get("response"), dict):
-                            omega_ln = next(
-                                (i for i, ln in enumerate(it["code"].splitlines(), 1) if "omega" in ln),
-                                6,
+                        if group_id and "repeat (have _ : True := trivial)" in code_s and not stop_first:
+                            for _ in range(30):
+                                if group_id in cancelled_groups:
+                                    break
+                                time.sleep(0.02)
+                        if (stop_first and group_won) or (group_id and group_id in cancelled_groups):
+                            results.append({"id": it["id"], "error": "Group cancelled", "cancelled": True, "verdict": "cancelled", "response": None})
+                            continue
+                        if (
+                            (
+                                "repeat (have _ : True := trivial)" in code_s
+                                or "repeat (refine id ?_)" in code_s
+                                or "repeat' (have _ : 1 + 1 = 2 := rfl)" in code_s
                             )
-                            deepcopy_ev["response"]["infotree"] = [
-                                {
-                                    "kind": "CommandInfo",
-                                    "node": {"elaborator": "Lean.Elab.Command.elabDeclaration"},
-                                    "children": [
-                                        {
-                                            "kind": "TacticInfo",
-                                            "node": {
-                                                "name": "Lean.Parser.Tactic.omega",
-                                                "stx": {
-                                                    "pp": "omega",
-                                                    "kind": "Lean.Parser.Tactic.omega",
-                                                    "argKinds": [],
-                                                    "range": {
-                                                        "synthetic": False,
-                                                        "start": {"line": omega_ln, "column": 2},
-                                                        "finish": {"line": omega_ln, "column": 7},
-                                                    },
-                                                },
-                                                "goalsBefore": ["⊢ a + 1 = b + 1"],
-                                                "goalsAfter": [],
-                                            },
-                                            "children": [],
-                                        }
-                                    ],
-                                }
-                            ]
+                            and "#eval" not in code_s
+                            and float(body.get("timeout", 30)) <= 2.0
+                        ):
+                            soft_cancels_ok[0] += 1
+                        deepcopy_ev = json.loads(json.dumps(engine.evaluate(code_s, timeout_s)))
+                        _attach_mock_infotree(code_s, deepcopy_ev)
+                        if stop_first and _is_eligible_mock_winner(code_s, deepcopy_ev):
+                            group_won = True
                         results.append({"id": it["id"], **deepcopy_ev})
                 elif path == "/verify":
                     items = body.get("codes", [])
                     results = []
+                    group_won = False
                     for it in items:
-                        ck = f"{it['proof']}::{timeout_s}::{want_itree}"
+                        code_s = it["proof"]
+                        ck = f"{code_s}::{timeout_s}::{it_mode}"
                         if bypass:
                             cache_statuses.append("BYPASS")
                         elif ck in seen_cache_keys:
@@ -3422,11 +3936,21 @@ def run_self_tests() -> int:
                         else:
                             seen_cache_keys.add(ck)
                             cache_statuses.append("MISS")
-                        deepcopy_ev = json.loads(json.dumps(engine.evaluate(it["proof"], timeout_s)))
+                        if (stop_first and group_won) or (group_id and group_id in cancelled_groups):
+                            results.append({
+                                "custom_id": it["custom_id"],
+                                "error": "Group cancelled",
+                                "cancelled": True,
+                                "verdict": "cancelled",
+                                "response": {"messages": [{"severity": "error", "data": "Group cancelled"}], "time": 0.0},
+                            })
+                            continue
+                        deepcopy_ev = json.loads(json.dumps(engine.evaluate(code_s, timeout_s)))
                         if isinstance(deepcopy_ev.get("response"), dict):
                             deepcopy_ev["response"].setdefault("time", 0.001)
-                        if want_itree and isinstance(deepcopy_ev.get("response"), dict):
-                            deepcopy_ev["response"]["infotree"] = [{"kind": "TacticInfo", "node": {}, "children": []}]
+                        _attach_mock_infotree(code_s, deepcopy_ev)
+                        if stop_first and _is_eligible_mock_winner(code_s, deepcopy_ev):
+                            group_won = True
                         results.append({"custom_id": it["custom_id"], **deepcopy_ev})
                 else:
                     return 404, b'{"detail":"not found"}', {}
@@ -3485,6 +4009,8 @@ def run_self_tests() -> int:
         check_procs=False,
         require_enriched_health=True,
         step6_plus=True,
+        step8_plus=True,
+        step9_plus=True,
         quiet=True,
         transport_hook=hook_wf,
     )
@@ -3583,6 +4109,16 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Enable direct-FD `/dev/stdout` frame-spoof & `rid` desync gate (`wf_9`)",
     )
     p.add_argument(
+        "--step8-plus",
+        action="store_true",
+        help="Enable Step 8 `failure_goals`, cooperative `cancelTk` soft-cancel, and `group_id` safety gates (`wf_11..wf_13`)",
+    )
+    p.add_argument(
+        "--step9-plus",
+        action="store_true",
+        help="Enable Step 9 native-compiled Mathlib tactics `/health` attestation & soundness gate (`wf_14`)",
+    )
+    p.add_argument(
         "--concurrency",
         type=int,
         default=24,
@@ -3679,6 +4215,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         bypass_cache=args.bypass_cache,
         require_enriched_health=args.require_enriched_health,
         step6_plus=args.step6_plus,
+        step8_plus=args.step8_plus,
+        step9_plus=args.step9_plus,
         baseline_report=args.compare_baseline,
     )
 

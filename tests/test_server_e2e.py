@@ -473,7 +473,7 @@ class TestStep7S6S7Server(unittest.IsolatedAsyncioTestCase):
                 # Theorem `bad_ty` is on line 4 -> exact line number preserved!
                 self.assertEqual(strict_msgs[0]["pos"]["line"], 4)
 
-                # 8. CRITICAL (Astra 6.2 P0 #1): Uncacheable REPL `{"message": ...}` error MUST NEVER double-wrap!
+                # 8. Uncacheable REPL `{"message": ...}` error must never double-wrap
                 r_repl_msg = await client.post(
                     "/api/check",
                     json={
@@ -508,7 +508,7 @@ class TestStep7S6S7Server(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r_dbg_wrk.status_code, 200)
                 self.assertGreaterEqual(len(r_dbg_wrk.json()["workers"]), 1)
 
-                # 10. Fable 5.2 F1: Simulate dead pre-warmed pool -> `/health` MUST return HTTP 503 `"unhealthy"`!
+                # 10. Dead pre-warmed pool -> `/health` returns HTTP 503 `"unhealthy"`
                 mgr = app.state.manager
                 saved_heap = list(mgr._tier1_free_heap)
                 saved_t2a = list(mgr._tier2a_free)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob
 import json
+import os
 import unittest
 from pathlib import Path
 
@@ -161,26 +162,28 @@ class TestHeaderParser(unittest.TestCase):
             "import Mathlib.Data.Nat.Basic\nimport Mathlib.Tactic.Ring",
         )
 
-    def test_line_and_column_alignment_across_frontier_corpus(self) -> None:
-        files = glob.glob(
-            "/Users/paws/personal/af_dataset/FrontierAF/runs/*/results.jsonl"
-        )
-        checked = 0
-        for f in files[:3]:
-            for line in Path(f).read_text().splitlines()[:100]:
-                row = json.loads(line)
-                code = row.get("lean_extracted") or ""
-                if not code.strip():
-                    continue
-                p = parse_lean_snippet(code)
-                orig_lines = code.splitlines()
-                aligned_lines = p.line_aligned_body.splitlines()
-                if p.routing_mode == RoutingMode.CACHED_HEADER and aligned_lines:
-                    # Every line after the header line MUST match original line character-for-character!
-                    for idx in range(p.header_line_count + 1, len(aligned_lines)):
-                        self.assertEqual(aligned_lines[idx], orig_lines[idx])
-                checked += 1
-        self.assertGreater(checked, 50)
+    def test_line_and_column_alignment_across_corpus(self) -> None:
+        samples = [
+            "import Mathlib\n\nopen Real\ntheorem a : 1 = 1 := rfl\n",
+            "-- lead\nimport Mathlib\nimport Aesop\n/- block\ncomment -/\ntheorem b : True := trivial\n",
+            "import Mathlib.Data.Real.Basic\n\n\ndef f (x : ℝ) := x + 1\n",
+            "import Mathlib /- inline -/ theorem c : 2 = 2 := rfl\n",
+        ]
+        corpus_glob = os.environ.get("LEAN_CORPUS_GLOB", "")
+        if corpus_glob:
+            for f in glob.glob(corpus_glob)[:3]:
+                for line in Path(f).read_text().splitlines()[:100]:
+                    row = json.loads(line)
+                    code = row.get("lean_extracted") or ""
+                    if code.strip():
+                        samples.append(code)
+        for code in samples:
+            p = parse_lean_snippet(code)
+            orig_lines = code.splitlines()
+            aligned_lines = p.line_aligned_body.splitlines()
+            if p.routing_mode == RoutingMode.CACHED_HEADER and aligned_lines:
+                for idx in range(p.header_line_count + 1, len(aligned_lines)):
+                    self.assertEqual(aligned_lines[idx], orig_lines[idx])
 
     def test_mathlib_closure_equivalence_and_disk_dag_soundness(self) -> None:
         import tempfile
@@ -291,13 +294,13 @@ class TestHeaderParser(unittest.TestCase):
             opts = parse_lakefile_lean_options(td)
             self.assertEqual(opts, {"pp.unicode.fun": True, "autoImplicit": False})
 
-        # Fable 5.2 F4: Import-introspection commands (`#min_imports`) skip closure aliasing
+        # Import-introspection commands (`#min_imports`) skip closure aliasing
         p_intro = parse_lean_snippet(
             "import Mathlib\nimport Aesop\ntheorem t : 1 = 1 := rfl\n#min_imports\n"
         )
         self.assertFalse(p_intro.is_mathlib_closure_equivalent({"Mathlib", "Aesop"}))
 
-        # Fable 5.2 F3: `inject_options_into_whole_file` inserts AFTER imports on `WHOLE_FILE_FRESH`
+        # `inject_options_into_whole_file` inserts AFTER imports on `WHOLE_FILE_FRESH`
         from header_parser import inject_options_into_whole_file
 
         wf_src = "module\npublic import Mathlib\ntheorem wf_t : x = x := rfl\n"
@@ -314,7 +317,7 @@ class TestHeaderParser(unittest.TestCase):
             ],
         )
 
-        # Fable 5.2 F3: Baked `EMPTY_HEADER` default options omit duplicate injection -> 0 line shift!
+        # Baked `EMPTY_HEADER` default options omit duplicate injection -> 0 line shift!
         p_emp = parse_lean_snippet("theorem emp_t : 1 = 1 := rfl\n")
         emp_inj, emp_sh = inject_options_into_aligned_body(
             p_emp, {"autoImplicit": False}, baked_options={"autoImplicit": False}

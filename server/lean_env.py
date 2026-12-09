@@ -7,17 +7,21 @@ import hashlib
 import json
 import os
 import re
+import select
+import shutil
 import socket
 import struct
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-DEFAULT_STREAM_READER_LIMIT = 16 * 1024 * 1024  # 16 MiB default (bounded across 94 workers)
+DEFAULT_STREAM_READER_LIMIT = 16 * 1024 * 1024
 MAX_STREAM_READER_LIMIT = 64 * 1024 * 1024
 
-# Allowlisted base env keys passed to Lean worker subprocesses (security/hygiene)
+REPRO_PROFILES = frozenset({"repro", "reproducible", "physical"})
+
 ALLOWED_BASE_ENV_KEYS = (
     "PATH",
     "HOME",
@@ -37,6 +41,11 @@ ALLOWED_BASE_ENV_KEYS = (
 )
 
 
+def is_repro_profile(profile: str | None = None) -> bool:
+    raw = os.environ.get("LEAN_SERVER_PROFILE", "throughput") if profile is None else profile
+    return raw.strip().lower() in REPRO_PROFILES
+
+
 @dataclass(frozen=True, slots=True)
 class ReplCapabilities:
     ndjson: bool = False
@@ -44,6 +53,12 @@ class ReplCapabilities:
     leak_env: bool = False
     rid: bool = False
     heartbeats: bool = False
+    failure_goals: bool = False
+    cancel_fd: bool = False
+    load_dynlib: bool = False
+    fast_sorry_scan: bool = False
+    native_tactics: bool = False
+    native_tactics_sha: str | None = None
     native_header_snapshots: bool = False
     zygote_available: bool = False
     zygote_socket: str | None = None
@@ -52,6 +67,10 @@ class ReplCapabilities:
     @property
     def rid_echo(self) -> bool:
         return self.rid
+
+    @property
+    def infotree_failure_goals(self) -> bool:
+        return self.failure_goals
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,7 +83,6 @@ class CpuTopologyPlan:
 
     @property
     def cpu_pool_order(self) -> tuple[int, ...]:
-        """Min-rank order: all physical worker cores first, then SMT siblings."""
         return self.physical_worker_cpus + self.smt_worker_cpus
 
 
@@ -77,7 +95,7 @@ class ReplLaunchSpec:
     workspace_fingerprint: str
     args: tuple[str, ...]
     env: dict[str, str]
-    protocol: str  # "ndjson" or "pretty_double_newline"
+    protocol: str
     capabilities: ReplCapabilities
     topology: CpuTopologyPlan
     tmpfs_active: bool = False
@@ -99,6 +117,12 @@ class ReplLaunchSpec:
                 "leak_env": self.capabilities.leak_env,
                 "rid": self.capabilities.rid,
                 "heartbeats": self.capabilities.heartbeats,
+                "failure_goals": self.capabilities.failure_goals,
+                "cancel_fd": self.capabilities.cancel_fd,
+                "load_dynlib": self.capabilities.load_dynlib,
+                "fast_sorry_scan": self.capabilities.fast_sorry_scan,
+                "native_tactics": self.capabilities.native_tactics,
+                "native_tactics_sha": self.capabilities.native_tactics_sha,
                 "native_header_snapshots": self.capabilities.native_header_snapshots,
                 "zygote_available": self.capabilities.zygote_available,
                 "zygote_socket": self.capabilities.zygote_socket,
@@ -123,12 +147,22 @@ def read_lean_toolchain(project_dir: str) -> str:
     return os.environ.get("LEAN_SERVER_LEAN_VERSION", "unknown")
 
 
-def compute_workspace_fingerprint(project_dir: str, repl_bin: str) -> str:
-    """Deterministic fingerprint of (lean-toolchain, lake-manifest, lakefile, repl_bin, build artifacts).
+def read_manifest_mathlib_rev(project_dir: str) -> str | None:
+    manifest = Path(project_dir) / "lake-manifest.json"
+    if not manifest.is_file():
+        return None
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    for pkg in data.get("packages") or []:
+        if isinstance(pkg, dict) and pkg.get("name") == "mathlib" and isinstance(pkg.get("rev"), str):
+            return pkg["rev"]
+    return None
 
-    Includes aggregate build-tree metadata (count, total size, latest mtime of `.olean`/`.ir`)
-    under `<project_dir>/.lake/build` so in-place local rebuilds automatically invalidate stale mirrors.
-    """
+
+def compute_workspace_fingerprint(project_dir: str, repl_bin: str) -> str:
+    """Deterministic fingerprint of toolchain, manifest, lakefile, repl binary, and build artifacts."""
     h = hashlib.blake2b(digest_size=12)
     h.update(read_lean_toolchain(project_dir).encode("utf-8"))
     for rel in ("lake-manifest.json", "lakefile.lean", "lakefile.toml"):
@@ -183,13 +217,7 @@ def discover_cpu_topology(
     allowed_cpus: set[int] | None = None,
     fallback_cpu_count: int | None = None,
 ) -> CpuTopologyPlan:
-    """Discover effective physical cores, SMT siblings, and L3 CCD groups on Linux.
-
-    Respects `allowed_cpus` (or `os.sched_getaffinity(0)` on Linux when None),
-    reserves the first physical core (CPU 0 for orchestrator + SMT sibling for
-    Zygote/housekeeping), and stripes remaining physical cores round-robin across
-    L3 CCDs followed by their SMT siblings.
-    """
+    """Discover physical cores, SMT siblings, and L3 CCD groups, striped round-robin across CCDs."""
     root = Path(sysfs_cpu_root)
     online_cpus: list[int] = []
     online_file = root / "online"
@@ -207,8 +235,7 @@ def discover_cpu_topology(
 
     if allowed_cpus is not None:
         filtered = [c for c in online_cpus if c in allowed_cpus]
-        if filtered:
-            online_cpus = filtered
+        online_cpus = filtered if filtered else sorted(allowed_cpus)
 
     if not online_cpus:
         online_cpus = [0]
@@ -279,7 +306,7 @@ def discover_cpu_topology(
 
 
 def set_process_tree_affinity(pid: int, cpus: set[int]) -> int:
-    """Pin all threads in `/proc/<pid>/task/*` (`sched_setaffinity(pid)` pins only the main TID)."""
+    """Pin all threads in `/proc/<pid>/task/*`."""
     if not hasattr(os, "sched_setaffinity"):
         return 0
     pinned = 0
@@ -302,7 +329,7 @@ def set_process_tree_affinity(pid: int, cpus: set[int]) -> int:
 
 
 def resolve_lean_sysroot(project_dir: str, env: dict[str, str]) -> str:
-    """Resolve LEAN_SYSROOT once via `lean --print-prefix` so REPL's `findSysroot` never spawns per proof."""
+    """Resolve LEAN_SYSROOT once via `lean --print-prefix`."""
     existing = env.get("LEAN_SYSROOT")
     if existing and os.path.isdir(existing):
         return os.path.realpath(existing)
@@ -321,23 +348,37 @@ def resolve_lean_sysroot(project_dir: str, env: dict[str, str]) -> str:
             return os.path.realpath(prefix)
     except (OSError, subprocess.SubprocessError):
         pass
-    return existing or ""
+    return ""
 
 
 def resolve_lake_env_once(project_dir: str, *, allowlist_only: bool = True) -> dict[str, str]:
-    """Invoke `lake env printenv` once, resolve `LEAN_SYSROOT`, and canonicalize paths."""
-    proc = subprocess.run(
-        ["lake", "env", "printenv"],
-        cwd=project_dir,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    """Invoke `lake env` once with NUL-delimited parsing, resolve `LEAN_SYSROOT`, and canonicalize paths."""
     raw_env: dict[str, str] = {}
-    for line in proc.stdout.splitlines():
-        if "=" in line:
-            k, v = line.split("=", 1)
-            raw_env[k] = v
+    try:
+        proc0 = subprocess.run(
+            ["lake", "env", "env", "-0"],
+            cwd=project_dir,
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        for item in proc0.stdout.split(b"\0"):
+            if b"=" in item:
+                kb, vb = item.split(b"=", 1)
+                raw_env[kb.decode("utf-8", errors="surrogateescape")] = vb.decode("utf-8", errors="surrogateescape")
+    except (OSError, subprocess.SubprocessError):
+        proc = subprocess.run(
+            ["lake", "env", "printenv"],
+            cwd=project_dir,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        for line in proc.stdout.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                raw_env[k] = v
 
     if allowlist_only:
         env = {
@@ -348,24 +389,22 @@ def resolve_lake_env_once(project_dir: str, *, allowlist_only: bool = True) -> d
     else:
         env = raw_env
 
-    # Canonicalize LEAN_PATH entries (preserving exact search order!)
     if "LEAN_PATH" in env:
         parts: list[str] = []
         seen: set[str] = set()
         for entry in env["LEAN_PATH"].split(":"):
             if not entry:
                 continue
-            canon = os.path.realpath(entry) if os.path.exists(entry) else entry
+            resolved = entry if os.path.isabs(entry) else os.path.join(project_dir, entry)
+            canon = os.path.realpath(resolved) if os.path.exists(resolved) else resolved
             if canon not in seen:
                 seen.add(canon)
                 parts.append(canon)
         env["LEAN_PATH"] = ":".join(parts)
 
-    # Always resolve & export LEAN_SYSROOT so REPL never spawns `lean --print-prefix` per proof
     sysroot = resolve_lean_sysroot(project_dir, env)
     if sysroot:
         env["LEAN_SYSROOT"] = sysroot
-        # Also ensure toolchain bin is first in PATH so elan proxy is bypassed
         tc_bin = os.path.join(sysroot, "bin")
         if os.path.isdir(tc_bin):
             old_path = env.get("PATH", "")
@@ -379,7 +418,7 @@ def apply_tmpfs_olean_mirror(
     tmpfs_root: str | None,
     expected_fingerprint: str,
 ) -> tuple[dict[str, str], bool]:
-    """Rewrite LEAN_PATH to complete tmpfs mirror ONLY if manifest fingerprint matches."""
+    """Rewrite LEAN_PATH to complete tmpfs mirror only if manifest fingerprint matches."""
     if not tmpfs_root:
         return env, False
     manifest_path = Path(tmpfs_root) / "manifest.json"
@@ -415,57 +454,243 @@ def apply_tmpfs_olean_mirror(
     return updated, True
 
 
-def _probe_ndjson_two_exchanges(
+def resolve_dynlib_paths(
+    raw_spec: str,
+    project_dir: str,
+    *,
+    expected_githash: str | None = None,
+) -> tuple[list[str], bool]:
+    """Resolve and deduplicate colon-separated dynlib paths relative to project_dir.
+
+    Validates optional `<lib>.meta.json` sidecar against `expected_githash` and workspace `mathlib` rev.
+    Returns `(canonical_paths, all_valid)`.
+    """
+    entries = [p.strip() for p in raw_spec.split(":") if p.strip()]
+    if not entries:
+        return [], True
+    mathlib_rev = read_manifest_mathlib_rev(project_dir)
+    out: list[str] = []
+    seen: set[str] = set()
+    all_valid = True
+    for raw in entries:
+        joined = raw if os.path.isabs(raw) else os.path.join(project_dir, raw)
+        if not os.path.isfile(joined):
+            all_valid = False
+            continue
+        canon = os.path.realpath(joined)
+        if canon in seen:
+            continue
+        meta_path = Path(canon + ".meta.json")
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if expected_githash and meta.get("lean_githash") and meta["lean_githash"] != expected_githash:
+                    all_valid = False
+                    continue
+                if mathlib_rev and meta.get("mathlib_rev") and meta["mathlib_rev"] != mathlib_rev:
+                    all_valid = False
+                    continue
+            except (OSError, json.JSONDecodeError):
+                all_valid = False
+                continue
+        seen.add(canon)
+        out.append(canon)
+    return out, all_valid and bool(out)
+
+
+def _readline_with_deadline(stream: Any, deadline: float) -> str | None:
+    fd = stream.fileno()
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return None
+    ready, _, _ = select.select([fd], [], [], rem)
+    if not ready:
+        return None
+    line = stream.readline()
+    return line if line else None
+
+
+def _probe_ndjson_live(
     repl_bin: str,
     env: dict[str, str],
     project_dir: str,
     *,
+    dynlib_paths: list[str] | None = None,
     expect_ephemeral: bool = False,
     expect_rid: bool = False,
     expect_heartbeats: bool = False,
-) -> tuple[bool, bool, bool, bool]:
-    """Behaviorally verify `--ndjson`, `ephemeral` (env stays 0), `rid` echo & `heartbeats` across 2 exchanges."""
-    f1: dict[str, Any] = {"cmd": "def _probe1 : Nat := 1"}
-    f2: dict[str, Any] = {"cmd": "def _probe2 : Nat := 2", "env": 0}
-    if expect_ephemeral:
-        f2["ephemeral"] = True
-    if expect_rid:
-        f1["rid"] = "probe-1"
-        f2["rid"] = "probe-2"
-    payload = json.dumps(f1) + "\n\n" + json.dumps(f2) + "\n\n"
+    expect_failure_goals: bool = False,
+    expect_stats: bool = False,
+    expect_cancel_fd: bool = False,
+) -> tuple[bool, bool, bool, bool, bool, bool, bool]:
+    """Live incremental NDJSON behavioral probe.
+
+    Returns `(ndjson_ok, eph_ok, rid_ok, hb_ok, fg_ok, cancel_fd_ok, dynlib_stderr_ok)`.
+    """
+    probe_env = dict(env)
+    probe_env.pop("LEAN_REPL_CANCEL_FD", None)
+    probe_env.pop("LEAN_SERVER_PRECOMPILED_SO", None)
+
+    cmd = [repl_bin, "--ndjson"]
+    for p in dynlib_paths or []:
+        cmd.extend(["--load-dynlib", p])
+
+    c_r: int | None = None
+    c_w: int | None = None
+    pass_fds: tuple[int, ...] = ()
+    if expect_cancel_fd:
+        try:
+            c_r, c_w = os.pipe()
+            os.set_inheritable(c_r, True)
+            probe_env["LEAN_REPL_CANCEL_FD"] = str(c_r)
+            pass_fds = (c_r,)
+        except OSError:
+            c_r = c_w = None
+
+    proc: subprocess.Popen[str] | None = None
     try:
-        p = subprocess.run(
-            [repl_bin, "--ndjson"],
+        proc = subprocess.Popen(
+            cmd,
             cwd=project_dir,
-            env=env,
-            input=payload,
-            capture_output=True,
+            env=probe_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=10,
+            bufsize=1,
+            pass_fds=pass_fds,
         )
     except (OSError, subprocess.SubprocessError):
-        return False, False, False, False
-    if p.returncode != 0:
-        return False, False, False, False
-    lines = [ln for ln in p.stdout.splitlines() if ln.strip()]
-    if len(lines) != 2:
-        return False, False, False, False
+        if c_r is not None:
+            os.close(c_r)
+        if c_w is not None:
+            os.close(c_w)
+        return False, False, False, False, False, False, False
+    finally:
+        if c_r is not None:
+            try:
+                os.close(c_r)
+            except OSError:
+                pass
+
+    deadline = time.monotonic() + 10.0
+
+    def exchange(obj: dict[str, Any]) -> dict[str, Any] | None:
+        assert proc is not None and proc.stdin is not None and proc.stdout is not None
+        try:
+            proc.stdin.write(json.dumps(obj) + "\n")
+            proc.stdin.flush()
+        except OSError:
+            return None
+        ln = _readline_with_deadline(proc.stdout, deadline)
+        if not ln:
+            return None
+        try:
+            parsed = json.loads(ln)
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError:
+            return None
+
     try:
-        r1 = json.loads(lines[0])
-        r2 = json.loads(lines[1])
-    except json.JSONDecodeError:
-        return False, False, False, False
-    ndjson_ok = isinstance(r1, dict) and isinstance(r2, dict) and "env" in r1 and "env" in r2
-    if not ndjson_ok:
-        return False, False, False, False
-    eph_ok = expect_ephemeral and r1.get("env") == 0 and r2.get("env") == 0
-    rid_ok = expect_rid and r1.get("rid") == "probe-1" and r2.get("rid") == "probe-2"
-    hb_ok = (
-        expect_heartbeats
-        and isinstance(r1.get("heartbeats"), int)
-        and isinstance(r2.get("heartbeats"), int)
-    )
-    return True, eph_ok, rid_ok, hb_ok
+        f1: dict[str, Any] = {"cmd": "def _probe1 : Nat := 1"}
+        f2: dict[str, Any] = {"cmd": "def _probe2 : Nat := 2", "env": 0}
+        if expect_ephemeral:
+            f2["ephemeral"] = True
+        if expect_rid:
+            f1["rid"] = "probe-1"
+            f2["rid"] = "probe-2"
+        if expect_failure_goals:
+            f2["infotree"] = "failure_goals"
+
+        r1 = exchange(f1)
+        if r1 is None or type(r1.get("env")) is not int:
+            return False, False, False, False, False, False, False
+        r2 = exchange(f2)
+        if r2 is None or type(r2.get("env")) is not int:
+            return False, False, False, False, False, False, False
+
+        eph_ok = expect_ephemeral and r1["env"] == 0 and r2["env"] == 0
+        if eph_ok and expect_stats:
+            rs = exchange({"stats": True, **({"rid": "probe-st"} if expect_rid else {})})
+            if rs is not None and type(rs.get("cmdStatesSize")) is int and rs["cmdStatesSize"] != 1:
+                eph_ok = False
+
+        rid_ok = expect_rid and r1.get("rid") == "probe-1" and r2.get("rid") == "probe-2"
+        hb_ok = (
+            expect_heartbeats
+            and type(r1.get("heartbeats")) is int
+            and type(r2.get("heartbeats")) is int
+        )
+
+        fg_ok = expect_failure_goals and r2.get("infotree") == []
+        if fg_ok:
+            f3: dict[str, Any] = {
+                "cmd": "example : False := by trivial",
+                "env": 0,
+                "infotree": "failure_goals",
+            }
+            if eph_ok:
+                f3["ephemeral"] = True
+            if expect_rid:
+                f3["rid"] = "probe-fg"
+            r3 = exchange(f3)
+            fg_ok = False
+            if r3 is not None:
+                it = r3.get("infotree")
+                if isinstance(it, list) and len(it) == 1 and isinstance(it[0], dict):
+                    nd = it[0].get("node")
+                    if isinstance(nd, dict) and isinstance(nd.get("goalsBefore"), list) and len(nd["goalsBefore"]) >= 1:
+                        fg_ok = True
+
+        if proc.stdin:
+            proc.stdin.close()
+        if c_w is not None:
+            try:
+                os.close(c_w)
+            except OSError:
+                pass
+            c_w = None
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        stderr_txt = proc.stderr.read() if proc.stderr else ""
+        cancel_fd_ok = expect_cancel_fd and ("warning: cancel fd" not in stderr_txt)
+        dynlib_stderr_ok = "warning: could not load" not in stderr_txt
+        return True, eph_ok, rid_ok, hb_ok, fg_ok, cancel_fd_ok, dynlib_stderr_ok
+    finally:
+        if c_w is not None:
+            try:
+                os.close(c_w)
+            except OSError:
+                pass
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except OSError:
+                pass
+
+
+def compute_dynlib_fingerprint(paths: list[str]) -> str | None:
+    """Compute a deterministic BLAKE2b digest over existing precompiled tactic `.so` files."""
+    existing = [os.path.realpath(p) for p in paths if p and os.path.isfile(p)]
+    if not existing:
+        return None
+    h = hashlib.blake2b(digest_size=12)
+    for p in existing:
+        h.update(os.path.basename(p).encode("utf-8"))
+        try:
+            with open(p, "rb") as f:
+                while True:
+                    chunk = f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+        except OSError:
+            return None
+    return h.hexdigest()
 
 
 def probe_repl_capabilities(
@@ -473,21 +698,45 @@ def probe_repl_capabilities(
     env: dict[str, str],
     project_dir: str,
     zygote_socket: str | None = None,
+    *,
+    dynlib_spec: str | None = None,
 ) -> ReplCapabilities:
-    """Probe REPL capabilities with immediate stdin EOF so stock `repl` never hangs."""
+    """Probe REPL capabilities with immediate stdin EOF and live NDJSON behavioral verification."""
     ndjson = False
     ephemeral = False
     leak_env = False
     rid = False
     heartbeats = False
+    failure_goals = False
+    cancel_fd = False
+    load_dynlib = False
+    fast_sorry_scan = False
     native_snapshots = False
+    native_tactics = False
+    native_tactics_sha: str | None = None
 
-    # 1. Explicit `--capabilities` JSON probe (immediate EOF prevents hanging stock repl!)
+    repro_mode = is_repro_profile()
+    raw_dynlibs = env.get("LEAN_SERVER_PRECOMPILED_SO", "") if dynlib_spec is None else dynlib_spec
+    dynlib_paths: list[str] = []
+    dynlibs_valid = False
+    if raw_dynlibs and not repro_mode:
+        dynlib_paths, dynlibs_valid = resolve_dynlib_paths(raw_dynlibs, project_dir)
+
+    clean_env = dict(env)
+    clean_env.pop("LEAN_REPL_CANCEL_FD", None)
+    clean_env.pop("LEAN_SERVER_PRECOMPILED_SO", None)
+
+    cap_cmd = [repl_bin, "--capabilities"]
+    if dynlibs_valid and dynlib_paths:
+        for p in dynlib_paths:
+            cap_cmd.extend(["--load-dynlib", p])
+
+    # 1. Explicit `--capabilities` JSON probe (immediate EOF prevents hanging stock repl)
     try:
         p = subprocess.run(
-            [repl_bin, "--capabilities"],
+            cap_cmd,
             cwd=project_dir,
-            env=env,
+            env=clean_env,
             input="",
             capture_output=True,
             text=True,
@@ -500,40 +749,79 @@ def probe_repl_capabilities(
                 adv_eph = bool(caps_obj.get("ephemeral", False))
                 adv_rid = bool(caps_obj.get("rid", False) or caps_obj.get("rid_echo", False))
                 adv_hb = bool(caps_obj.get("heartbeats", False))
+                adv_fg = bool(caps_obj.get("failure_goals", False) or caps_obj.get("infotree_failure_goals", False))
+                adv_stats = bool(caps_obj.get("stats", False))
+                adv_cancel = bool(caps_obj.get("cancel_fd", False))
+                load_dynlib = bool(caps_obj.get("load_dynlib", False))
+                fast_sorry_scan = bool(caps_obj.get("fast_sorry_scan", False))
+                leak_env = bool(caps_obj.get("leak_env", False))
+
+                # Re-verify optional dynlib sidecars against reported Lean githash
+                reported_githash = caps_obj.get("lean_githash")
+                if dynlibs_valid and dynlib_paths and isinstance(reported_githash, str) and reported_githash:
+                    dynlib_paths, dynlibs_valid = resolve_dynlib_paths(
+                        raw_dynlibs, project_dir, expected_githash=reported_githash
+                    )
+
+                loaded_list = caps_obj.get("loaded_dynlibs")
+                failed_list = caps_obj.get("failed_dynlibs")
+                caps_dynlib_ok = (
+                    not repro_mode
+                    and load_dynlib
+                    and dynlibs_valid
+                    and bool(dynlib_paths)
+                    and isinstance(loaded_list, list)
+                    and not failed_list
+                    and all(dp in loaded_list for dp in dynlib_paths)
+                )
+
+                dynlib_probe_ok = False
                 if caps_obj.get("ndjson") is True:
-                    ndjson, ephemeral, rid, heartbeats = _probe_ndjson_two_exchanges(
+                    ndjson, ephemeral, rid, heartbeats, failure_goals, cancel_fd, dynlib_probe_ok = _probe_ndjson_live(
                         repl_bin,
-                        env,
+                        clean_env,
                         project_dir,
+                        dynlib_paths=dynlib_paths if caps_dynlib_ok else None,
                         expect_ephemeral=adv_eph,
                         expect_rid=adv_rid,
                         expect_heartbeats=adv_hb,
+                        expect_failure_goals=adv_fg,
+                        expect_stats=adv_stats,
+                        expect_cancel_fd=adv_cancel,
                     )
                 else:
                     ephemeral = adv_eph
                     rid = adv_rid
                     heartbeats = adv_hb
-                leak_env = bool(caps_obj.get("leak_env", False))
+                    failure_goals = adv_fg
+                    cancel_fd = adv_cancel
+                    dynlib_probe_ok = caps_dynlib_ok
+
+                if caps_dynlib_ok and dynlib_probe_ok:
+                    sha = compute_dynlib_fingerprint(dynlib_paths)
+                    if sha:
+                        native_tactics = True
+                        native_tactics_sha = sha
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
         pass
 
-    # 2. Check Lean compiler native header snapshot flags (`--incr-header-save` / `--incr-load`)
+    # 2. Check Lean compiler native header snapshot flags
     try:
-        sysroot = env.get("LEAN_SYSROOT", "")
+        sysroot = clean_env.get("LEAN_SYSROOT", "")
         lean_bin = os.path.join(sysroot, "bin", "lean") if sysroot else ""
         if not lean_bin or not os.path.isfile(lean_bin):
             lean_bin = "lean"
         p_lean = subprocess.run(
             [lean_bin, "--help"],
             cwd=project_dir,
-            env=env,
+            env=clean_env,
             input="",
             capture_output=True,
             text=True,
             timeout=5,
         )
         help_txt = (p_lean.stdout or "") + "\n" + (p_lean.stderr or "")
-        if "--incr-header-save" in help_txt and "--incr-load" in help_txt:
+        if p_lean.returncode == 0 and "--incr-header-save" in help_txt and "--incr-load" in help_txt:
             native_snapshots = True
     except (OSError, subprocess.SubprocessError):
         pass
@@ -546,7 +834,12 @@ def probe_repl_capabilities(
             s.settimeout(1.0)
             s.connect(zygote_socket)
             s.sendall(b'{"op":"ping"}\n')
-            resp = s.recv(512)
+            resp = b""
+            while b"\n" not in resp and len(resp) < 4096:
+                chunk = s.recv(512)
+                if not chunk:
+                    break
+                resp += chunk
             if resp.strip().startswith(b"{"):
                 obj = json.loads(resp.decode("utf-8"))
                 if obj.get("status") == "ok":
@@ -556,18 +849,22 @@ def probe_repl_capabilities(
         finally:
             s.close()
 
-    import shutil as _shutil
-
     return ReplCapabilities(
         ndjson=ndjson,
         ephemeral=ephemeral,
         leak_env=leak_env,
         rid=rid,
         heartbeats=heartbeats,
+        failure_goals=failure_goals,
+        cancel_fd=cancel_fd,
+        load_dynlib=load_dynlib,
+        fast_sorry_scan=fast_sorry_scan,
+        native_tactics=native_tactics,
+        native_tactics_sha=native_tactics_sha,
         native_header_snapshots=native_snapshots,
         zygote_available=zygote_ok,
         zygote_socket=zygote_socket if zygote_ok else None,
-        bwrap_available=bool(_shutil.which("bwrap")),
+        bwrap_available=bool(shutil.which("bwrap")),
     )
 
 
@@ -578,22 +875,15 @@ def build_bwrap_prefix(
     lean_path: str = "",
     *,
     ld_library_path: str = "",
+    extra_ro_paths: tuple[str, ...] | list[str] = (),
     unshare_pid: bool = True,
     bwrap_bin: str | None = None,
 ) -> list[str] | None:
-    """Build opt-in `bwrap` isolation prefix (network/PID namespace + read-only toolchains).
-
-    With `unshare_pid=True`, `bwrap` remains PID 1 inside the namespace and `repl` is its child.
-    """
-    import shutil as _shutil
-
-    bwrap = bwrap_bin or _shutil.which("bwrap")
+    """Build opt-in `bwrap` isolation prefix (network/PID namespace + read-only toolchains)."""
+    bwrap = bwrap_bin or shutil.which("bwrap")
     if not bwrap:
         return None
-    cmd: list[str] = [
-        bwrap,
-        "--unshare-net",
-    ]
+    cmd: list[str] = [bwrap, "--unshare-net"]
     if unshare_pid:
         cmd.append("--unshare-pid")
     cmd.extend([
@@ -603,14 +893,12 @@ def build_bwrap_prefix(
         "--dev", "/dev",
         "--tmpfs", "/tmp",
     ])
-    # Read-only system runtime dirs
     for sys_dir in ("/usr", "/lib", "/lib64", "/bin", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d"):
         if os.path.exists(sys_dir):
             cmd.extend(["--ro-bind", sys_dir, sys_dir])
 
-    # Read-only Lean toolchain, REPL binary parent, project_dir, LEAN_PATH, and LD_LIBRARY_PATH roots
     ro_paths: list[str] = []
-    for raw in (lean_sysroot, os.path.dirname(os.path.realpath(repl_bin)), project_dir):
+    for raw in (lean_sysroot, os.path.dirname(os.path.realpath(repl_bin)), project_dir, *extra_ro_paths):
         if raw and os.path.exists(raw):
             ro_paths.append(os.path.realpath(raw))
     for path_var in (lean_path, ld_library_path):
@@ -642,7 +930,7 @@ def get_repl_launch_spec(
     stream_limit: int = DEFAULT_STREAM_READER_LIMIT,
     base_env: dict[str, str] | None = None,
 ) -> ReplLaunchSpec:
-    """Build a resolved ReplLaunchSpec with probed capabilities and CPU topology."""
+    """Build a resolved ReplLaunchSpec with verified capabilities and CPU topology."""
     real_project = os.path.realpath(project_dir)
     real_repl = os.path.realpath(repl_bin) if os.path.exists(repl_bin) else repl_bin
     toolchain = read_lean_toolchain(real_project)
@@ -659,14 +947,32 @@ def get_repl_launch_spec(
         for k, v in mimalloc_env.items():
             env[k] = str(v)
 
+    # Always strip inherited cancel FD and pass dynlibs strictly via CLI args (single channel).
+    env.pop("LEAN_REPL_CANCEL_FD", None)
+    repro_mode = is_repro_profile()
+    precompiled_so = os.environ.get("LEAN_SERVER_PRECOMPILED_SO", "").strip() or env.get("LEAN_SERVER_PRECOMPILED_SO", "").strip()
+    env.pop("LEAN_SERVER_PRECOMPILED_SO", None)
+
     caps = (
-        probe_repl_capabilities(real_repl, env, real_project, zygote_socket=zygote_socket)
+        probe_repl_capabilities(
+            real_repl,
+            env,
+            real_project,
+            zygote_socket=zygote_socket,
+            dynlib_spec="" if repro_mode else precompiled_so,
+        )
         if probe_capabilities
         else ReplCapabilities()
     )
 
     use_ndjson = prefer_ndjson and caps.ndjson
-    args: tuple[str, ...] = ("--ndjson",) if use_ndjson else ()
+    arg_list: list[str] = ["--ndjson"] if use_ndjson else []
+    if caps.native_tactics and precompiled_so and not repro_mode:
+        resolved_libs, ok_libs = resolve_dynlib_paths(precompiled_so, real_project)
+        if ok_libs:
+            for p in resolved_libs:
+                arg_list.extend(["--load-dynlib", p])
+    args: tuple[str, ...] = tuple(arg_list)
     protocol = "ndjson" if use_ndjson else "pretty_double_newline"
     topo = discover_cpu_topology()
     bounded_limit = min(max(stream_limit, 1024 * 1024), MAX_STREAM_READER_LIMIT)
@@ -691,7 +997,7 @@ _PAGE_SIZE_KB = os.sysconf("SC_PAGE_SIZE") // 1024 if hasattr(os, "sysconf") els
 
 
 def read_proc_rss_kb(pid: int) -> int | None:
-    """Fast (<50us) resident pages read via /proc/<pid>/statm (includes shared pages!)."""
+    """Fast (<50us) resident pages read via /proc/<pid>/statm (includes shared pages)."""
     try:
         raw = Path(f"/proc/{pid}/statm").read_text(encoding="ascii").split()
         if len(raw) >= 2:
@@ -750,6 +1056,8 @@ async def spawn_from_zygote(
                 if not chunk:
                     raise ConnectionError("Zygote closed socket before child-ready ACK")
                 raw_reply += chunk
+                if len(raw_reply) > 65536:
+                    raise RuntimeError("Zygote ACK exceeded 64 KiB limit")
             reply = json.loads(raw_reply.decode("utf-8"))
             if "error" in reply or not reply.get("ready"):
                 raise RuntimeError(f"Zygote fork failed or not ready: {reply}")
@@ -764,31 +1072,32 @@ async def spawn_from_zygote(
                 except OSError:
                     pass
 
+    parent_fds_owned = True
     try:
         pid, pgid = await loop.run_in_executor(None, _request_fork)
-    except Exception:
-        for parent_fd in (in_w, out_r, err_r):
-            try:
-                os.close(parent_fd)
-            except OSError:
-                pass
+        bounded_limit = min(max(stream_limit, 1024 * 1024), MAX_STREAM_READER_LIMIT)
+        stdout_reader = asyncio.StreamReader(limit=bounded_limit)
+        stderr_reader = asyncio.StreamReader(limit=bounded_limit)
+        stdout_proto = asyncio.StreamReaderProtocol(stdout_reader)
+        stderr_proto = asyncio.StreamReaderProtocol(stderr_reader)
+
+        out_file = os.fdopen(out_r, "rb", buffering=0)
+        err_file = os.fdopen(err_r, "rb", buffering=0)
+        in_file = os.fdopen(in_w, "wb", buffering=0)
+        parent_fds_owned = False
+
+        await loop.connect_read_pipe(lambda: stdout_proto, out_file)
+        await loop.connect_read_pipe(lambda: stderr_proto, err_file)
+
+        stdin_proto = asyncio.streams.FlowControlMixin()
+        stdin_transport, _ = await loop.connect_write_pipe(lambda: stdin_proto, in_file)
+        stdin_writer = asyncio.StreamWriter(stdin_transport, stdin_proto, None, loop)
+        return pid, pgid, stdout_reader, stdin_writer, stderr_reader
+    except BaseException:
+        if parent_fds_owned:
+            for parent_fd in (in_w, out_r, err_r):
+                try:
+                    os.close(parent_fd)
+                except OSError:
+                    pass
         raise
-
-    bounded_limit = min(max(stream_limit, 1024 * 1024), MAX_STREAM_READER_LIMIT)
-    stdout_reader = asyncio.StreamReader(limit=bounded_limit)
-    stderr_reader = asyncio.StreamReader(limit=bounded_limit)
-    stdout_proto = asyncio.StreamReaderProtocol(stdout_reader)
-    stderr_proto = asyncio.StreamReaderProtocol(stderr_reader)
-
-    out_file = os.fdopen(out_r, "rb", buffering=0)
-    err_file = os.fdopen(err_r, "rb", buffering=0)
-    in_file = os.fdopen(in_w, "wb", buffering=0)
-
-    await loop.connect_read_pipe(lambda: stdout_proto, out_file)
-    await loop.connect_read_pipe(lambda: stderr_proto, err_file)
-
-    stdin_proto = asyncio.streams.FlowControlMixin()
-    stdin_transport, _ = await loop.connect_write_pipe(lambda: stdin_proto, in_file)
-    stdin_writer = asyncio.StreamWriter(stdin_transport, stdin_proto, None, loop)
-
-    return pid, pgid, stdout_reader, stdin_writer, stderr_reader

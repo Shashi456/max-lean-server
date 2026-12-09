@@ -213,9 +213,20 @@ def create_app(
         )
         _maybe_pin_orchestrator(launch_spec)
 
-        workspace_fp = str(
+        base_ws_fp = str(
             getattr(launch_spec, "workspace_fingerprint", None) or cfg.lean_version
         )
+        caps_init = getattr(launch_spec, "capabilities", None)
+        raw_prof = os.environ.get("LEAN_SERVER_PROFILE", "throughput").strip().lower()
+        nt_sha = (
+            str(getattr(caps_init, "native_tactics_sha", "") or "")
+            if (
+                bool(getattr(caps_init, "native_tactics", False))
+                and raw_prof not in ("repro", "reproducible", "physical")
+            )
+            else ""
+        )
+        workspace_fp = f"{base_ws_fp}|nt={nt_sha}" if nt_sha else base_ws_fp
         cache_enabled = os.environ.get("LEAN_SERVER_CACHE_ENABLED", "1").strip().lower() not in (
             "0",
             "false",
@@ -246,7 +257,7 @@ def create_app(
         rid_active = bool(getattr(caps, "rid_echo", False) or getattr(caps, "rid", False))
         hb_active = bool(getattr(caps, "heartbeats", False))
         logger.info(
-            "Starting Kimina Lean Server v{} Step 7 (lean={}, fp={}, cache={}, singleflight={}, max_mb={}, orjson={}, protocol={}, ndjson={}, ephemeral={}, leak_env={}, rid_echo={}, heartbeats={}, zygote={}, tmpfs={})",
+            "Starting Kimina Lean Server v{} (lean={}, fp={}, cache={}, singleflight={}, max_mb={}, orjson={}, protocol={}, ndjson={}, ephemeral={}, leak_env={}, rid_echo={}, heartbeats={}, zygote={}, tmpfs={})",
             __version__,
             cfg.lean_version,
             workspace_fp[:12],

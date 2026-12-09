@@ -39,7 +39,7 @@ class Settings(BaseSettings):
     database_url: str | None = None
 
     model_config = SettingsConfigDict(
-        env_file=".env", env_file_encoding="utf-8", env_prefix="LEAN_SERVER_"
+        env_file=".env", env_file_encoding="utf-8", env_prefix="LEAN_SERVER_", extra="ignore"
     )
 
     @field_validator("max_repl_mem", mode="before")

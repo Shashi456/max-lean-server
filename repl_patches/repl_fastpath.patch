@@ -1,7 +1,80 @@
-diff -ru a/REPL/Frontend.lean b/REPL/Frontend.lean
---- a/REPL/Frontend.lean	2026-12-08 15:49:39
-+++ b/REPL/Frontend.lean	2026-12-09 14:23:20
-@@ -34,10 +34,18 @@
+diff --git a/REPL/Frontend.lean b/REPL/Frontend.lean
+index 81575ed..9a464cf 100644
+--- a/REPL/Frontend.lean
++++ b/REPL/Frontend.lean
+@@ -15,12 +15,68 @@ Wrapper for `IO.processCommands` that enables info states, and returns
+ * messages
+ * info trees
+ -/
++private partial def collectCommandState
++    (initialSnap : Language.Lean.CommandParsedSnapshot)
++    (t : Task Language.Lean.CommandParsedSnapshot)
++    (commands : Array Language.Lean.CommandParsedSnapshot) : Command.State :=
++  let snap := t.get
++  let commands := commands.push snap
++  if let some next := snap.nextCmdSnap? then
++    collectCommandState initialSnap next.task commands
++  else
++    let messages := Language.toSnapshotTree initialSnap
++      |>.getAll.map (·.diagnostics.msgLog)
++      |>.foldl (· ++ ·) {}
++    let trees := commands.map (·.elabSnap.infoTreeSnap.get.infoTree?) |>.filterMap id |>.toPArray'
++    { snap.elabSnap.resultSnap.get.cmdState with messages, infoState.trees := trees }
++
++private def processCommandsCancellable
++    (inputCtx : Parser.InputContext) (parserState : Parser.ModuleParserState)
++    (commandState : Command.State) (tk : IO.CancelToken) :
++    IO (Except Bool Command.State) := do
++  if ← tk.isSet then
++    return .error false
++  let task ← Language.Lean.processCommands inputCtx parserState commandState none
++  let rootTask : Language.SnapshotTask Language.Lean.CommandParsedSnapshot := {
++    stx? := none
++    cancelTk? := none
++    task := task
++  }
++  let cancelProm ← IO.Promise.new
++  tk.onSet do
++    rootTask.cancelRec
++    cancelProm.resolve ()
++  let initialSnap := task.get
++  let waitAllTask ← (Language.toSnapshotTree initialSnap).waitAll
++  let doneTask : Task Bool := waitAllTask.map (sync := true) fun _ => true
++  let cancelTask : Task Bool := cancelProm.result?.map (sync := true) fun _ => false
++  let finished ← IO.waitAny [doneTask, cancelTask]
++  cancelProm.resolve ()
++  Runtime.hold tk
++  if !finished || (← tk.isSet) then
++    rootTask.cancelRec
++    let deadline := (← IO.monoMsNow) + 50
++    let mut quiescent ← IO.hasFinished doneTask
++    while !quiescent do
++      if (← IO.monoMsNow) >= deadline then break
++      IO.sleep 5
++      quiescent ← IO.hasFinished doneTask
++    return .error (!quiescent)
++  return .ok (collectCommandState initialSnap task #[])
++
+ def processCommandsWithInfoTrees
+     (inputCtx : Parser.InputContext) (parserState : Parser.ModuleParserState)
+-    (commandState : Command.State) : IO (Command.State × List Message × List InfoTree) := do
++    (commandState : Command.State) (cancelTk? : Option IO.CancelToken := none) :
++    IO (Except Bool (Command.State × List Message × List InfoTree)) := do
+   let commandState := { commandState with infoState.enabled := true }
+-  let s ← IO.processCommands inputCtx parserState commandState <&> Frontend.State.commandState
+-  pure (s, s.messages.toList, s.infoState.trees.toList)
++  match cancelTk? with
++  | some tk =>
++    match ← processCommandsCancellable inputCtx parserState commandState tk with
++    | .error isDirty => return .error isDirty
++    | .ok s => return .ok (s, s.messages.toList, s.infoState.trees.toList)
++  | none =>
++    let s ← IO.processCommands inputCtx parserState commandState <&> Frontend.State.commandState
++    return .ok (s, s.messages.toList, s.infoState.trees.toList)
+ 
+ /--
+ Process some text input, with or without an existing command state.
+@@ -34,10 +90,18 @@ Returns:
  3. List of messages
  4. List of info trees
  -/
@@ -14,15 +87,16 @@ diff -ru a/REPL/Frontend.lean b/REPL/Frontend.lean
 +
  def processInput (input : String) (cmdState? : Option Command.State)
 -    (opts : Options := {}) (fileName : Option String := none) :
-+    (opts : Options := {}) (fileName : Option String := none)
-+    (leakEnv : Bool := false) :
-     IO (Command.State × Command.State × List Message × List InfoTree) := unsafe do
+-    IO (Command.State × Command.State × List Message × List InfoTree) := unsafe do
 -  Lean.initSearchPath (← Lean.findSysroot)
++    (opts : Options := {}) (fileName : Option String := none)
++    (leakEnv : Bool := false) (cancelTk? : Option IO.CancelToken := none) :
++    IO (Except Bool (Command.State × Command.State × List Message × List InfoTree)) := unsafe do
 +  ensureSearchPathInitialized
    enableInitializersExecution
    let fileName   := fileName.getD "<input>"
    let inputCtx   := Parser.mkInputContext input fileName
-@@ -45,11 +53,14 @@
+@@ -45,13 +109,20 @@ def processInput (input : String) (cmdState? : Option Command.State)
    match cmdState? with
    | none => do
      -- Split the processing into two phases to prevent self-reference in proofs in tactic mode
@@ -35,17 +109,26 @@ diff -ru a/REPL/Frontend.lean b/REPL/Frontend.lean
 +    let (env, headerMessages) ← processHeader header opts headerMessages inputCtx (leakEnv := leakEnv)
 +    let headerOnlyState := Command.mkState env headerMessages opts
 +    if headerMessages.hasErrors then
-+      return (headerOnlyState, headerOnlyState, headerMessages.toList, [])
-+    let (cmdState, bodyMessages, trees) ← processCommandsWithInfoTrees inputCtx parserState { headerOnlyState with messages := {} }
-+    let allMessages := headerMessages.toList ++ bodyMessages
-+    return ({ headerOnlyState with messages := {} }, cmdState, allMessages, trees)
++      return .ok (headerOnlyState, headerOnlyState, headerMessages.toList, [])
++    match ← processCommandsWithInfoTrees inputCtx parserState { headerOnlyState with messages := {} } cancelTk? with
++    | .error isDirty => return .error isDirty
++    | .ok (cmdState, bodyMessages, trees) =>
++      let allMessages := headerMessages.toList ++ bodyMessages
++      return .ok ({ headerOnlyState with messages := {} }, cmdState, allMessages, trees)
  
    | some cmdStateBefore => do
      let parserState : Parser.ModuleParserState := {}
-diff -ru a/REPL/JSON.lean b/REPL/JSON.lean
---- a/REPL/JSON.lean	2026-12-08 15:49:39
-+++ b/REPL/JSON.lean	2026-12-09 14:23:20
-@@ -19,6 +19,14 @@
+-    let (cmdStateAfter, messages, trees) ← processCommandsWithInfoTrees inputCtx parserState cmdStateBefore
+-    return (cmdStateBefore, cmdStateAfter, messages, trees)
++    match ← processCommandsWithInfoTrees inputCtx parserState cmdStateBefore cancelTk? with
++    | .error isDirty => return .error isDirty
++    | .ok (cmdStateAfter, messages, trees) =>
++      return .ok (cmdStateBefore, cmdStateAfter, messages, trees)
+diff --git a/REPL/JSON.lean b/REPL/JSON.lean
+index aaeec55..bae2bfc 100644
+--- a/REPL/JSON.lean
++++ b/REPL/JSON.lean
+@@ -19,6 +19,14 @@ structure CommandOptions where
    Anything else is ignored.
    -/
    infotree : Option String
@@ -60,7 +143,7 @@ diff -ru a/REPL/JSON.lean b/REPL/JSON.lean
  
  /-- Run Lean commands.
  If `env = none`, starts a new session (in which you can use `import`).
-@@ -127,6 +135,8 @@
+@@ -127,6 +135,8 @@ structure CommandResponse where
    sorries : List Sorry := []
    tactics : List Tactic := []
    infotree : Option Json := none
@@ -69,7 +152,7 @@ diff -ru a/REPL/JSON.lean b/REPL/JSON.lean
  deriving FromJson
  
  def Json.nonemptyList [ToJson α] (k : String) : List α → List (String × Json)
-@@ -139,7 +149,9 @@
+@@ -139,7 +149,9 @@ instance : ToJson CommandResponse where
      Json.nonemptyList "messages" r.messages,
      Json.nonemptyList "sorries" r.sorries,
      Json.nonemptyList "tactics" r.tactics,
@@ -80,7 +163,7 @@ diff -ru a/REPL/JSON.lean b/REPL/JSON.lean
    ]
  
  /--
-@@ -165,11 +177,18 @@
+@@ -165,10 +177,21 @@ instance : ToJson ProofStepResponse where
      [("proofStatus", r.proofStatus)]
    ]
  
@@ -90,23 +173,24 @@ diff -ru a/REPL/JSON.lean b/REPL/JSON.lean
    message : String
 -deriving ToJson, FromJson
 +  rid : Option String := none
++  cancelled : Option Bool := none
++  dirty : Option Bool := none
 +deriving FromJson
- 
++
 +instance : ToJson Error where
 +  toJson e := Json.mkObj <| .flatten [
 +    [("message", toJson e.message)],
-+    match e.rid with | some rid => [("rid", toJson rid)] | none => []
++    match e.rid with | some rid => [("rid", toJson rid)] | none => [],
++    match e.cancelled with | some c => [("cancelled", toJson c)] | none => [],
++    match e.dirty with | some d => [("dirty", toJson d)] | none => []
 +  ]
-+
+ 
  structure PickleEnvironment where
    env : Nat
-   pickleTo : System.FilePath
-@@ -187,6 +206,15 @@
- structure UnpickleProofState where
-   unpickleProofStateFrom : System.FilePath
+@@ -189,4 +212,13 @@ structure UnpickleProofState where
    env : Option Nat
-+deriving ToJson, FromJson
-+
+ deriving ToJson, FromJson
+ 
 +structure StatsRequest where
 +  stats : Bool
 +deriving ToJson, FromJson
@@ -114,13 +198,201 @@ diff -ru a/REPL/JSON.lean b/REPL/JSON.lean
 +structure StatsResponse where
 +  cmdStatesSize : Nat
 +  proofStatesSize : Nat
- deriving ToJson, FromJson
- 
++deriving ToJson, FromJson
++
  end REPL
-diff -ru a/REPL/Main.lean b/REPL/Main.lean
---- a/REPL/Main.lean	2026-12-08 15:49:39
-+++ b/REPL/Main.lean	2026-12-09 14:23:20
-@@ -95,7 +95,7 @@
+diff --git a/REPL/Lean/InfoTree.lean b/REPL/Lean/InfoTree.lean
+index 93ec423..fb307c6 100644
+--- a/REPL/Lean/InfoTree.lean
++++ b/REPL/Lean/InfoTree.lean
+@@ -27,11 +27,11 @@ namespace Lean.Syntax
+ 
+ /-- Check if a `Syntax` is an explicit invocation of the `sorry` tactic. -/
+ def isSorryTactic (stx : Syntax) : Bool :=
+-  s!"{stx}" = "(Tactic.tacticSorry \"sorry\")"
++  stx.isOfKind ``Parser.Tactic.tacticSorry
+ 
+ /-- Check if a `Syntax` is an explicit `sorry` term. -/
+ def isSorryTerm (stx : Syntax) : Bool :=
+-  s!"{stx}" = "(Term.sorry \"sorry\")"
++  stx.isOfKind ``Parser.Term.sorry
+ 
+ end Lean.Syntax
+ 
+diff --git a/REPL/Lean/InfoTree/ToJson.lean b/REPL/Lean/InfoTree/ToJson.lean
+index 2598bb0..e775fc0 100644
+--- a/REPL/Lean/InfoTree/ToJson.lean
++++ b/REPL/Lean/InfoTree/ToJson.lean
+@@ -62,10 +62,19 @@ structure TacticInfo.Json where
+   stx : Syntax.Json
+   goalsBefore : List String
+   goalsAfter : List String
+-deriving ToJson
++  truncated : Option Bool := none
++
++instance : ToJson TacticInfo.Json where
++  toJson t := Json.mkObj <| .flatten [
++    [("name", toJson t.name),
++     ("stx", toJson t.stx),
++     ("goalsBefore", toJson t.goalsBefore),
++     ("goalsAfter", toJson t.goalsAfter)],
++    match t.truncated with | some b => [("truncated", toJson b)] | none => []
++  ]
+ 
+ -- Note: this is not responsible for converting the children to Json.
+-def TacticInfo.toJson (i : TacticInfo) (ctx : ContextInfo) : IO TacticInfo.Json := do
++def TacticInfo.toJson (i : TacticInfo) (ctx : ContextInfo) (includeAfter := true) : IO TacticInfo.Json := do
+   return {
+     name := i.name?
+     stx :=
+@@ -75,7 +84,119 @@ def TacticInfo.toJson (i : TacticInfo) (ctx : ContextInfo) : IO TacticInfo.Json
+       argKinds := i.stx.argKinds,
+       range := i.stx.toRange ctx },
+     goalsBefore := (← i.goalState ctx).map Format.pretty,
+-    goalsAfter := (← i.goalStateAfter ctx).map Format.pretty }
++    goalsAfter := ← if includeAfter then
++      List.map Format.pretty <$> i.goalStateAfter ctx
++    else pure [] }
++
++private def truncateUtf8Bytes (s : String) (maxBytes : Nat) : String × Bool :=
++  if s.utf8ByteSize <= maxBytes then
++    (s, false)
++  else if maxBytes <= 3 then
++    ("...", true)
++  else
++    let limit := maxBytes - 3
++    let rec go (cs : List Char) (used : Nat) (acc : List Char) : String :=
++      match cs with
++      | [] => String.ofList acc.reverse ++ "..."
++      | c :: rest =>
++        let sz := c.utf8Size
++        if used + sz > limit then
++          String.ofList acc.reverse ++ "..."
++        else
++          go rest (used + sz) (c :: acc)
++    (go s.toList 0 [], true)
++
++private def fitFailureNode (node : TacticInfo.Json) (budget : Nat) : Option (Json × Nat) := Id.run do
++  let fullJson := Lean.toJson (InfoTreeNode.mk "TacticInfo" (some node) [])
++  let fullSz := (Json.compress fullJson).utf8ByteSize + 1
++  if fullSz <= budget then
++    return some (fullJson, fullSz)
++  if budget < 256 then
++    return none
++  let ppCap := min 4096 (max 64 (budget / 4))
++  let (pp', ppTrunc) := match node.stx.pp with
++    | some s =>
++      let (t, tr) := truncateUtf8Bytes s ppCap
++      (some t, tr)
++    | none => (none, false)
++  let mut keptGoals := node.goalsBefore.take 8
++  let mut listTrunc : Bool := node.goalsBefore.length != keptGoals.length
++  let overhead := (pp'.map String.utf8ByteSize |>.getD 0) + 320
++  let mut perGoal := max 32 ((if budget > overhead then budget - overhead else 64) / max 1 keptGoals.length)
++  for _ in [0:16] do
++    let mut trimmed : List String := []
++    let mut anyGTrunc := false
++    for g in keptGoals do
++      let (tg, gt) := truncateUtf8Bytes g perGoal
++      trimmed := trimmed ++ [tg]
++      anyGTrunc := anyGTrunc || gt
++    let cand : TacticInfo.Json := {
++      node with
++      stx := { node.stx with pp := pp' }
++      goalsBefore := trimmed
++      truncated := if ppTrunc || listTrunc || anyGTrunc then some true else node.truncated
++    }
++    let j := Lean.toJson (InfoTreeNode.mk "TacticInfo" (some cand) [])
++    let sz := (Json.compress j).utf8ByteSize + 1
++    if sz <= budget then
++      return some (j, sz)
++    if perGoal <= 16 then
++      if keptGoals.length > 1 then
++        keptGoals := keptGoals.take (max 1 (keptGoals.length / 2))
++        listTrunc := true
++      else
++        break
++    else
++      perGoal := max 16 ((perGoal * 7) / 10)
++  return none
++
++private structure FailureTactic where
++  info : TacticInfo
++  ctx : ContextInfo
++  range : Position × Position
++  span : Int × Int
++
++private def spanLe (a b : Int × Int) : Bool :=
++  a.1 < b.1 || (a.1 == b.1 && a.2 <= b.2)
++
++def InfoTree.failureGoals (trees : List InfoTree) (messages : List Message)
++    (maxBytes : Nat := 65536) : IO Json := do
++  let mut positions := #[]
++  for m in messages do
++    if m.severity == .error && !positions.contains m.pos then
++      positions := positions.push m.pos
++      if positions.size == 3 then break
++  let mut seen := #[]
++  let mut nodes := #[]
++  let mut usedBytes := 2
++  for pos in positions do
++    let best := trees.foldl (init := none) fun best tree => tree.foldInfo (closest pos) best
++    if let some hit := best then
++      unless seen.contains hit.range do
++        try
++          let node ← hit.info.toJson hit.ctx (includeAfter := false)
++          if usedBytes >= maxBytes then break
++          let rem := maxBytes - usedBytes
++          match fitFailureNode node rem with
++          | some (nodeJson, sz) =>
++            seen := seen.push hit.range
++            nodes := nodes.push nodeJson
++            usedBytes := usedBytes + sz
++          | none =>
++            if !nodes.isEmpty then break
++        catch _ => pure ()
++  return .arr nodes
++where
++  closest (pos : Position) (ctx : ContextInfo) (info : Info) (best : Option FailureTactic) :=
++    match info with
++    | .ofTacticInfo i => Id.run do
++      unless info.isOriginal do return best
++      let (start, stop) := i.range ctx
++      if pos.lt start || stop.lt pos then return best
++      let span : Int × Int := (Int.ofNat stop.line - start.line, Int.ofNat stop.column - start.column)
++      if best.any (fun b => spanLe b.span span) then return best
++      return some ⟨i, ctx, (start, stop), span⟩
++    | _ => best
+ 
+ structure CommandInfo.Json where
+   elaborator : Option Name
+diff --git a/REPL/Main.lean b/REPL/Main.lean
+index 1e68e45..6ea60f1 100644
+--- a/REPL/Main.lean
++++ b/REPL/Main.lean
+@@ -58,6 +58,13 @@ open Lean Elab
+ 
+ namespace REPL
+ 
++inductive CancelSlot where
++  | idle
++  | running (rid? : Option String) (tk : IO.CancelToken)
++  | cancelled
++
++abbrev ActiveCancelRef := IO.Ref CancelSlot
++
+ /-- The monadic state for the Lean REPL. -/
+ structure State where
+   /--
+@@ -72,6 +79,7 @@ structure State where
+   and report the numerical index for the recorded state at each sorry.
+   -/
+   proofStates : Array ProofSnapshot := #[]
++  activeCancelRef? : Option ActiveCancelRef := none
+ 
+ /--
+ The Lean REPL monad.
+@@ -95,7 +103,7 @@ def recordProofSnapshot (proofState : ProofSnapshot) : M m Nat := do
    return id
  
  def sorries (trees : List InfoTree) (env? : Option Environment) (rootGoals? : Option (List MVarId))
@@ -129,7 +401,7 @@ diff -ru a/REPL/Main.lean b/REPL/Main.lean
    trees.flatMap InfoTree.sorries |>.filter (fun t => match t.2.1 with
      | .term _ none => false
      | _ => true ) |>.mapM
-@@ -112,7 +112,7 @@
+@@ -112,7 +120,7 @@ def sorries (trees : List InfoTree) (env? : Option Environment) (rootGoals? : Op
            let s ← ProofSnapshot.create ctx lctx env? [] rootGoals? [t]
            pure ("\n".intercalate <| (← s.ppGoals).map fun s => s!"{s}", some s)
          | .term _ none => unreachable!
@@ -138,7 +410,7 @@ diff -ru a/REPL/Main.lean b/REPL/Main.lean
          return Sorry.of goal pos endPos proofStateId
  
  def ppTactic (ctx : ContextInfo) (stx : Syntax) : IO Format :=
-@@ -121,22 +121,30 @@
+@@ -121,22 +129,30 @@ def ppTactic (ctx : ContextInfo) (stx : Syntax) : IO Format :=
    catch _ =>
      pure "<failed to pretty print>"
  
@@ -153,14 +425,15 @@ diff -ru a/REPL/Main.lean b/REPL/Main.lean
        let tactic := Format.pretty (← ppTactic ctx stx)
 -      let proofStateId ← proofState.mapM recordProofSnapshot
 -      return Tactic.of goals tactic pos endPos proofStateId ns
+-
+-def collectRootGoalsAsSorries (trees : List InfoTree) (env? : Option Environment) : M m (List Sorry) := do
 +      let proofStateId ← if recordProofs then do
 +        let ps ← ProofSnapshot.create ctx none env? goals rootGoals
 +        some <$> recordProofSnapshot ps
 +      else
 +        pure none
 +      return Tactic.of goalsText tactic pos endPos proofStateId ns
- 
--def collectRootGoalsAsSorries (trees : List InfoTree) (env? : Option Environment) : M m (List Sorry) := do
++
 +def collectRootGoalsAsSorries (trees : List InfoTree) (env? : Option Environment)
 +    (recordProofs : Bool := true) : M m (List Sorry) := do
    trees.flatMap InfoTree.rootGoals |>.mapM
@@ -179,7 +452,7 @@ diff -ru a/REPL/Main.lean b/REPL/Main.lean
  
  
  private def collectFVarsAux : Expr → NameSet
-@@ -258,7 +266,7 @@
+@@ -258,7 +274,7 @@ def createProofStepReponse (proofState : ProofSnapshot) (old? : Option ProofSnap
  /-- Pickle a `CommandSnapshot`, generating a JSON response. -/
  def pickleCommandSnapshot (n : PickleEnvironment) : M m (CommandResponse ⊕ Error) := do
    match (← get).cmdStates[n.env]? with
@@ -188,7 +461,7 @@ diff -ru a/REPL/Main.lean b/REPL/Main.lean
    | some env =>
      discard <| env.pickle n.pickleTo
      return .inl { env := n.env }
-@@ -273,7 +281,7 @@
+@@ -273,7 +289,7 @@ def unpickleCommandSnapshot (n : UnpickleEnvironment) : M IO CommandResponse :=
  -- This generates a new identifier, which perhaps is not what we want?
  def pickleProofSnapshot (n : PickleProofState) : M m (ProofStepResponse ⊕ Error) := do
    match (← get).proofStates[n.proofState]? with
@@ -197,7 +470,7 @@ diff -ru a/REPL/Main.lean b/REPL/Main.lean
    | some proofState =>
      discard <| proofState.pickle n.pickleTo
      return .inl (← createProofStepReponse proofState)
-@@ -286,44 +294,65 @@
+@@ -286,51 +302,107 @@ def unpickleProofSnapshot (n : UnpickleProofState) : M IO (ProofStepResponse ⊕
      | some env => pure (some env, false)
      | none => pure (none, true)
    if notFound then
@@ -227,20 +500,49 @@ diff -ru a/REPL/Main.lean b/REPL/Main.lean
    let initialCmdState? := cmdSnapshot?.map fun c => c.cmdState
 -  let (initialCmdState, cmdState, messages, trees) ← try
 -    IO.processInput s.cmd initialCmdState?
-+  let hb0 ← IO.getNumHeartbeats
-+  let (initialCmdState, cmdState, rawMessages, trees) ← try
-+    IO.processInput s.cmd initialCmdState? (leakEnv := useLeakEnv)
-   catch ex =>
+-  catch ex =>
 -    return .inr ⟨ex.toString⟩
 -  let messages ← messages.mapM fun m => Message.of m
 -  -- For debugging purposes, sometimes we print out the trees here:
 -  -- trees.forM fun t => do IO.println (← t.format)
 -  let sorries ← sorries trees initialCmdState.env none
-+    return .inr { message := ex.toString, rid := s.rid }
++  let activeCancelRef? := (← get).activeCancelRef?
++  let cancelTk? ← activeCancelRef?.mapM fun ref => do
++    let tk ← IO.CancelToken.new
++    ref.set (.running s.rid tk)
++    return tk
++  let hb0 ← IO.getNumHeartbeats
++  let (result, wasCancelled) ← try
++    let res ← (IO.processInput s.cmd initialCmdState? (leakEnv := useLeakEnv) (cancelTk? := cancelTk?)).toBaseIO
++    let cancelled ← match activeCancelRef? with
++      | some ref => ref.modifyGet fun
++        | .cancelled => (true, .idle)
++        | _ => (false, .idle)
++      | none => pure false
++    pure (res, cancelled)
++  finally
++    activeCancelRef?.forM (·.set .idle)
++  let (initialCmdState, cmdState, rawMessages, trees) ← match result with
++    | .ok (.error isDirty) =>
++      return .inr {
++        message := "Command cancelled"
++        rid := s.rid
++        cancelled := some true
++        dirty := if isDirty then some true else none
++      }
++    | .ok (.ok res) =>
++      if wasCancelled then
++        return .inr { message := "Command cancelled", rid := s.rid, cancelled := some true }
++      pure res
++    | .error ex =>
++      if wasCancelled then
++        return .inr { message := "Command cancelled", rid := s.rid, cancelled := some true }
++      return .inr { message := ex.toString, rid := s.rid }
 +  let hb1 ← IO.getNumHeartbeats
 +  let heartbeats := some (hb1 - hb0)
 +  let messages ← rawMessages.mapM fun m => Message.of m
 +  let recordProofs := !isEphemeral
++  let failureGoals := s.infotree == some "failure_goals"
 +  let sorries ← sorries trees initialCmdState.env none (recordProofs := recordProofs)
    let sorries ← match s.rootGoals with
 -  | some true => pure (sorries ++ (← collectRootGoalsAsSorries trees initialCmdState.env))
@@ -261,6 +563,8 @@ diff -ru a/REPL/Main.lean b/REPL/Main.lean
 +  let env ← match s.env with
 +  | some baseEnv =>
 +    if isEphemeral then
++      -- Stateless fast path: do NOT retain transient CommandSnapshot in `cmdStates`;
++      -- return `baseEnv` (e.g. 0) as the compatibility integer witness.
 +      pure baseEnv
 +    else
 +      let cmdSnapshot :=
@@ -283,7 +587,20 @@ diff -ru a/REPL/Main.lean b/REPL/Main.lean
    let jsonTrees := match s.infotree with
    | some "full" => trees
    | some "tactics" => trees.flatMap InfoTree.retainTacticInfo
-@@ -338,15 +367,17 @@
+   | some "original" => trees.flatMap InfoTree.retainTacticInfo |>.flatMap InfoTree.retainOriginal
+   | some "substantive" => trees.flatMap InfoTree.retainTacticInfo |>.flatMap InfoTree.retainSubstantive
+   | _ => []
+-  let infotree ← if jsonTrees.isEmpty then
++  let infotree ← if failureGoals then
++    if rawMessages.any (·.severity == .error) then
++      pure (some (← InfoTree.failureGoals trees rawMessages))
++    else
++      pure (some (Json.arr #[]))
++  else if jsonTrees.isEmpty then
+     pure none
+   else
+     pure <| some <| Json.arr (← jsonTrees.toArray.mapM fun t => t.toJson none)
+@@ -338,15 +410,17 @@ def runCommand (s : Command) : M IO (CommandResponse ⊕ Error) := do
      { env,
        messages,
        sorries,
@@ -306,7 +623,7 @@ diff -ru a/REPL/Main.lean b/REPL/Main.lean
  
  /--
  Run a single tactic, returning the id of the new proof statement, and the new goals.
-@@ -354,19 +385,19 @@
+@@ -354,19 +428,19 @@ Run a single tactic, returning the id of the new proof statement, and the new go
  -- TODO detect sorries?
  def runProofStep (s : ProofStep) : M IO (ProofStepResponse ⊕ Error) := do
    match (← get).proofStates[s.proofState]? with
@@ -329,7 +646,7 @@ diff -ru a/REPL/Main.lean b/REPL/Main.lean
  partial def getLines : IO String := do
    let line ← (← IO.getStdin).getLine
    if line.trimAscii.isEmpty then
-@@ -374,6 +405,16 @@
+@@ -374,6 +448,16 @@ partial def getLines : IO String := do
    else
      return line.trimAsciiEnd.toString ++ (← getLines)
  
@@ -346,12 +663,11 @@ diff -ru a/REPL/Main.lean b/REPL/Main.lean
  instance [ToJson α] [ToJson β] : ToJson (α ⊕ β) where
    toJson x := match x with
    | .inl a => toJson a
-@@ -388,30 +429,51 @@
+@@ -388,29 +472,50 @@ inductive Input
  | unpickleEnvironment : REPL.UnpickleEnvironment → Input
  | pickleProofSnapshot : REPL.PickleProofState → Input
  | unpickleProofSnapshot : REPL.UnpickleProofState → Input
-+| stats : REPL.StatsRequest → Input
- 
+-
 -/-- Parse a user input string to an input command. -/
 -def parse (query : String) : IO Input := do
 -  let json := Json.parse query
@@ -374,11 +690,13 @@ diff -ru a/REPL/Main.lean b/REPL/Main.lean
 -    | .ok (r : REPL.File) => return .file r
 -    | .error e => throw <| IO.userError <| toString <| toJson <|
 -        (⟨"Could not parse as a valid JSON command:\n" ++ e⟩ : Error)
++| stats : REPL.StatsRequest → Input
++
 +private def hasJsonKey (j : Json) (k : String) : Bool :=
 +  match j.getObjVal? k with
 +  | .ok _ => true
 +  | .error _ => false
- 
++
 +/-- Dispatch an already-parsed JSON object on discriminating keys (O(1) on hot path). -/
 +def parseJson (j : Json) : Except String Input := do
 +  if hasJsonKey j "tactic" || (hasJsonKey j "proofState" && !hasJsonKey j "pickleTo") then
@@ -416,17 +734,18 @@ diff -ru a/REPL/Main.lean b/REPL/Main.lean
 +      | .ok _ => j
 +      | .error _ => j.setObjVal! "rid" (toJson rid)
 +    | _ => j
-+
+ 
  /-- Avoid buffering the output. -/
  def printFlush [ToString α] (s : α) : IO Unit := do
-   let out ← IO.getStdout
-@@ -419,25 +481,57 @@
+@@ -419,25 +524,130 @@ def printFlush [ToString α] (s : α) : IO Unit := do
    out.flush -- Flush the output
  
  /-- Read-eval-print loop for Lean. -/
 -unsafe def repl : IO Unit :=
-+unsafe def repl (ndjson : Bool := false) (defaultLeakEnv0 : Bool := false) : IO Unit :=
-   StateT.run' loop {}
+-  StateT.run' loop {}
++unsafe def repl (ndjson : Bool := false) (defaultLeakEnv0 : Bool := false)
++    (activeCancelRef? : Option ActiveCancelRef := none) : IO Unit :=
++  StateT.run' loop { activeCancelRef? }
  where loop : M IO Unit := do
 -  let query ← getLines
 +  let query ← if ndjson then getLineNdjson else getLines
@@ -471,12 +790,73 @@ diff -ru a/REPL/Main.lean b/REPL/Main.lean
 +    printFlush (toString outJson ++ "\n\n")
    loop
  
++private def watchCancelFd (fd : String) : IO (Option ActiveCancelRef) := do
++  try
++    let some n := fd.toNat? | throw (IO.userError "expected a file descriptor")
++    if n == 0 then throw (IO.userError "stdin is reserved for commands")
++    let h ← IO.FS.Handle.mk s!"/dev/fd/{n}" .read <|> IO.FS.Handle.mk s!"/proc/self/fd/{n}" .read
++    let activeCancelRef : ActiveCancelRef ← IO.mkRef .idle
++    discard <| IO.asTask (prio := .dedicated) do
++      try
++        repeat
++          let line ← h.getLine
++          if line.isEmpty then break
++          let trimmed := line.trimAscii.toString
++          if trimmed.isEmpty then continue
++          let tag? : Option String :=
++            match Json.parse trimmed with
++            | .ok j =>
++              match j.getObjValAs? String "op", j.getObjValAs? String "rid" with
++              | .ok "cancel", .ok r => if r.isEmpty then none else some r
++              | _, _ => none
++            | .error _ => none
++          if let some tag := tag? then
++            let tk? ← activeCancelRef.modifyGet fun
++              | .running rid? tk =>
++                if rid? == some tag then (some tk, .cancelled) else (none, .running rid? tk)
++              | other => (none, other)
++            if let some tk := tk? then tk.set
++      catch ex => IO.eprintln s!"warning: cancel fd {fd}: {ex}"
++    return some activeCancelRef
++  catch ex =>
++    IO.eprintln s!"warning: cancel fd {fd}: {ex}"
++    return none
++
  /-- Main executable function, run as `lake exe repl`. -/
 -unsafe def main (_ : List String) : IO Unit := do
 -  initSearchPath (← Lean.findSysroot)
 -  repl
 +unsafe def main (args : List String) : IO Unit := do
-+  if args.contains "--capabilities" then
++  let mut flags := #[]
++  let mut libs := ((← IO.getEnv "LEAN_SERVER_PRECOMPILED_SO").getD "").splitOn ":" |>.toArray
++  let mut fd? ← IO.getEnv "LEAN_REPL_CANCEL_FD"
++  let mut rest := args
++  while let flag :: tail := rest do
++    rest := tail
++    if flag == "--cancel-fd" || flag == "--load-dynlib" then
++      let value :: more := tail |
++        IO.eprintln s!"warning: missing argument for {flag}"
++        break
++      rest := more
++      if flag == "--cancel-fd" then fd? := some value else libs := libs.push value
++    else
++      flags := flags.push flag
++  let mut loadedDynlibs : Array String := #[]
++  let mut failedDynlibs : Array String := #[]
++  let mut seenLibs : Array String := #[]
++  for rawPath in libs do
++    let p := rawPath.trimAscii.toString
++    if p.isEmpty then continue
++    let canon ← try (·.toString) <$> IO.FS.realPath p catch _ => pure p
++    if seenLibs.contains canon then continue
++    seenLibs := seenLibs.push canon
++    try
++      Lean.loadDynlib canon
++      loadedDynlibs := loadedDynlibs.push canon
++    catch ex =>
++      failedDynlibs := failedDynlibs.push canon
++      IO.eprintln s!"warning: could not load {canon}: {ex}"
++  if flags.contains "--capabilities" then
 +    printFlush (Json.compress (Json.mkObj [
 +      ("repl_capabilities", true),
 +      ("ndjson", true),
@@ -485,10 +865,21 @@ diff -ru a/REPL/Main.lean b/REPL/Main.lean
 +      ("stats", true),
 +      ("rid", true),
 +      ("rid_echo", true),
-+      ("heartbeats", true)
++      ("heartbeats", true),
++      ("failure_goals", true),
++      ("infotree_failure_goals", true),
++      ("cancel_fd", true),
++      ("load_dynlib", true),
++      ("fast_sorry_scan", true),
++      ("lean_githash", toJson Lean.githash),
++      ("loaded_dynlibs", toJson loadedDynlibs),
++      ("failed_dynlibs", toJson failedDynlibs)
 +    ]) ++ "\n")
 +    return ()
-+  let ndjson := args.contains "--ndjson"
-+  let defaultLeakEnv0 := args.contains "--leak-env"
 +  IO.ensureSearchPathInitialized
-+  repl (ndjson := ndjson) (defaultLeakEnv0 := defaultLeakEnv0)
++  let activeCancelRef? ← fd?.bindM watchCancelFd
++  repl (flags.contains "--ndjson") (flags.contains "--leak-env") activeCancelRef?
++  if activeCancelRef?.isSome then
++    (← IO.getStdout).flush
++    (← IO.getStderr).flush
++    IO.Process.forceExit 0

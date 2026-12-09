@@ -21,6 +21,7 @@ build/
 repl/
 mathlib4/
 .lake/
+native_tactics/
 
 # OS / editor artifacts
 .DS_Store

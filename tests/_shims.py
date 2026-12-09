@@ -58,6 +58,7 @@ def bootstrap_paths_and_shims() -> None:
         sys.modules["tqdm"] = mod
         mod_a = types.ModuleType("tqdm.asyncio")
         mod_a.tqdm = mod.tqdm  # type: ignore[attr-defined]
+        mod_a.tqdm_asyncio = mod.tqdm  # type: ignore[attr-defined]
         sys.modules["tqdm.asyncio"] = mod_a
 
     try:

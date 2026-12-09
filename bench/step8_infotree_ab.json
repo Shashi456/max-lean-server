@@ -1,0 +1,124 @@
+{
+  "nonce": "c0969547",
+  "url": "http://127.0.0.1:8000",
+  "arms": {
+    "passing": {
+      "none": {
+        "infotree": "none",
+        "concurrency": 16,
+        "count": 24,
+        "http_200": 24,
+        "wall_s": 0.2544,
+        "throughput_pps": 94.326,
+        "p50_ms": 42.185,
+        "p95_ms": 222.347,
+        "mean_ms": 73.278,
+        "mean_resp_bytes": 94.5,
+        "max_resp_bytes": 96,
+        "total_resp_bytes": 2269,
+        "mean_infotree_nodes": 0,
+        "goals_before_present_count": 0,
+        "error_count": 0
+      },
+      "original": {
+        "infotree": "original",
+        "concurrency": 16,
+        "count": 24,
+        "http_200": 24,
+        "wall_s": 0.3787,
+        "throughput_pps": 63.375,
+        "p50_ms": 51.577,
+        "p95_ms": 329.304,
+        "mean_ms": 92.47,
+        "mean_resp_bytes": 7780.3,
+        "max_resp_bytes": 48825,
+        "total_resp_bytes": 186728,
+        "mean_infotree_nodes": 1,
+        "goals_before_present_count": 24,
+        "error_count": 0
+      },
+      "failure_goals": {
+        "infotree": "failure_goals",
+        "concurrency": 16,
+        "count": 24,
+        "http_200": 24,
+        "wall_s": 0.2529,
+        "throughput_pps": 94.885,
+        "p50_ms": 41.701,
+        "p95_ms": 223.453,
+        "mean_ms": 72.812,
+        "mean_resp_bytes": 117.6,
+        "max_resp_bytes": 119,
+        "total_resp_bytes": 2823,
+        "mean_infotree_nodes": 0,
+        "goals_before_present_count": 0,
+        "error_count": 0
+      }
+    },
+    "failing": {
+      "none": {
+        "infotree": "none",
+        "concurrency": 16,
+        "count": 16,
+        "http_200": 16,
+        "wall_s": 0.1468,
+        "throughput_pps": 109.01,
+        "p50_ms": 35.607,
+        "p95_ms": 144.214,
+        "mean_ms": 56.51,
+        "mean_resp_bytes": 533.2,
+        "max_resp_bytes": 707,
+        "total_resp_bytes": 8531,
+        "mean_infotree_nodes": 0,
+        "goals_before_present_count": 0,
+        "error_count": 16
+      },
+      "original": {
+        "infotree": "original",
+        "concurrency": 16,
+        "count": 16,
+        "http_200": 16,
+        "wall_s": 0.1658,
+        "throughput_pps": 96.531,
+        "p50_ms": 42.52,
+        "p95_ms": 163.414,
+        "mean_ms": 68.11,
+        "mean_resp_bytes": 5129.6,
+        "max_resp_bytes": 8186,
+        "total_resp_bytes": 82073,
+        "mean_infotree_nodes": 1,
+        "goals_before_present_count": 16,
+        "error_count": 16
+      },
+      "failure_goals": {
+        "infotree": "failure_goals",
+        "concurrency": 16,
+        "count": 16,
+        "http_200": 16,
+        "wall_s": 0.1479,
+        "throughput_pps": 108.164,
+        "p50_ms": 36.918,
+        "p95_ms": 145.689,
+        "mean_ms": 57.267,
+        "mean_resp_bytes": 1025.8,
+        "max_resp_bytes": 1499,
+        "total_resp_bytes": 16412,
+        "mean_infotree_nodes": 1.12,
+        "goals_before_present_count": 16,
+        "error_count": 16
+      }
+    }
+  },
+  "ratios": {
+    "passing": {
+      "byte_reduction_x": 66.16,
+      "throughput_speedup_x": 1.5,
+      "p50_speedup_x": 1.24
+    },
+    "failing": {
+      "byte_reduction_x": 5.0,
+      "throughput_speedup_x": 1.12,
+      "p50_speedup_x": 1.15
+    }
+  }
+}

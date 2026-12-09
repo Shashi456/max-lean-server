@@ -135,12 +135,21 @@ def resolve_static_health_pins(
     repl_git_sha = _read_git_head_sha(repl_path)
     lake_opts = parse_lakefile_lean_options(project_dir)
 
+    norm_profile = (
+        "repro" if str(profile).strip().lower() in ("repro", "reproducible", "physical") else "throughput"
+    )
     caps = getattr(launch_spec, "capabilities", None) if launch_spec is not None else None
     ndjson = bool(getattr(caps, "ndjson", False))
     ephemeral = bool(getattr(caps, "ephemeral", False))
     leak_env = bool(getattr(caps, "leak_env", False))
     rid_echo = bool(getattr(caps, "rid_echo", False) or getattr(caps, "rid", False))
     heartbeats = bool(getattr(caps, "heartbeats", False))
+    failure_goals_native = bool(getattr(caps, "failure_goals", False))
+    cancel_fd = bool(getattr(caps, "cancel_fd", False))
+    native_tactics = bool(getattr(caps, "native_tactics", False) and norm_profile != "repro")
+    native_tactics_sha = (
+        str(getattr(caps, "native_tactics_sha", "") or "") if native_tactics else ""
+    )
     zygote = bool(getattr(caps, "zygote_available", False))
     native_snaps = bool(getattr(caps, "native_header_snapshots", False))
     tmpfs_active = bool(getattr(launch_spec, "tmpfs_active", False))
@@ -154,6 +163,9 @@ def resolve_static_health_pins(
             ("leak_env", leak_env),
             ("rid_echo", rid_echo),
             ("heartbeats", heartbeats),
+            ("failure_goals", failure_goals_native),
+            ("cancel_fd", cancel_fd),
+            ("native_tactics", native_tactics),
             ("zygote", zygote),
         )
         if enabled
@@ -186,9 +198,10 @@ def resolve_static_health_pins(
             "kind": "patched-repl" if cap_tags else "stock-repl",
             "git_sha": repl_git_sha,
             "protocol": protocol,
+            "native_tactics_sha": native_tactics_sha,
         },
         "defaults": {
-            "profile": profile,
+            "profile": norm_profile,
             "options": dict(default_options or {}),
             "import_policy": "exact",
             "header_alias": header_alias_mode,
@@ -207,6 +220,10 @@ def resolve_static_health_pins(
         "leak_env": leak_env,
         "rid_echo": rid_echo,
         "heartbeats": heartbeats,
+        "failure_goals": True,
+        "failure_goals_native": failure_goals_native,
+        "cancel_fd": cancel_fd,
+        "native_tactics": native_tactics,
         "zygote_available": zygote,
         "native_header_snapshots": native_snaps,
         "tmpfs_active": tmpfs_active,
@@ -214,8 +231,10 @@ def resolve_static_health_pins(
         "cache_enabled": cache_enabled,
         "singleflight_enabled": singleflight_enabled,
         "per_request_options": True,
+        "group_cancel": True,
+        "elastic_pool": True,
         "import_policy": ["exact", "promote_mathlib"],
-        "infotree": ["full", "tactics", "original", "substantive"],
+        "infotree": ["full", "tactics", "original", "substantive", "failure_goals"],
     }
 
     return {
@@ -231,7 +250,7 @@ def resolve_static_health_pins(
         "repl_version": repl_version,
         "workspace_fingerprint": workspace_fingerprint,
         "fingerprint": fingerprint,
-        "profile": profile,
+        "profile": norm_profile,
         "cache_enabled": cache_enabled,
         "singleflight_enabled": singleflight_enabled,
         "lake_lean_options": lake_opts,

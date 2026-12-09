@@ -1,0 +1,87 @@
+{
+  "ab_benchmark": {
+    "interpreted": {
+      "label": "interpreted",
+      "import_ms": 2293.2,
+      "overall_mean_ms": 28.19,
+      "overall_p50_ms": 17.25,
+      "private_dirty_mib": 439.1,
+      "pss_mib": 508.4,
+      "per_tactic_p50_ms": {
+        "nlinarith": 51.04,
+        "field_simp": 43.62,
+        "ring": 100.06,
+        "gcongr": 23.3,
+        "positivity": 17.25,
+        "linarith": 22.89,
+        "norm_num": 9.08,
+        "abel": 12.97,
+        "aesop": 10.81,
+        "omega": 10.24,
+        "simp": 8.22
+      },
+      "per_tactic_p50_hb": {
+        "nlinarith": 2118,
+        "field_simp": 2947,
+        "ring": 5615,
+        "gcongr": 1860,
+        "positivity": 1748,
+        "linarith": 3060,
+        "norm_num": 2181,
+        "abel": 2086,
+        "aesop": 2011,
+        "omega": 1671,
+        "simp": 1782
+      }
+    },
+    "native_so": {
+      "label": "native_so",
+      "import_ms": 2187.9,
+      "overall_mean_ms": 23.46,
+      "overall_p50_ms": 14.18,
+      "private_dirty_mib": 431.0,
+      "pss_mib": 543.7,
+      "per_tactic_p50_ms": {
+        "nlinarith": 42.35,
+        "field_simp": 38.21,
+        "ring": 90.71,
+        "gcongr": 18.87,
+        "positivity": 14.18,
+        "linarith": 17.04,
+        "norm_num": 6.64,
+        "abel": 10.16,
+        "aesop": 4.37,
+        "omega": 8.35,
+        "simp": 6.52
+      },
+      "per_tactic_p50_hb": {
+        "nlinarith": 2118,
+        "field_simp": 2947,
+        "ring": 5615,
+        "gcongr": 1860,
+        "positivity": 1748,
+        "linarith": 3060,
+        "norm_num": 2181,
+        "abel": 2086,
+        "aesop": 2011,
+        "omega": 1671,
+        "simp": 1782
+      }
+    },
+    "overall_mean_speedup": 1.202,
+    "overall_p50_speedup": 1.217,
+    "per_tactic_speedup": {
+      "nlinarith": 1.205,
+      "field_simp": 1.142,
+      "ring": 1.103,
+      "gcongr": 1.235,
+      "positivity": 1.217,
+      "linarith": 1.343,
+      "norm_num": 1.367,
+      "abel": 1.277,
+      "aesop": 2.474,
+      "omega": 1.226,
+      "simp": 1.261
+    }
+  }
+}

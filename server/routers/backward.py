@@ -6,7 +6,8 @@ import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
-from kimina_client import Snippet, VerifyRequestBody, VerifyResponse
+from kimina_client import Infotree, Snippet, VerifyRequestBody, VerifyResponse
+from pydantic import Field
 
 from ..auth import require_key
 from ..cache_singleflight import VerificationCacheSingleflight
@@ -20,6 +21,7 @@ from .check import (
     get_workspace_fp,
     is_bypass_cache_requested,
     record_request_telemetry,
+    resolve_tenant_scope,
     run_checks_dicts,
 )
 
@@ -27,9 +29,15 @@ router = APIRouter()
 
 
 class OptVerifyRequestBody(VerifyRequestBody):
+    timeout: float = Field(300.0, gt=0, allow_inf_nan=False)
+    infotree_type: Infotree | str | None = None
     bypass_cache: bool = False
     options: dict[str, bool | int | str] | None = None
     import_policy: str = "exact"
+    group_id: str | None = None
+    stop_on_first_pass: bool = False
+    stop_after_first_verified: bool | None = None
+    group_join: bool = False
 
 
 @router.post(
@@ -55,6 +63,12 @@ async def one_pass_verify_batch(
         for code in body.codes
     ]
     bypass = is_bypass_cache_requested(raw_request, body.bypass_cache)
+    eff_stop = (
+        body.stop_after_first_verified
+        if body.stop_after_first_verified is not None
+        else body.stop_on_first_pass
+    )
+    tenant = resolve_tenant_scope(raw_request)
     t0 = time.perf_counter()
 
     check_dicts, cache_status = await _await_with_zero_overhead_disconnect(
@@ -72,6 +86,10 @@ async def one_pass_verify_batch(
             options=body.options,
             import_policy=body.import_policy,
             allow_raw_fragment=True,
+            group_id=body.group_id,
+            stop_on_first_pass=eff_stop,
+            group_join=body.group_join,
+            tenant_scope=tenant,
         ),
     )
     wall_ms = (time.perf_counter() - t0) * 1000.0
@@ -110,6 +128,21 @@ async def one_pass_verify_batch(
             entry["error"] = err_obj
         if extended_resp is not None:
             entry["response"] = extended_resp
+        if item.get("cancelled"):
+            entry["verdict"] = "cancelled"
+            entry["cancelled"] = True
+            if item.get("cancelled_by"):
+                entry["cancelled_by"] = item["cancelled_by"]
+            if extended_resp is None:
+                entry["response"] = {
+                    "messages": [
+                        {
+                            "severity": "error",
+                            "data": str(err_obj or "Verification cancelled"),
+                        }
+                    ],
+                    "time": float(time_val or 0.0),
+                }
         if item.get("header_promoted"):
             entry["header_promoted"] = True
         results.append(entry)

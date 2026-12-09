@@ -107,13 +107,23 @@ class _CachedBytesEntry:
 
 def _summarize_lean_payload(payload: Dict[str, Any]) -> Tuple[bool, int]:
     has_err = "message" in payload and "env" not in payload
-    if not has_err:
-        for m in payload.get("messages") or []:
-            if isinstance(m, dict) and m.get("severity") == "error":
-                has_err = True
-                break
+    has_sorry_warn = False
+    for m in payload.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        if m.get("severity") == "error":
+            has_err = True
+        data = str(m.get("data") or "")
+        if (
+            "declaration uses 'sorry'" in data
+            or "declaration uses `sorry`" in data
+            or "using '#exit' to interrupt Lean" in data
+        ):
+            has_sorry_warn = True
     sorries = payload.get("sorries")
     sorry_cnt = len(sorries) if isinstance(sorries, list) else 0
+    if sorry_cnt == 0 and has_sorry_warn:
+        sorry_cnt = 1
     return has_err, sorry_cnt
 
 

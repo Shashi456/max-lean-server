@@ -28,13 +28,15 @@ def _compute_lifecycle_state(manager: Any | None) -> tuple[str, str, int, list[s
     pool_ready = bool(manager.pool_ready)
     bg_warming = (
         getattr(manager, "_tier1_bg_inflight", 0)
+        + getattr(manager, "_tier1_fg_inflight", 0)
         + getattr(manager, "_standby_warming", 0)
         + getattr(manager, "_tier2a_warming", 0)
     )
     if not pool_ready and bg_warming > 0:
         return "starting", "starting", 503, []
     if not pool_ready and (
-        getattr(manager, "prewarm_configured", False)
+        getattr(manager, "tier1_min", 1) == 0
+        or getattr(manager, "prewarm_configured", False)
         or getattr(manager.metrics, "warmup_failures_total", 0) > 0
         or len(getattr(manager, "_tier1_free_ranks", ())) == 0
     ):
@@ -107,6 +109,7 @@ async def get_health(request: Request) -> Response:
                 "tier1": {
                     "ready": len(manager._tier1_free_heap),
                     "busy": len(manager._tier1_busy),
+                    "min": manager.tier1_min,
                     "target": manager.tier1_max,
                 },
                 "standby": {
@@ -190,6 +193,8 @@ def _render_prometheus(snap: dict[str, Any], pins: dict[str, Any]) -> str:
     )
 
     t1 = snap["pool"]["tier1_mathlib"]
+    if "min" in t1:
+        emit("kimina_tier1_mathlib_min", t1["min"])
     emit("kimina_tier1_mathlib_max", t1["max"])
     emit("kimina_tier1_mathlib_free", t1["free"])
     emit("kimina_tier1_mathlib_busy", t1["busy"])
