@@ -528,6 +528,512 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 r_404 = await client.get("/rl/targets/p_poly")
                 self.assertEqual(r_404.status_code, 404)
 
+    async def test_round2_hardening_regressions_and_generated_decls(self) -> None:
+        app = self._make_app()
+        async with app.router.lifespan_context(app):
+            svc: RLCheckerService = app.state.rl_service
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                # 1. BinderInfo DAG collision (P0-3 / Opus M2) + explicit helper for implicit target (Fable P1-1)
+                r_bdag = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_bdag",
+                        "challenge_code": (
+                            "theorem bdag : (∀ (x : Nat), x = x) ∧ (∀ {x : Nat}, x = x) := by sorry\n"
+                        ),
+                    },
+                )
+                self.assertEqual(r_bdag.status_code, 200, r_bdag.text)
+                r_bdag_chk = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_bdag",
+                        "candidates": [
+                            {
+                                "id": "bdag_swap",
+                                "code": (
+                                    "theorem bdag : (∀ {x : Nat}, x = x) ∧ (∀ (x : Nat), x = x) := "
+                                    "⟨fun {_} => rfl, fun _ => rfl⟩\n"
+                                ),
+                            },
+                            {
+                                "id": "bdag_valid",
+                                "code": (
+                                    "theorem aux (x : Nat) : x = x := rfl\n"
+                                    "theorem bdag : (∀ (x : Nat), x = x) ∧ (∀ {x : Nat}, x = x) := "
+                                    "⟨fun x => aux x, fun {x} => aux x⟩\n"
+                                ),
+                            },
+                        ],
+                    },
+                )
+                bdag_res = {x["id"]: x for x in r_bdag_chk.json()["results"]}
+                self.assertEqual(bdag_res["bdag_swap"]["status"], "rejected", bdag_res["bdag_swap"])
+                self.assertEqual(bdag_res["bdag_valid"]["status"], "accepted", bdag_res["bdag_valid"])
+
+                # 2. Private def locking: valid proof accepted, tampered rejected (P0-1)
+                r_priv = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_priv",
+                        "challenge_code": (
+                            "private def secretN : Nat := 7\n"
+                            "def publicN : Nat := secretN\n"
+                            "theorem priv_t : publicN = 7 := by sorry\n"
+                        ),
+                    },
+                )
+                self.assertEqual(r_priv.status_code, 200, r_priv.text)
+                r_priv_chk = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_priv",
+                        "candidates": [
+                            {
+                                "id": "priv_ok",
+                                "code": (
+                                    "private def secretN : Nat := 7\n"
+                                    "def publicN : Nat := secretN\n"
+                                    "theorem priv_t : publicN = 7 := rfl\n"
+                                ),
+                            },
+                            {
+                                "id": "priv_tamper",
+                                "code": (
+                                    "private def secretN : Nat := 99\n"
+                                    "def publicN : Nat := secretN\n"
+                                    "theorem priv_t : publicN = 99 := rfl\n"
+                                ),
+                            },
+                        ],
+                    },
+                )
+                priv_res = {x["id"]: x for x in r_priv_chk.json()["results"]}
+                self.assertEqual(priv_res["priv_ok"]["status"], "accepted", priv_res["priv_ok"])
+                self.assertEqual(priv_res["priv_tamper"]["status"], "rejected", priv_res["priv_tamper"])
+
+                # 3. Direct def-hole gating: default allow_def_holes=False -> 422; True locks pred & tracks hole (Opus M1)
+                hole_code = (
+                    "def holeW : Nat := sorry\n"
+                    "def checkPred : Prop := holeW = 42\n"
+                    "theorem hole_t : checkPred := by sorry\n"
+                )
+                r_hole_denied = await client.post(
+                    "/rl/register",
+                    json={"problem_id": "p_hole", "challenge_code": hole_code},
+                )
+                self.assertEqual(r_hole_denied.status_code, 422, r_hole_denied.text)
+                self.assertIn("def_holes_not_allowed", r_hole_denied.text)
+
+                r_hole_ok = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_hole",
+                        "challenge_code": hole_code,
+                        "allow_def_holes": True,
+                    },
+                )
+                self.assertEqual(r_hole_ok.status_code, 200, r_hole_ok.text)
+                j_hole = r_hole_ok.json()
+                self.assertTrue(j_hole["has_def_holes"])
+                self.assertEqual(j_hole["open_holes"], ["holeW"])
+                self.assertIn("checkPred", j_hole["locked_defs"])
+
+                r_hole_chk = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_hole",
+                        "candidates": [
+                            {
+                                "id": "hole_tamper_pred",
+                                "code": (
+                                    "def holeW : Nat := 0\n"
+                                    "def checkPred : Prop := True\n"
+                                    "theorem hole_t : checkPred := trivial\n"
+                                ),
+                            },
+                            {
+                                "id": "hole_valid_fill",
+                                "code": (
+                                    "def holeW : Nat := 42\n"
+                                    "def checkPred : Prop := holeW = 42\n"
+                                    "theorem hole_t : checkPred := rfl\n"
+                                ),
+                            },
+                        ],
+                    },
+                )
+                hole_res = {x["id"]: x for x in r_hole_chk.json()["results"]}
+                self.assertEqual(hole_res["hole_tamper_pred"]["status"], "rejected", hole_res["hole_tamper_pred"])
+                self.assertEqual(hole_res["hole_valid_fill"]["status"], "accepted", hole_res["hole_valid_fill"])
+
+                # 4. Registration security: never-allowed axioms, base_imports mismatch, overwrite 409, digest 409 (P0-4 / Opus H2)
+                for bad_ax in ("sorryAx", "Lean.ofReduceBool", "Lean.ofReduceNat", "Lean.trustCompiler"):
+                    r_bad_ax = await client.post(
+                        "/rl/register",
+                        json={
+                            "problem_id": f"bad_ax_{bad_ax}",
+                            "challenge_code": "theorem t : True := by sorry\n",
+                            "allowed_axioms": [bad_ax],
+                        },
+                    )
+                    self.assertEqual(r_bad_ax.status_code, 422, r_bad_ax.text)
+
+                r_bad_imp = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "bad_imp",
+                        "challenge_code": "theorem t : True := by sorry\n",
+                        "base_imports": ["Mathlib"],
+                    },
+                )
+                self.assertEqual(r_bad_imp.status_code, 422, r_bad_imp.text)
+
+                r_ow1 = await client.post(
+                    "/rl/register",
+                    json={"problem_id": "p_ow", "challenge_code": "theorem tow : 0 = 1 := by sorry\n"},
+                )
+                self.assertEqual(r_ow1.status_code, 200)
+                d1 = r_ow1.json()["spec_digest"]
+                # Idempotent re-register with identical spec -> 200
+                r_ow_same = await client.post(
+                    "/rl/register",
+                    json={"problem_id": "p_ow", "challenge_code": "theorem tow : 0 = 1 := by sorry\n"},
+                )
+                self.assertEqual(r_ow_same.status_code, 200)
+                self.assertEqual(r_ow_same.json()["spec_digest"], d1)
+                # Differing spec without overwrite=True -> 409
+                r_ow_conflict = await client.post(
+                    "/rl/register",
+                    json={"problem_id": "p_ow", "challenge_code": "theorem tow : True := by sorry\n"},
+                )
+                self.assertEqual(r_ow_conflict.status_code, 409, r_ow_conflict.text)
+                # Explicit overwrite=True -> 200 and stale expected_spec_digest -> 409
+                r_ow2 = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_ow",
+                        "challenge_code": "theorem tow : True := by sorry\n",
+                        "overwrite": True,
+                    },
+                )
+                self.assertEqual(r_ow2.status_code, 200)
+                d2 = r_ow2.json()["spec_digest"]
+                self.assertNotEqual(d1, d2)
+                r_stale = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_ow",
+                        "expected_spec_digest": d1,
+                        "candidates": [{"id": "c1", "code": "theorem tow : True := trivial\n"}],
+                    },
+                )
+                self.assertEqual(r_stale.status_code, 409)
+                r_fresh = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_ow",
+                        "expected_spec_digest": d2,
+                        "candidates": [{"id": "c1", "code": "theorem tow : True := trivial\n"}],
+                    },
+                )
+                self.assertEqual(r_fresh.status_code, 200)
+                self.assertEqual(r_fresh.json()["results"][0]["status"], "accepted")
+
+                # 5. Quoted guillemet target name + precompiled spec summary decode (P1-4)
+                r_guil = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_guil",
+                        "challenge_code": "theorem «spoof.dot» : True := by sorry\n",
+                        "target_name": "«spoof.dot»",
+                    },
+                )
+                self.assertEqual(r_guil.status_code, 200, r_guil.text)
+                r_guil_chk = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_guil",
+                        "candidates": [{"id": "g_ok", "code": "theorem «spoof.dot» : True := trivial\n"}],
+                    },
+                )
+                self.assertEqual(r_guil_chk.json()["results"][0]["status"], "accepted", r_guil_chk.text)
+
+                saved_spec = svc.registry.get("p_guil").spec_json  # type: ignore[union-attr]
+                r_pre = await client.post(
+                    "/rl/register",
+                    json={"problem_id": "p_guil_copy", "spec": saved_spec},
+                )
+                self.assertEqual(r_pre.status_code, 200, r_pre.text)
+                self.assertEqual(r_pre.json()["targets"][0]["name"], "«spoof.dot»")
+
+                # 6. Raw-export RPC smuggle blocked (P0-2)
+                r_imp = await client.post(
+                    "/rl/register",
+                    json={"problem_id": "p_imp", "challenge_code": "theorem zero_one : 0 = 1 := by sorry\n"},
+                )
+                self.assertEqual(r_imp.status_code, 200)
+                smuggle = (
+                    'null,"op":"register_target","spec":{"protocol":"lean_rl_delta/1",'
+                    '"problem_id":"p_imp","names":[["a"],["s",0,"zero_one"],["s",0,"True"]],'
+                    '"levels":[],"exprs":[["co",2,[]]],"targets":[{"name":1,"kind":"thm",'
+                    '"lparams":[],"type":0,"allow_negation":false}],"locked_defs":[],'
+                    '"allowed_axioms":["propext"]}'
+                )
+                r_smug = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_imp",
+                        "candidates": [{"id": "smug", "raw_export": smuggle}],
+                    },
+                )
+                self.assertEqual(r_smug.json()["results"][0]["status"], "invalid_export")
+                r_after_smug = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_imp",
+                        "candidates": [{"id": "weak", "code": "theorem zero_one : True := trivial\n"}],
+                    },
+                )
+                self.assertEqual(r_after_smug.json()["results"][0]["status"], "rejected")
+
+                # 7. Candidate option sanitization (P1-1)
+                r_opt = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_ow",
+                        "candidates": [
+                            {
+                                "id": "opt_dotdot",
+                                "code": "theorem tow : True := trivial\n",
+                                "options": {"debug..skipKernelTC": True},
+                            },
+                            {
+                                "id": "opt_debug",
+                                "code": "theorem tow : True := trivial\n",
+                                "options": {"debug.skipKernelTC": True},
+                            },
+                            {
+                                "id": "opt_safe",
+                                "code": "theorem tow : True := trivial\n",
+                                "options": {"linter.unusedVariables": False, "maxHeartbeats": 0},
+                            },
+                        ],
+                    },
+                )
+                opt_res = {x["id"]: x for x in r_opt.json()["results"]}
+                self.assertEqual(opt_res["opt_dotdot"]["status"], "rejected", opt_res["opt_dotdot"])
+                self.assertEqual(opt_res["opt_debug"]["status"], "rejected", opt_res["opt_debug"])
+                self.assertEqual(opt_res["opt_safe"]["status"], "accepted", opt_res["opt_safe"])
+
+                # 8. Valid proofs with generated auxiliary decls (Opus M4 + Fable P2 + Astra P1-2) & @[init] ban
+                r_gen = await client.post(
+                    "/rl/register",
+                    json={"problem_id": "p_gen", "challenge_code": "theorem gen_t : True := by sorry\n"},
+                )
+                self.assertEqual(r_gen.status_code, 200)
+                r_gen_chk = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_gen",
+                        "candidates": [
+                            {
+                                "id": "gen_simp_eq",
+                                "code": (
+                                    "def f : Nat → Nat | 0 => 1 | n + 1 => f n + 1\n"
+                                    "theorem f_zero : f 0 = 1 := by simp [f]\n"
+                                    "theorem gen_t : True := by have := f_zero; trivial\n"
+                                ),
+                            },
+                            {
+                                "id": "gen_wf_rec",
+                                "code": (
+                                    "def half (n : Nat) : Nat :=\n"
+                                    "  if h : n < 2 then 0 else half (n - 2) + 1\n"
+                                    "termination_by n\n"
+                                    "decreasing_by omega\n"
+                                    "theorem gen_t : True := by have _ := half 4; trivial\n"
+                                ),
+                            },
+                            {
+                                "id": "gen_mutual_rec",
+                                "code": (
+                                    "mutual\n"
+                                    "  def myEven : Nat → Bool | 0 => true | n + 1 => myOdd n\n"
+                                    "  def myOdd : Nat → Bool | 0 => false | n + 1 => myEven n\n"
+                                    "end\n"
+                                    "theorem gen_t : True := by have _ := myEven 2; trivial\n"
+                                ),
+                            },
+                            {
+                                "id": "gen_mutual_ind",
+                                "code": (
+                                    "mutual\n"
+                                    "  inductive EvenT : Type where | z | s (o : OddT)\n"
+                                    "  inductive OddT : Type where | s (e : EvenT)\n"
+                                    "end\n"
+                                    "theorem gen_t : True := by have _ : EvenT := .z; trivial\n"
+                                ),
+                            },
+                            {
+                                "id": "gen_struct_deriving",
+                                "code": (
+                                    "structure PairN where\n"
+                                    "  a : Nat\n"
+                                    "  b : Nat\n"
+                                    "deriving DecidableEq\n"
+                                    "theorem pair_eq : (PairN.mk 1 2 = PairN.mk 1 2) := by decide\n"
+                                    "theorem gen_t : True := by have := pair_eq; trivial\n"
+                                ),
+                            },
+                            {
+                                "id": "gen_match_split_inst_priv",
+                                "code": (
+                                    "class Tag (α : Type) where val : Nat\n"
+                                    "instance : Tag Nat where val := 1\n"
+                                    "private theorem priv_lem (n : Nat) : (match n with | 0 => 0 | _ + 1 => 0) = 0 := by\n"
+                                    "  split <;> rfl\n"
+                                    "theorem gen_t : True := by have _ := priv_lem (Tag.val (α := Nat)); trivial\n"
+                                ),
+                            },
+                            {
+                                "id": "ban_init_attr",
+                                "code": (
+                                    "def initFn : IO Unit := pure ()\n"
+                                    "@[init initFn] def initVal : Unit := ()\n"
+                                    "theorem gen_t : True := trivial\n"
+                                ),
+                            },
+                        ],
+                    },
+                )
+                gen_res = {x["id"]: x for x in r_gen_chk.json()["results"]}
+                for ok_id in (
+                    "gen_simp_eq",
+                    "gen_wf_rec",
+                    "gen_mutual_rec",
+                    "gen_mutual_ind",
+                    "gen_struct_deriving",
+                    "gen_match_split_inst_priv",
+                ):
+                    self.assertEqual(gen_res[ok_id]["status"], "accepted", gen_res[ok_id])
+                self.assertEqual(gen_res["ban_init_attr"]["status"], "rejected", gen_res["ban_init_attr"])
+
+                # 9. Admin key enforcement on register & delete (P0-4)
+                app.state.rl_admin_key = "secret-admin-tok"
+                try:
+                    r_no_auth = await client.post(
+                        "/rl/register",
+                        json={"problem_id": "p_auth", "challenge_code": "theorem a : True := by sorry\n"},
+                    )
+                    self.assertEqual(r_no_auth.status_code, 401)
+                    r_with_auth = await client.post(
+                        "/rl/register",
+                        headers={"X-RL-Admin-Key": "secret-admin-tok"},
+                        json={"problem_id": "p_auth", "challenge_code": "theorem a : True := by sorry\n"},
+                    )
+                    self.assertEqual(r_with_auth.status_code, 200)
+                    r_del_no_auth = await client.delete("/rl/targets/p_auth")
+                    self.assertEqual(r_del_no_auth.status_code, 401)
+                    r_del_ok = await client.delete(
+                        "/rl/targets/p_auth",
+                        headers={"X-RL-Admin-Key": "secret-admin-tok"},
+                    )
+                    self.assertEqual(r_del_ok.status_code, 200)
+                finally:
+                    app.state.rl_admin_key = None
+
+                # 10. DELETE propagates unregister_target to live Tier-2 daemon (P1-6)
+                t2_w = await svc._acquire_tier2(timeout=5.0)
+                try:
+                    p_before = await t2_w.request({"op": "ping"}, timeout=5.0, expected_op="ping")
+                finally:
+                    await svc._t2_idle.put(t2_w)
+                self.assertGreaterEqual(p_before["registered_targets"], 1)
+                r_del_g = await client.delete("/rl/targets/p_gen")
+                self.assertEqual(r_del_g.status_code, 200)
+                t2_w2 = await svc._acquire_tier2(timeout=5.0)
+                try:
+                    p_after = await t2_w2.request({"op": "ping"}, timeout=5.0, expected_op="ping")
+                finally:
+                    await svc._t2_idle.put(t2_w2)
+                self.assertLess(p_after["registered_targets"], p_before["registered_targets"])
+
+                # 11. Prometheus & JSON expose tier2_respawns_total (Opus H3)
+                r_mj = await client.get("/metrics")
+                self.assertIn("tier2_respawns_total", r_mj.json()["rl"])
+                r_mp = await client.get("/metrics?format=prometheus")
+                self.assertIn("kimina_rl_tier2_respawns_total ", r_mp.text)
+
+    async def test_queue_timeout_reports_infra_error_not_resource_limit(self) -> None:
+        os.environ["LEAN_RL_QUEUE_TIMEOUT_S"] = "0.3"
+        try:
+            cfg = Settings(
+                host="127.0.0.1",
+                port=8010,
+                repl_path=self.mock_repl,
+                project_dir=self.tmp_path,
+                max_repls=1,
+                max_repl_uses=-1,
+                max_repl_mem=12,
+                init_repls={},
+            )
+            spec = _MockSpec(
+                repl_bin=sys.executable,
+                project_dir=str(self.tmp_path),
+                args=(str(self.mock_repl), str(self.count_file)),
+                env=dict(os.environ),
+            )
+            rl_svc = RLCheckerService(
+                repo_root=BASE_DIR,
+                project_dir=self.tmp_path,
+                lean_version="v4.34.0-rc1",
+                base_imports=("Init",),
+                tier1_workers=1,
+                tier2_workers=1,
+            )
+            app = create_app(cfg, launch_spec_override=spec, rl_service_override=rl_svc)
+            async with app.router.lifespan_context(app):
+                transport = httpx.ASGITransport(app=app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                    r_reg = await client.post(
+                        "/rl/register",
+                        json={"problem_id": "p_q", "challenge_code": "theorem q : True := by sorry\n"},
+                    )
+                    self.assertEqual(r_reg.status_code, 200)
+                    r_chk = await client.post(
+                        "/rl/check",
+                        json={
+                            "problem_id": "p_q",
+                            "timeout": 1.5,
+                            "candidates": [
+                                {
+                                    "id": "heavy_1",
+                                    "code": (
+                                        "set_option maxHeartbeats 0\n"
+                                        "#eval show IO Unit from do while true do pure ()\n"
+                                        "theorem q : True := trivial\n"
+                                    ),
+                                },
+                                {
+                                    "id": "heavy_2_queued",
+                                    "code": (
+                                        "set_option maxHeartbeats 0\n"
+                                        "#eval show IO Unit from do while true do pure ()\n"
+                                        "theorem q : True := trivial\n"
+                                    ),
+                                },
+                            ],
+                        },
+                    )
+                    by_id = {x["id"]: x for x in r_chk.json()["results"]}
+                    self.assertEqual(by_id["heavy_1"]["status"], "resource_limit", by_id["heavy_1"])
+                    self.assertEqual(by_id["heavy_2_queued"]["status"], "infra_error", by_id["heavy_2_queued"])
+                    self.assertEqual(by_id["heavy_2_queued"]["stage"], "broker", by_id["heavy_2_queued"])
+        finally:
+            os.environ.pop("LEAN_RL_QUEUE_TIMEOUT_S", None)
+
 
 if __name__ == "__main__":
     unittest.main()

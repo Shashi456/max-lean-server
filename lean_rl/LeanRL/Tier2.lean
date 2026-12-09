@@ -12,13 +12,15 @@ private def writeJsonLine (out : IO.FS.Stream) (j : Json) : IO Unit := do
 
 private def mkErrorResp (status : String) (reason : String) (rid? : Option String)
     (problemId? : Option String := none) (specDigest? : Option String := none)
-    (tier2Ms : Nat := 0) : Json := Id.run do
+    (tier2Ms : Nat := 0) (op? : Option String := none) : Json := Id.run do
   let mut fields : List (String × Json) := [
     ("ok", Json.bool false),
     ("status", Json.str status),
     ("reasons", Json.arr #[Json.str reason]),
     ("tier2_ms", Json.num tier2Ms)
   ]
+  if let some op := op? then
+    fields := fields ++ [("op", Json.str op)]
   if let some p := problemId? then
     fields := fields ++ [("problem_id", Json.str p)]
   if let some d := specDigest? then
@@ -108,50 +110,85 @@ private partial def replayConstantStrict (name : Name) : ReplayM Unit := do
   let st ← get
   if !st.remaining.contains name then
     return ()
-  set { st with remaining := st.remaining.erase name, pending := st.pending.insert name }
   let (deltaMap, _, _) ← read
   let some ci := deltaMap[name]? | throw (.invalidExport s!"missing_delta_const:{name}")
-  for dep in collectConstantUsedNames ci do
-    if (← get).remaining.contains dep then
-      replayConstantStrict dep
-  if !(← get).pending.contains name then
-    return ()
   match ci with
-  | .defnInfo info =>
-    addDeclStrict (.defnDecl info)
-  | .thmInfo info =>
-    if (← get).env.find? info.name |>.isSome then
-      throw (.invalidExport s!"base_name_collision:{info.name}")
-    addDeclStrict (.thmDecl info)
-  | .opaqueInfo info =>
-    addDeclStrict (.opaqueDecl info)
   | .inductInfo info =>
+    -- Schedule entire mutual inductive family as one unit after union of external deps.
     let mut allInfosRev : List InductiveVal := []
+    let mut familySet : Std.HashSet Name := {}
     for a in info.all do
       let some (.inductInfo iv) := deltaMap[a]? | throw (.invalidExport s!"missing_mutual_induct:{a}")
       allInfosRev := iv :: allInfosRev
-      modify fun s => { s with remaining := s.remaining.erase a, pending := s.pending.erase a }
+      familySet := familySet.insert a
+      familySet := familySet.insert (mkRecName a)
+      for cn in iv.ctors do
+        familySet := familySet.insert cn
     let allInfos := allInfosRev.reverse
+    for a in info.all do
+      modify fun s => { s with remaining := s.remaining.erase a, pending := s.pending.insert a }
+
+    let mut extDeps : Array Name := #[]
+    let mut seenDep : Std.HashSet Name := {}
+    for iv in allInfos do
+      for dep in iv.type.getUsedConstants do
+        if !familySet.contains dep && !seenDep.contains dep then
+          seenDep := seenDep.insert dep
+          extDeps := extDeps.push dep
+      for cn in iv.ctors do
+        let some (.ctorInfo cv) := deltaMap[cn]? | throw (.invalidExport s!"missing_ctor:{cn}")
+        for dep in cv.type.getUsedConstants do
+          if !familySet.contains dep && !seenDep.contains dep then
+            seenDep := seenDep.insert dep
+            extDeps := extDeps.push dep
+
+    for dep in extDeps do
+      if (← get).remaining.contains dep then
+        replayConstantStrict dep
+
     let mut types : List InductiveType := []
     for iv in allInfos do
       let mut ctors : List Constructor := []
       for cn in iv.ctors do
         let some (.ctorInfo cv) := deltaMap[cn]? | throw (.invalidExport s!"missing_ctor:{cn}")
-        for dep in collectConstantUsedNames (.ctorInfo cv) do
-          if (← get).remaining.contains dep then
-            replayConstantStrict dep
         ctors := { name := cv.name, type := cv.type } :: ctors
       types := { name := iv.name, type := iv.type, ctors := ctors.reverse } :: types
     addDeclStrict (.inductDecl info.levelParams info.numParams types.reverse false)
+    for a in info.all do
+      modify fun s => { s with pending := s.pending.erase a }
   | .ctorInfo info =>
-    modify fun s => { s with postponedCtors := s.postponedCtors.insert info.name }
+    modify fun s => { s with remaining := s.remaining.erase name, pending := s.pending.insert name }
+    if (← get).remaining.contains info.induct then
+      replayConstantStrict info.induct
+    modify fun s => { s with pending := s.pending.erase name, postponedCtors := s.postponedCtors.insert info.name }
   | .recInfo info =>
-    modify fun s => { s with postponedRecs := s.postponedRecs.insert info.name }
-  | .axiomInfo info =>
-    throw (.rejected s!"candidate_axiom_forbidden:{info.name}")
-  | .quotInfo info =>
-    throw (.rejected s!"candidate_quot_forbidden:{info.name}")
-  modify fun s => { s with pending := s.pending.erase name }
+    modify fun s => { s with remaining := s.remaining.erase name, pending := s.pending.insert name }
+    for a in info.all do
+      if (← get).remaining.contains a then
+        replayConstantStrict a
+    modify fun s => { s with pending := s.pending.erase name, postponedRecs := s.postponedRecs.insert info.name }
+  | _ =>
+    modify fun s => { s with remaining := s.remaining.erase name, pending := s.pending.insert name }
+    for dep in collectConstantUsedNames ci do
+      if (← get).remaining.contains dep then
+        replayConstantStrict dep
+    if !(← get).pending.contains name then
+      return ()
+    match ci with
+    | .defnInfo info =>
+      addDeclStrict (.defnDecl info)
+    | .thmInfo info =>
+      if (← get).env.find? info.name |>.isSome then
+        throw (.invalidExport s!"base_name_collision:{info.name}")
+      addDeclStrict (.thmDecl info)
+    | .opaqueInfo info =>
+      addDeclStrict (.opaqueDecl info)
+    | .axiomInfo info =>
+      throw (.rejected s!"candidate_axiom_forbidden:{info.name}")
+    | .quotInfo info =>
+      throw (.rejected s!"candidate_quot_forbidden:{info.name}")
+    | _ => pure ()
+    modify fun s => { s with pending := s.pending.erase name }
 
 private def replayDeltaStrict (baseKEnv : Kernel.Environment)
     (deltaMap : Std.HashMap Name ConstantInfo)
@@ -160,8 +197,12 @@ private def replayDeltaStrict (baseKEnv : Kernel.Environment)
   let mut remaining : NameSet := {}
   for n in orderedNames do
     remaining := remaining.insert n
-  let hbRaw : USize := if maxHeartbeats == 0 then 0 else (maxHeartbeats * 1000).toUSize
-  let recRaw : USize := maxRecDepth.toUSize
+  let clampedHb :=
+    if maxHeartbeats == 0 then defaultTier2MaxHeartbeats
+    else Nat.min maxHeartbeats maxTier2Heartbeats
+  let clampedRec := Nat.max 64 (Nat.min maxRecDepth maxTier2RecDepth)
+  let hbRaw : USize := (clampedHb * 1000).toUSize
+  let recRaw : USize := clampedRec.toUSize
   let act : ReplayM Kernel.Environment := do
     for n in orderedNames do
       replayConstantStrict n
@@ -181,41 +222,28 @@ private def replayDeltaStrict (baseKEnv : Kernel.Environment)
           throw (.rejected s!"invalid_recursor:{rn}")
       | _, _ =>
         throw (.rejected s!"missing_replayed_recursor:{rn}")
+    -- Two-way completeness: verify every replayed inductive has its generated ctors & recursor.
+    for n in orderedNames do
+      if let some (.inductInfo iv) := dm[n]? then
+        match st.env.find? n with
+        | some (.inductInfo genIv) =>
+          if genIv.ctors != iv.ctors || genIv.numParams != iv.numParams || genIv.numIndices != iv.numIndices then
+            throw (.rejected s!"replayed_inductive_mismatch:{n}")
+        | _ => throw (.rejected s!"missing_replayed_inductive:{n}")
+        for cn in iv.ctors do
+          if (st.env.find? cn).isNone then
+            throw (.rejected s!"missing_replayed_constructor:{cn}")
+        let recName := mkRecName n
+        if (st.env.find? recName).isNone then
+          throw (.rejected s!"missing_replayed_recursor:{recName}")
     return st.env
   let (env', _) ← (act.run (deltaMap, hbRaw, recRaw)).run { env := baseKEnv, remaining }
   return env'
 
-private def collectBaseAxioms (baseKEnv : Kernel.Environment)
-    (cacheRef : IO.Ref (Std.HashMap Name (Array Name)))
-    (root : Name) : IO (Except String (Array Name)) := do
-  let cache ← cacheRef.get
-  if let some axs := cache[root]? then
-    return .ok axs
-  let mut stack : Array Name := #[root]
-  let mut visited : Std.HashSet Name := {}
-  let mut axioms : Std.HashSet Name := {}
-  while !stack.isEmpty do
-    let c := stack.back!
-    stack := stack.pop
-    if visited.contains c then
-      continue
-    visited := visited.insert c
-    if let some cachedAxs := cache[c]? then
-      for ax in cachedAxs do
-        axioms := axioms.insert ax
-      continue
-    match baseKEnv.find? c with
-    | none =>
-      return .error s!"unresolved_base_constant:{c}"
-    | some ci =>
-      if let .axiomInfo _ := ci then
-        axioms := axioms.insert c
-      for dep in collectConstantUsedNames ci do
-        if !visited.contains dep then
-          stack := stack.push dep
-  let arr := axioms.toArray.qsort Name.lt
-  cacheRef.modify fun m => m.insert root arr
-  return .ok arr
+private def recRulesStructEq (a b : List RecursorRule) : Bool :=
+  a.length == b.length &&
+  (a.zip b).all fun (r1, r2) =>
+    r1.ctor == r2.ctor && r1.nfields == r2.nfields && exprStructEq r1.rhs r2.rhs
 
 private def checkTargetsAndLockedDefs (baseKEnv replayedKEnv : Kernel.Environment)
     (deltaMap : Std.HashMap Name ConstantInfo)
@@ -233,11 +261,20 @@ private def checkTargetsAndLockedDefs (baseKEnv replayedKEnv : Kernel.Environmen
     if !typeOk then
       throw s!"target_type_mismatch:{t.name}"
 
+  for oh in spec.openHoles do
+    let some _ := deltaMap[oh.name]? | throw s!"open_hole_missing:{oh.name}"
+    let some ci := replayedKEnv.find? oh.name | throw s!"open_hole_missing_replayed:{oh.name}"
+    if constKindTag ci != oh.kind then
+      throw s!"open_hole_kind_mismatch:{oh.name}"
+    if ci.levelParams != oh.levelParams || !exprStructEq ci.type oh.type then
+      throw s!"open_hole_type_mismatch:{oh.name}"
+    if let .defnInfo dv := ci then
+      if dv.safety != .safe then
+        throw s!"open_hole_unsafe:{oh.name}"
+
   for ld in spec.lockedDefs do
     let n := ld.name
-    let got? := match deltaMap[n]? with
-      | some ci => some ci
-      | none => baseKEnv.find? n
+    let got? := replayedKEnv.find? n
     let some got := got? | throw s!"locked_def_missing:{n}"
     if constKindTag got != constKindTag ld then
       throw s!"locked_def_kind_mismatch:{n}"
@@ -245,11 +282,18 @@ private def checkTargetsAndLockedDefs (baseKEnv replayedKEnv : Kernel.Environmen
     | .defnInfo exp, .defnInfo cand =>
       if cand.safety != .safe then throw s!"locked_def_unsafe:{n}"
       if cand.levelParams != exp.levelParams then throw s!"locked_def_lparams_mismatch:{n}"
+      if cand.hints != exp.hints then throw s!"locked_def_hints_mismatch:{n}"
       if !exprStructEq cand.type exp.type then throw s!"locked_def_type_mismatch:{n}"
       if !exprStructEq cand.value exp.value then throw s!"locked_def_body_mismatch:{n}"
+    | .opaqueInfo exp, .opaqueInfo cand =>
+      if cand.isUnsafe then throw s!"locked_opaque_unsafe:{n}"
+      if cand.levelParams != exp.levelParams then throw s!"locked_opaque_lparams_mismatch:{n}"
+      if !exprStructEq cand.type exp.type then throw s!"locked_opaque_type_mismatch:{n}"
+      if !exprStructEq cand.value exp.value then throw s!"locked_opaque_body_mismatch:{n}"
     | .inductInfo exp, .inductInfo cand =>
       if cand.isUnsafe || cand.levelParams != exp.levelParams || cand.numParams != exp.numParams
           || cand.numIndices != exp.numIndices || cand.ctors != exp.ctors
+          || cand.all != exp.all || cand.numNested != exp.numNested
           || !exprStructEq cand.type exp.type then
         throw s!"locked_induct_mismatch:{n}"
     | .ctorInfo exp, .ctorInfo cand =>
@@ -257,6 +301,16 @@ private def checkTargetsAndLockedDefs (baseKEnv replayedKEnv : Kernel.Environmen
           || cand.cidx != exp.cidx || cand.numParams != exp.numParams
           || cand.numFields != exp.numFields || !exprStructEq cand.type exp.type then
         throw s!"locked_ctor_mismatch:{n}"
+    | .recInfo exp, .recInfo cand =>
+      if cand.isUnsafe || cand.levelParams != exp.levelParams || cand.all != exp.all
+          || cand.numParams != exp.numParams || cand.numIndices != exp.numIndices
+          || cand.numMotives != exp.numMotives || cand.numMinors != exp.numMinors
+          || cand.k != exp.k || !exprStructEq cand.type exp.type
+          || !recRulesStructEq cand.rules exp.rules then
+        throw s!"locked_rec_mismatch:{n}"
+    | .axiomInfo exp, .axiomInfo cand =>
+      if (baseKEnv.find? n).isNone || !(cand == exp) then
+        throw s!"locked_axiom_mismatch:{n}"
     | _, _ =>
       if got.levelParams != ld.levelParams || !exprStructEq got.type ld.type then
         throw s!"locked_decl_mismatch:{n}"
@@ -271,9 +325,12 @@ private def verifyCompleteClosure (baseKEnv replayedKEnv : Kernel.Environment)
     worklist := worklist.push t.name
   for ld in spec.lockedDefs do
     worklist := worklist.push ld.name
+  for oh in spec.openHoles do
+    worklist := worklist.push oh.name
 
   let mut visited : Std.HashSet Name := {}
   let mut foundAxioms : Std.HashSet Name := {}
+  let mut baseRoots : Array Name := #[]
 
   while !worklist.isEmpty do
     let c := worklist.back!
@@ -306,15 +363,49 @@ private def verifyCompleteClosure (baseKEnv replayedKEnv : Kernel.Environment)
       | none =>
         return .error ("invalid_export", s!"unresolved_constant:{c}")
       | some _ =>
-        match ← collectBaseAxioms baseKEnv baseCacheRef c with
-        | .error err =>
-          return .error ("invalid_export", err)
-        | .ok axs =>
-          for ax in axs do
-            foundAxioms := foundAxioms.insert ax
+        baseRoots := baseRoots.push c
+
+  -- Single shared base traversal across all base roots referenced by this check, with persistent memo cache.
+  let mut cache ← baseCacheRef.get
+  let mut baseVisited : Std.HashSet Name := {}
+  for root in baseRoots do
+    if let some cachedAxs := cache[root]? then
+      for ax in cachedAxs do
+        foundAxioms := foundAxioms.insert ax
+      continue
+    if baseVisited.contains root then
+      continue
+    let mut bStack : Array Name := #[root]
+    let mut localSeen : Std.HashSet Name := {}
+    let mut rootAxioms : Std.HashSet Name := {}
+    while !bStack.isEmpty do
+      let bc := bStack.back!
+      bStack := bStack.pop
+      if localSeen.contains bc then
+        continue
+      localSeen := localSeen.insert bc
+      if let some cachedAxs := cache[bc]? then
+        for ax in cachedAxs do
+          rootAxioms := rootAxioms.insert ax
+          foundAxioms := foundAxioms.insert ax
+        continue
+      match baseKEnv.find? bc with
+      | none =>
+        return .error ("invalid_export", s!"unresolved_base_constant:{bc}")
+      | some bci =>
+        if let .axiomInfo _ := bci then
+          rootAxioms := rootAxioms.insert bc
+          foundAxioms := foundAxioms.insert bc
+        for dep in collectConstantUsedNames bci do
+          if !localSeen.contains dep then
+            bStack := bStack.push dep
+    let sortedRootAxs := rootAxioms.toArray.qsort Name.lt
+    cache := cache.insert root sortedRootAxs
+    baseVisited := baseVisited.insert root
+  baseCacheRef.set cache
 
   for ax in foundAxioms.toList do
-    if !allowedSet.contains ax then
+    if isNeverAllowedAxiom ax || !allowedSet.contains ax then
       return .error ("rejected", s!"disallowed_axiom:{ax}")
     match baseKEnv.find? ax, replayedKEnv.find? ax with
     | some (.axiomInfo baseAx), some (.axiomInfo repAx) =>
@@ -330,23 +421,47 @@ private def handleRegisterTarget (baseKEnv : Kernel.Environment)
     (j : Json) (rid? : Option String) : IO Json := do
   let specJson ← match j.getObjVal? "spec" with
     | .ok v => pure v
-    | .error _ => return mkErrorResp "invalid_export" "missing_spec" rid?
+    | .error _ => return mkErrorResp "invalid_export" "missing_spec" rid? (op? := some "register_target")
   let spec ← match decodeTargetSpec specJson with
     | .ok s => pure s
-    | .error e => return mkErrorResp "invalid_export" e rid?
+    | .error e => return mkErrorResp "invalid_export" e rid? (op? := some "register_target")
+  let replace := (j.getObjValAs? Bool "replace").toOption.getD false
+  let existing := (← targetsRef.get)[spec.problemId]?
+  if let some prev := existing then
+    if !replace && !prev.specDigest.isEmpty && prev.specDigest != spec.specDigest then
+      return mkErrorResp "rejected" s!"target_already_registered:{spec.problemId}" rid? (some spec.problemId) (some prev.specDigest) 0 (some "register_target")
   for t in spec.targets do
     if (baseKEnv.find? t.name).isSome then
-      return mkErrorResp "rejected" s!"target_collides_with_base:{t.name}" rid? (some spec.problemId)
+      return mkErrorResp "rejected" s!"target_collides_with_base:{t.name}" rid? (some spec.problemId) none 0 (some "register_target")
   for ax in spec.allowedAxioms do
+    if isNeverAllowedAxiom ax then
+      return mkErrorResp "rejected" s!"forbidden_allowed_axiom:{ax}" rid? (some spec.problemId) none 0 (some "register_target")
     match baseKEnv.find? ax with
     | some (.axiomInfo _) => pure ()
-    | _ => return mkErrorResp "rejected" s!"unknown_allowed_axiom:{ax}" rid? (some spec.problemId)
+    | _ =>
+      return mkErrorResp "rejected" s!"unknown_allowed_axiom:{ax}" rid? (some spec.problemId) none 0 (some "register_target")
   targetsRef.modify fun m => m.insert spec.problemId spec
+
+  let targetSummaries := spec.targets.map fun t =>
+    Json.mkObj [
+      ("name", Json.str t.name.toString),
+      ("kind", Json.str t.kind),
+      ("level_params", Json.arr (t.levelParams.toArray.map (Json.str ·.toString))),
+      ("allow_negation", Json.bool t.allowNegation)
+    ]
+  let lockedNames := spec.lockedDefs.map fun ld => Json.str ld.name.toString
+  let holeNames := spec.openHoles.map fun h => Json.str h.name.toString
   let mut fields : List (String × Json) := [
     ("ok", Json.bool true),
     ("op", Json.str "register_target"),
     ("problem_id", Json.str spec.problemId),
-    ("spec_digest", Json.str spec.specDigest)
+    ("spec_digest", Json.str spec.specDigest),
+    ("targets", Json.arr targetSummaries),
+    ("locked_defs", Json.arr lockedNames),
+    ("open_holes", Json.arr holeNames),
+    ("has_def_holes", Json.bool spec.hasDefHoles),
+    ("allowed_axioms", Json.arr (spec.allowedAxioms.map (Json.str ·.toString))),
+    ("allow_opaque", Json.bool spec.allowOpaque)
   ]
   if let some r := rid? then
     fields := fields ++ [("rid", Json.str r)]
@@ -359,30 +474,46 @@ private def handleCheckDelta (baseKEnv : Kernel.Environment)
   let t0 ← IO.monoMsNow
   let problemId ← match j.getObjValAs? String "problem_id" with
     | .ok s => pure s
-    | .error _ => return mkErrorResp "invalid_export" "missing_problem_id" rid?
+    | .error _ => return mkErrorResp "invalid_export" "missing_problem_id" rid? (op? := some "check_delta")
   let targets ← targetsRef.get
   let some spec := targets[problemId]?
-    | return mkErrorResp "rejected" s!"unknown_problem_id:{problemId}" rid? (some problemId)
+    | return mkErrorResp "rejected" s!"unknown_problem_id:{problemId}" rid? (some problemId) (op? := some "check_delta")
 
   if let .ok reqDigest := j.getObjValAs? String "spec_digest" then
     if !reqDigest.isEmpty && !spec.specDigest.isEmpty && reqDigest != spec.specDigest then
-      return mkErrorResp "rejected" "spec_digest_mismatch" rid? (some problemId) (some spec.specDigest)
+      return mkErrorResp "rejected" "spec_digest_mismatch" rid? (some problemId) (some spec.specDigest) (op? := some "check_delta")
 
-  let exportJson ← match j.getObjVal? "export" with
-    | .ok v => pure v
-    | .error _ =>
+  let exportJson ← match j.getObjVal? "raw_export_str" with
+    | .ok (.str rawStr) =>
+      match precheckJsonLine rawStr maxExportBytes maxJsonNesting with
+      | .error e =>
+        let ms := (← IO.monoMsNow) - t0
+        return mkErrorResp "invalid_export" e rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
+      | .ok () =>
+        match Json.parse rawStr with
+        | .error pe =>
+          let ms := (← IO.monoMsNow) - t0
+          return mkErrorResp "invalid_export" s!"json_parse_error:{pe}" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
+        | .ok parsed => pure parsed
+    | .ok _ =>
       let ms := (← IO.monoMsNow) - t0
-      return mkErrorResp "invalid_export" "missing_export" rid? (some problemId) (some spec.specDigest) ms
-
-  if (Json.compress exportJson).utf8ByteSize > maxExportBytes then
-    let ms := (← IO.monoMsNow) - t0
-    return mkErrorResp "invalid_export" "export_too_large" rid? (some problemId) (some spec.specDigest) ms
+      return mkErrorResp "invalid_export" "invalid_raw_export_str" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
+    | .error _ =>
+      match j.getObjVal? "export" with
+      | .ok v =>
+        if (Json.compress v).utf8ByteSize > maxExportBytes then
+          let ms := (← IO.monoMsNow) - t0
+          return mkErrorResp "invalid_export" "export_too_large" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
+        pure v
+      | .error _ =>
+        let ms := (← IO.monoMsNow) - t0
+        return mkErrorResp "invalid_export" "missing_export" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
 
   let decoded ← match decodeDeltaExport exportJson with
     | .ok d => pure d
     | .error e =>
       let ms := (← IO.monoMsNow) - t0
-      return mkErrorResp "invalid_export" e rid? (some problemId) (some spec.specDigest) ms
+      return mkErrorResp "invalid_export" e rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
 
   -- (a) Reject base name collisions & duplicate records BEFORE map construction
   let mut seen : Std.HashSet Name := {}
@@ -390,13 +521,13 @@ private def handleCheckDelta (baseKEnv : Kernel.Environment)
   for (n, ci) in decoded.decls do
     if n != ci.name then
       let ms := (← IO.monoMsNow) - t0
-      return mkErrorResp "invalid_export" s!"decl_key_mismatch:{n}" rid? (some problemId) (some spec.specDigest) ms
+      return mkErrorResp "invalid_export" s!"decl_key_mismatch:{n}" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
     if seen.contains n then
       let ms := (← IO.monoMsNow) - t0
-      return mkErrorResp "invalid_export" s!"duplicate_declaration:{n}" rid? (some problemId) (some spec.specDigest) ms
+      return mkErrorResp "invalid_export" s!"duplicate_declaration:{n}" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
     if (baseKEnv.find? n).isSome then
       let ms := (← IO.monoMsNow) - t0
-      return mkErrorResp "invalid_export" s!"base_name_collision:{n}" rid? (some problemId) (some spec.specDigest) ms
+      return mkErrorResp "invalid_export" s!"base_name_collision:{n}" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
     seen := seen.insert n
     orderedNames := orderedNames.push n
 
@@ -408,66 +539,63 @@ private def handleCheckDelta (baseKEnv : Kernel.Environment)
   if !decoded.forbiddenAttrs.isEmpty then
     let a := decoded.forbiddenAttrs[0]!
     let ms := (← IO.monoMsNow) - t0
-    return mkErrorResp "rejected" s!"forbidden_attr:{a.attr}:{a.name}" rid? (some problemId) (some spec.specDigest) ms
+    return mkErrorResp "rejected" s!"forbidden_attr:{a.attr}:{a.name}" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
 
   for (n, ci) in decoded.decls do
     if ci.isUnsafe then
       let ms := (← IO.monoMsNow) - t0
-      return mkErrorResp "rejected" s!"unsafe_declaration_forbidden:{n}" rid? (some problemId) (some spec.specDigest) ms
+      return mkErrorResp "rejected" s!"unsafe_declaration_forbidden:{n}" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
     if ci.isPartial then
       let ms := (← IO.monoMsNow) - t0
-      return mkErrorResp "rejected" s!"partial_declaration_forbidden:{n}" rid? (some problemId) (some spec.specDigest) ms
+      return mkErrorResp "rejected" s!"partial_declaration_forbidden:{n}" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
     match ci with
     | .axiomInfo _ =>
       let ms := (← IO.monoMsNow) - t0
-      return mkErrorResp "rejected" s!"candidate_axiom_forbidden:{n}" rid? (some problemId) (some spec.specDigest) ms
+      return mkErrorResp "rejected" s!"candidate_axiom_forbidden:{n}" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
     | .quotInfo _ =>
       let ms := (← IO.monoMsNow) - t0
-      return mkErrorResp "rejected" s!"candidate_quot_forbidden:{n}" rid? (some problemId) (some spec.specDigest) ms
+      return mkErrorResp "rejected" s!"candidate_quot_forbidden:{n}" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
     | .opaqueInfo _ =>
       if !spec.allowOpaque then
         let ms := (← IO.monoMsNow) - t0
-        return mkErrorResp "rejected" s!"opaque_declaration_forbidden:{n}" rid? (some problemId) (some spec.specDigest) ms
+        return mkErrorResp "rejected" s!"opaque_declaration_forbidden:{n}" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
     | _ => pure ()
 
   if let .error famErr := prevalidateFamilies deltaMap then
     let ms := (← IO.monoMsNow) - t0
-    return mkErrorResp "invalid_export" famErr rid? (some problemId) (some spec.specDigest) ms
+    return mkErrorResp "invalid_export" famErr rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
 
-  -- (c) Replay onto fresh immutable baseKEnv branch
-  let maxHb := match j.getObjValAs? Nat "max_heartbeats" with
-    | .ok v => v
-    | .error _ => 400000
-  let maxRec := match j.getObjValAs? Nat "max_rec_depth" with
-    | .ok v => v
-    | .error _ => 2048
+  -- (c) Replay onto fresh immutable baseKEnv branch with bounded heartbeats & rec depth
+  let maxHb := (j.getObjValAs? Nat "max_heartbeats").toOption.getD defaultTier2MaxHeartbeats
+  let maxRec := (j.getObjValAs? Nat "max_rec_depth").toOption.getD defaultTier2MaxRecDepth
   let replayedKEnv ← match replayDeltaStrict baseKEnv deltaMap orderedNames maxHb maxRec with
     | .ok env' => pure env'
     | .error (.resourceLimit msg) =>
       let ms := (← IO.monoMsNow) - t0
-      return mkErrorResp "resource_limit" msg rid? (some problemId) (some spec.specDigest) ms
+      return mkErrorResp "resource_limit" msg rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
     | .error (.invalidExport msg) =>
       let ms := (← IO.monoMsNow) - t0
-      return mkErrorResp "invalid_export" msg rid? (some problemId) (some spec.specDigest) ms
+      return mkErrorResp "invalid_export" msg rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
     | .error (.rejected msg) =>
       let ms := (← IO.monoMsNow) - t0
-      return mkErrorResp "rejected" msg rid? (some problemId) (some spec.specDigest) ms
+      return mkErrorResp "rejected" msg rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
 
-  -- (d) Exact target & locked-def matching against TargetRegistry
+  -- (d) Exact target, open-hole & locked-def matching against TargetRegistry
   if let .error matchErr := checkTargetsAndLockedDefs baseKEnv replayedKEnv deltaMap spec then
     let ms := (← IO.monoMsNow) - t0
-    return mkErrorResp "rejected" matchErr rid? (some problemId) (some spec.specDigest) ms
+    return mkErrorResp "rejected" matchErr rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
 
-  -- (e) Complete reachable type+value closure & strict identity axiom allowlist
+  -- (e) Complete reachable closure & strict identity axiom allowlist
   let axioms ← match ← verifyCompleteClosure baseKEnv replayedKEnv deltaMap baseCacheRef spec with
     | .ok axs => pure axs
     | .error (st, reason) =>
       let ms := (← IO.monoMsNow) - t0
-      return mkErrorResp st reason rid? (some problemId) (some spec.specDigest) ms
+      return mkErrorResp st reason rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
 
   let ms := (← IO.monoMsNow) - t0
   let mut fields : List (String × Json) := [
     ("ok", Json.bool true),
+    ("op", Json.str "check_delta"),
     ("status", Json.str "accepted"),
     ("reasons", Json.arr #[]),
     ("axioms", Json.arr (axioms.map (Json.str ·.toString))),
@@ -503,9 +631,7 @@ private partial def loop (baseKEnv : Kernel.Environment) (baseImports : Array St
           let rid? := match j.getObjValAs? String "rid" with
             | .ok s => some s
             | .error _ => ridBest
-          let op := match j.getObjValAs? String "op" with
-            | .ok s => s
-            | .error _ => ""
+          let op := (j.getObjValAs? String "op").toOption.getD ""
           match op with
           | "ping" =>
             let nTargets := (← targetsRef.get).size

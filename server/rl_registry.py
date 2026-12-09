@@ -18,6 +18,8 @@ class RegisteredProblem:
     base_imports: tuple[str, ...]
     targets: tuple[dict[str, Any], ...]
     locked_defs: tuple[str, ...]
+    open_holes: tuple[str, ...]
+    has_def_holes: bool
     allowed_axioms: tuple[str, ...]
     allow_opaque: bool
     spec_json: dict[str, Any]
@@ -35,6 +37,8 @@ class RegisteredProblem:
             "base_imports": list(self.base_imports),
             "targets": list(self.targets),
             "locked_defs": list(self.locked_defs),
+            "open_holes": list(self.open_holes),
+            "has_def_holes": self.has_def_holes,
             "allowed_axioms": list(self.allowed_axioms),
             "allow_opaque": self.allow_opaque,
         }
@@ -46,12 +50,14 @@ def compute_spec_digest(
     spec_json: dict[str, Any],
 ) -> str:
     canonical = {
+        "protocol": str(spec_json.get("protocol", "")),
         "base_imports": list(base_imports),
         "names": spec_json.get("names", []),
         "levels": spec_json.get("levels", []),
         "exprs": spec_json.get("exprs", []),
         "targets": spec_json.get("targets", []),
         "locked_defs": spec_json.get("locked_defs", []),
+        "open_holes": spec_json.get("open_holes", []),
         "allowed_axioms": spec_json.get("allowed_axioms", list(DEFAULT_ALLOWED_AXIOMS)),
         "allow_opaque": bool(spec_json.get("allow_opaque", False)),
     }
@@ -63,9 +69,10 @@ class TargetRegistry:
     def __init__(self) -> None:
         self._items: dict[str, RegisteredProblem] = {}
 
-    def put(self, problem: RegisteredProblem, *, overwrite: bool = True) -> RegisteredProblem:
-        if not overwrite and problem.problem_id in self._items:
-            raise KeyError(f"Problem already registered: {problem.problem_id}")
+    def put(self, problem: RegisteredProblem, *, overwrite: bool = False) -> RegisteredProblem:
+        existing = self._items.get(problem.problem_id)
+        if existing is not None and not overwrite and existing.spec_digest != problem.spec_digest:
+            raise KeyError(f"Problem already registered with different spec: {problem.problem_id}")
         self._items[problem.problem_id] = problem
         return problem
 

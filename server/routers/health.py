@@ -258,6 +258,7 @@ def _render_prometheus(snap: dict[str, Any], pins: dict[str, Any]) -> str:
         emit("kimina_rl_tier2_ready", rl.get("tier2_ready", 0))
         emit("kimina_rl_tier1_fast_rejects_total", rl.get("tier1_fast_rejects_total", 0), mtype="counter")
         emit("kimina_rl_tier2_checks_total", rl.get("tier2_checks_total", 0), mtype="counter")
+        emit("kimina_rl_tier2_respawns_total", rl.get("tier2_respawns_total", 0), mtype="counter")
         emit("kimina_rl_protocol_violations_total", rl.get("protocol_violations_total", 0), mtype="counter")
         outcomes = rl.get("outcomes") or {}
         if outcomes:

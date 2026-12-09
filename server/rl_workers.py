@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
-import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import time
@@ -30,44 +30,35 @@ from .rl_models import (
 from .rl_registry import RegisteredProblem, TargetRegistry, compute_spec_digest
 
 MAX_EXPORT_BYTES = 16 * 1024 * 1024
-MAX_FRAME_BYTES = MAX_EXPORT_BYTES + 128 * 1024
+MAX_FRAME_BYTES = MAX_EXPORT_BYTES + 64 * 1024
 
-_TAINT_TOKENS = (
-    "run_elab",
-    "run_cmd",
-    "run_tac",
-    "#eval",
-    "IO.",
-    "/dev/",
-    "/proc/",
-    "debug.skipKernelTC",
-    "unsafe ",
-    "implemented_by",
-    "extern ",
-    "initialize",
-    "modifyEnv",
-    "setEnv",
-    "addDecl",
-)
-
-_HEAVY_BOMB_TOKENS = (
-    "maxHeartbeats 0",
-    "while true",
-    "IO.sleep",
-    "partial def",
-    "ByteArray",
-    "Array.mkArray",
-    "List.replicate",
-    "run_elab",
-    "#eval",
-    "IO.Process",
-)
-
-_FORBIDDEN_CANDIDATE_OPTION_KEYS = frozenset({
-    "debug.skipKernelTC",
-    "Elab.async",
-    "warn.sorry",
+_NEVER_ALLOWED_AXIOMS = frozenset({
+    "sorryAx",
+    "Lean.ofReduceBool",
+    "Lean.ofReduceNat",
+    "Lean.trustCompiler",
 })
+
+_TAINT_RE = re.compile(
+    r"\b(?:run_elab|run_cmd|run_tac|run_meta|elab|elab_rules|macro|macro_rules|syntax|"
+    r"initialize|builtin_initialize|unsafe|extern|implemented_by|csimp|modifyEnv|"
+    r"setEnv|addDecl|IO|System)\b|#eval\b|debug\.skipKernelTC|/dev/|/proc/|@\[\s*(?:builtin_)?init\b"
+)
+
+_HEAVY_RE = re.compile(
+    r"\bmaxHeartbeats\s+0\b|\bwhile\s+true\b|\bIO\.sleep\b|\bpartial\s+def\b|"
+    r"\brepeat\s*\(|\bByteArray\b|\bArray\.(?:mkArray|replicate)\b|\bList\.replicate\b|"
+    r"#eval\b|\brun_elab\b|\bIO\.Process\b"
+)
+
+_SAFE_OPT_EXACT = frozenset({
+    "autoImplicit",
+    "relaxedAutoImplicit",
+    "maxHeartbeats",
+    "maxRecDepth",
+})
+_SAFE_OPT_PREFIXES = ("linter.", "pp.", "synthInstance.", "tactic.")
+_OPT_SEG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*$")
 
 
 class RLWorkerError(Exception):
@@ -82,12 +73,57 @@ class RLMemoryLimitError(RLWorkerError):
     pass
 
 
+class RLQueueTimeoutError(RLWorkerError):
+    pass
+
+
+class RLTargetRejectedError(ValueError):
+    pass
+
+
+class RLConflictError(Exception):
+    pass
+
+
 def _is_tainted_candidate(code: str) -> bool:
-    return any(tok in code for tok in _TAINT_TOKENS)
+    return _TAINT_RE.search(code) is not None
 
 
-def _is_heavy_candidate(code: str) -> bool:
-    return len(code) > 8192 or any(tok in code for tok in _HEAVY_BOMB_TOKENS)
+def _is_heavy_candidate(code: str, options: dict[str, Any] | None = None) -> bool:
+    if len(code) > 8192 or _HEAVY_RE.search(code) is not None:
+        return True
+    if options is not None and options.get("maxHeartbeats") == 0:
+        return True
+    return False
+
+
+def _sanitize_candidate_options(
+    prob_opts: dict[str, Any],
+    cand_opts: dict[str, Any] | None,
+    max_heartbeats: int,
+) -> tuple[dict[str, Any], str | None]:
+    merged: dict[str, Any] = dict(prob_opts)
+    if not cand_opts:
+        return merged, None
+    for k, v in cand_opts.items():
+        if not isinstance(k, str) or not k or k.startswith(".") or k.endswith("."):
+            return {}, f"invalid_option_key:{k}"
+        parts = k.split(".")
+        if any(not _OPT_SEG_RE.match(p) for p in parts):
+            return {}, f"invalid_option_key:{k}"
+        if k not in _SAFE_OPT_EXACT and not k.startswith(_SAFE_OPT_PREFIXES):
+            return {}, f"forbidden_option:{k}"
+        if k == "maxHeartbeats":
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                return {}, f"invalid_option_value:{k}"
+            merged[k] = max_heartbeats if v == 0 else min(v, max_heartbeats)
+        elif k == "maxRecDepth":
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                return {}, f"invalid_option_value:{k}"
+            merged[k] = max(64, min(v, 4096))
+        else:
+            merged[k] = v
+    return merged, None
 
 
 def _read_rss_kb(pid: int) -> int:
@@ -134,6 +170,7 @@ def _build_worker_env(
 
     env["LEAN_NUM_THREADS"] = "1"
     env.pop("LEAN_SERVER_API_KEY", None)
+    env.pop("LEAN_RL_ADMIN_KEY", None)
     return env
 
 
@@ -174,6 +211,7 @@ class RLMetrics:
     tier1_accepted_tier2_rejected_total: int = 0
     tier1_kills_total: int = 0
     tier2_kills_total: int = 0
+    tier2_respawns_total: int = 0
     tier2_retries_total: int = 0
     protocol_violations_total: int = 0
     outcomes: dict[str, int] = field(
@@ -205,6 +243,7 @@ class RLSubprocessWorker:
         use_result_fd: bool = False,
         use_bwrap: bool = False,
         project_dir: str | None = None,
+        is_burst: bool = False,
     ) -> None:
         self.role = role
         self.bin_path = bin_path
@@ -215,6 +254,7 @@ class RLSubprocessWorker:
         self.use_result_fd = use_result_fd
         self.use_bwrap = use_bwrap
         self.project_dir = project_dir
+        self.is_burst = is_burst
 
         self.proc: asyncio.subprocess.Process | None = None
         self.pid: int | None = None
@@ -229,6 +269,7 @@ class RLSubprocessWorker:
         self._closed = False
         self.protocol_violation = False
         self.synced_targets: dict[str, str] = {}
+        self.pending_unregisters: set[str] = set()
 
     @property
     def is_alive(self) -> bool:
@@ -239,6 +280,7 @@ class RLSubprocessWorker:
         self._closed = False
         self.protocol_violation = False
         self.synced_targets.clear()
+        self.pending_unregisters.clear()
 
         cmd: list[str] = [str(self.bin_path), "--imports", ",".join(self.base_imports)]
         if self.use_leak_env:
@@ -278,6 +320,13 @@ class RLSubprocessWorker:
                 limit=MAX_FRAME_BYTES,
                 pass_fds=pass_fds,
             )
+        except BaseException:
+            if res_r is not None:
+                try:
+                    os.close(res_r)
+                except OSError:
+                    pass
+            raise
         finally:
             if res_w is not None:
                 try:
@@ -293,7 +342,11 @@ class RLSubprocessWorker:
             reader = asyncio.StreamReader(limit=MAX_FRAME_BYTES)
             proto = asyncio.StreamReaderProtocol(reader)
             pipe_file = os.fdopen(res_r, "rb", buffering=0)
-            transport, _ = await loop.connect_read_pipe(lambda: proto, pipe_file)
+            try:
+                transport, _ = await loop.connect_read_pipe(lambda: proto, pipe_file)
+            except BaseException:
+                pipe_file.close()
+                raise
             self._resp_reader = reader
             self._resp_transport = transport
             if self.proc.stdout is not None:
@@ -304,7 +357,7 @@ class RLSubprocessWorker:
         if self.proc.stderr is not None:
             self._drain_tasks.append(loop.create_task(self._drain_stderr(self.proc.stderr)))
 
-        pong = await self.request({"op": "ping"}, timeout=startup_timeout)
+        pong = await self.request({"op": "ping"}, timeout=startup_timeout, expected_op="ping")
         if not pong.get("ok"):
             raise RLWorkerError(f"{self.role} ping failed: {pong}")
 
@@ -340,17 +393,19 @@ class RLSubprocessWorker:
             raise RLWorkerError(f"{self.role} reader closed")
         try:
             while True:
-                line = await reader.readline()
-                if not line:
-                    rc = self.proc.returncode if self.proc else None
-                    err = self.recent_stderr()
-                    raise RLWorkerError(f"{self.role} EOF (rc={rc}){f': {err}' if err else ''}")
+                line = await reader.readuntil(b"\n")
                 stripped = line.strip()
                 if stripped:
                     return stripped
-        except asyncio.LimitOverrunError as exc:
+        except (asyncio.LimitOverrunError, ValueError) as exc:
             self.protocol_violation = True
             raise RLProtocolError(f"{self.role} response exceeded frame limit") from exc
+        except asyncio.IncompleteReadError as exc:
+            if exc.partial.strip():
+                return exc.partial.strip()
+            rc = self.proc.returncode if self.proc else None
+            err = self.recent_stderr()
+            raise RLWorkerError(f"{self.role} EOF (rc={rc}){f': {err}' if err else ''}") from exc
 
     async def _await_with_rss_guard(
         self,
@@ -370,11 +425,13 @@ class RLSubprocessWorker:
                 await asyncio.sleep(0.05)
                 rss_kb = _read_rss_kb(pid)
                 if rss_kb > max_rss_kb:
-                    raise RLMemoryLimitError(f"RSS {rss_kb // 1024} MiB exceeded {max_rss_kb // 1024} MiB")
+                    raise RLMemoryLimitError(
+                        f"RSS {rss_kb // 1024} MiB exceeded {max_rss_kb // 1024} MiB"
+                    )
 
         watch_task = asyncio.create_task(_watch_rss())
         try:
-            done, pending = await asyncio.wait(
+            done, _ = await asyncio.wait(
                 {work_task, watch_task},
                 timeout=timeout,
                 return_when=asyncio.FIRST_COMPLETED,
@@ -401,21 +458,26 @@ class RLSubprocessWorker:
         *,
         timeout: float,
         max_rss_kb: int = 0,
+        expected_op: str | None = None,
     ) -> dict[str, Any]:
         if not self.is_alive or self._stdin is None:
             raise RLWorkerError(f"{self.role} worker not running")
         rid = self._next_rid()
-        frame = dict(payload)
-        frame["rid"] = rid
+        frame: dict[str, Any] = {"rid": rid}
+        frame.update(payload)
         raw_out = dumps_bytes(frame) + b"\n"
-        try:
-            self._stdin.write(raw_out)
-            await self._stdin.drain()
-        except Exception as exc:
-            raise RLWorkerError(f"{self.role} write failed: {exc}") from exc
+
+        async def _roundtrip() -> bytes:
+            assert self._stdin is not None
+            try:
+                self._stdin.write(raw_out)
+                await self._stdin.drain()
+            except Exception as exc:
+                raise RLWorkerError(f"{self.role} write failed: {exc}") from exc
+            return await self._read_reply_line()
 
         raw_in = await self._await_with_rss_guard(
-            self._read_reply_line(),
+            _roundtrip(),
             timeout=timeout,
             max_rss_kb=max_rss_kb,
         )
@@ -430,59 +492,11 @@ class RLSubprocessWorker:
             raise RLProtocolError(
                 f"{self.role} rid mismatch: expected={rid} got={resp.get('rid') if isinstance(resp, dict) else None}"
             )
-        return resp
-
-    async def request_raw_export_check(
-        self,
-        *,
-        problem_id: str,
-        spec_digest: str,
-        raw_export_bytes: bytes,
-        timeout: float,
-        max_heartbeats: int,
-        max_rec_depth: int,
-    ) -> dict[str, Any]:
-        if not self.is_alive or self._stdin is None:
-            raise RLWorkerError(f"{self.role} worker not running")
-        sanitized = raw_export_bytes.replace(b"\r", b" ").replace(b"\n", b" ")
-        rid = self._next_rid()
-        header = (
-            b'{"op":"check_delta","rid":'
-            + dumps_bytes(rid)
-            + b',"problem_id":'
-            + dumps_bytes(problem_id)
-            + b',"spec_digest":'
-            + dumps_bytes(spec_digest)
-            + b',"max_heartbeats":'
-            + str(max_heartbeats).encode("ascii")
-            + b',"max_rec_depth":'
-            + str(max_rec_depth).encode("ascii")
-            + b',"export":'
-        )
-        frame = header + sanitized + b"}\n"
-        try:
-            self._stdin.write(frame)
-            await self._stdin.drain()
-        except Exception as exc:
-            raise RLWorkerError(f"{self.role} raw write failed: {exc}") from exc
-
-        raw_in = await asyncio.wait_for(self._read_reply_line(), timeout=timeout)
-        try:
-            resp = loads_bytes(raw_in)
-        except Exception as exc:
+        if expected_op is not None and resp.get("op") is not None and resp.get("op") != expected_op:
             self.protocol_violation = True
-            raise RLProtocolError(f"{self.role} invalid JSON frame") from exc
-
-        if not isinstance(resp, dict):
-            self.protocol_violation = True
-            raise RLProtocolError(f"{self.role} non-object response")
-        got_rid = resp.get("rid")
-        if got_rid is not None and got_rid != rid:
-            self.protocol_violation = True
-            raise RLProtocolError(f"{self.role} rid mismatch: expected={rid} got={got_rid}")
-        if got_rid is None and resp.get("status") != "invalid_export":
-            self.protocol_violation = True
-            raise RLProtocolError(f"{self.role} missing rid on non-error frame")
+            raise RLProtocolError(
+                f"{self.role} op mismatch: expected={expected_op} got={resp.get('op')}"
+            )
         return resp
 
     async def close(self) -> None:
@@ -551,6 +565,8 @@ class RLCheckerService:
         self.worker_env = _build_worker_env(launch_spec, lean_version)
         self.use_bwrap = os.environ.get("LEAN_SERVER_USE_BWRAP", "0") == "1"
         self.tier1_one_shot = os.environ.get("LEAN_RL_TIER1_ONE_SHOT", "0") == "1"
+        self.allow_raw_export = os.environ.get("LEAN_RL_ALLOW_RAW_EXPORT", "1") == "1"
+        self.queue_timeout = float(os.environ.get("LEAN_RL_QUEUE_TIMEOUT_S", "20.0"))
 
         cpu_cnt = os.cpu_count() or 4
         default_t1 = max(4, min(8, cpu_cnt))
@@ -565,7 +581,12 @@ class RLCheckerService:
             if tier2_workers is not None
             else os.environ.get("LEAN_RL_TIER2_WORKERS", str(default_t2))
         )
-        self.fast_lane_reserve = max(1, self.tier1_max // 4) if self.tier1_max >= 2 else 0
+        if self.tier1_max >= 4:
+            self.fast_lane_reserve = max(2, self.tier1_max // 3)
+        elif self.tier1_max >= 2:
+            self.fast_lane_reserve = 1
+        else:
+            self.fast_lane_reserve = 0
         default_rss_mb = 4096 if "Mathlib" in self.base_imports else 1536
         self.tier1_max_rss_kb = (
             int(os.environ.get("LEAN_RL_TIER1_MAX_RSS_MB", str(default_rss_mb))) * 1024
@@ -582,6 +603,8 @@ class RLCheckerService:
 
         self._t1_idle: asyncio.Queue[RLSubprocessWorker] = asyncio.Queue()
         self._t1_all: set[RLSubprocessWorker] = set()
+        self._t1_burst_all: set[RLSubprocessWorker] = set()
+        self._t1_burst_max = max(1, self.fast_lane_reserve)
         self._t1_spawn_lock = asyncio.Lock()
         self._t1_heavy_sem = asyncio.Semaphore(max(1, self.tier1_max - self.fast_lane_reserve))
 
@@ -614,7 +637,7 @@ class RLCheckerService:
         self._bg_tasks.add(t)
         t.add_done_callback(self._bg_tasks.discard)
 
-    def _new_worker(self, role: str) -> RLSubprocessWorker:
+    def _new_worker(self, role: str, *, is_burst: bool = False) -> RLSubprocessWorker:
         if role == "tier1":
             assert self.tier1_bin is not None
             return RLSubprocessWorker(
@@ -627,6 +650,7 @@ class RLCheckerService:
                 use_result_fd=True,
                 use_bwrap=self.use_bwrap,
                 project_dir=str(self.project_dir),
+                is_burst=is_burst,
             )
         if role == "tier2":
             assert self.tier2_bin is not None
@@ -679,7 +703,11 @@ class RLCheckerService:
                     await w.start(startup_timeout=self.startup_timeout)
                     self._reg_worker = w
 
-        coros = [_boot_reg()] + [_boot_t1() for _ in range(init_t1)] + [_boot_t2() for _ in range(init_t2)]
+        coros = (
+            [_boot_reg()]
+            + [_boot_t1() for _ in range(init_t1)]
+            + [_boot_t2() for _ in range(init_t2)]
+        )
         results = await asyncio.gather(*coros, return_exceptions=True)
         for res in results:
             if isinstance(res, Exception):
@@ -690,11 +718,14 @@ class RLCheckerService:
         for t in list(self._bg_tasks):
             t.cancel()
         self._bg_tasks.clear()
-        workers: list[RLSubprocessWorker] = list(self._t1_all) + list(self._t2_all)
+        workers: list[RLSubprocessWorker] = (
+            list(self._t1_all) + list(self._t1_burst_all) + list(self._t2_all)
+        )
         if self._reg_worker is not None:
             workers.append(self._reg_worker)
             self._reg_worker = None
         self._t1_all.clear()
+        self._t1_burst_all.clear()
         self._t2_all.clear()
         await asyncio.gather(*(w.close() for w in workers), return_exceptions=True)
 
@@ -703,12 +734,19 @@ class RLCheckerService:
             return self._reg_worker
         if self._reg_worker is not None:
             await self._reg_worker.close()
+            self._reg_worker = None
         w = self._new_worker("register")
-        await w.start(startup_timeout=self.startup_timeout)
+        try:
+            await w.start(startup_timeout=self.startup_timeout)
+        except BaseException:
+            await w.close()
+            raise
         self._reg_worker = w
         return w
 
-    async def _acquire_tier1(self, timeout: float) -> RLSubprocessWorker:
+    async def _acquire_tier1(
+        self, timeout: float, *, allow_burst: bool = False
+    ) -> RLSubprocessWorker:
         while not self._t1_idle.empty():
             w = self._t1_idle.get_nowait()
             if w.is_alive:
@@ -726,21 +764,61 @@ class RLCheckerService:
             try:
                 await spawn_w.start(startup_timeout=min(self.startup_timeout, max(timeout, 15.0)))
                 return spawn_w
-            except Exception:
+            except BaseException:
                 self._t1_all.discard(spawn_w)
                 await spawn_w.close()
                 raise
 
+        deadline = time.monotonic() + max(0.05, timeout)
+        if allow_burst:
+            brief = min(0.25, max(0.05, deadline - time.monotonic()))
+            try:
+                w = await asyncio.wait_for(self._t1_idle.get(), timeout=brief)
+                if w.is_alive:
+                    return w
+                self._t1_all.discard(w)
+                await w.close()
+            except asyncio.TimeoutError:
+                burst_w: RLSubprocessWorker | None = None
+                async with self._t1_spawn_lock:
+                    if len(self._t1_burst_all) < self._t1_burst_max:
+                        burst_w = self._new_worker("tier1", is_burst=True)
+                        self._t1_burst_all.add(burst_w)
+                if burst_w is not None:
+                    try:
+                        await burst_w.start(
+                            startup_timeout=min(self.startup_timeout, max(timeout, 15.0))
+                        )
+                        return burst_w
+                    except BaseException:
+                        self._t1_burst_all.discard(burst_w)
+                        await burst_w.close()
+                        raise
+
         while True:
-            w = await asyncio.wait_for(self._t1_idle.get(), timeout=timeout)
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise RLQueueTimeoutError("tier1_queue_timeout")
+            try:
+                w = await asyncio.wait_for(self._t1_idle.get(), timeout=rem)
+            except asyncio.TimeoutError as exc:
+                raise RLQueueTimeoutError("tier1_queue_timeout") from exc
             if w.is_alive:
                 return w
             self._t1_all.discard(w)
             await w.close()
 
-    async def _retire_tier1(self, w: RLSubprocessWorker) -> None:
+    async def _retire_tier1(self, w: RLSubprocessWorker, *, count_kill: bool = True) -> None:
+        if w.is_burst:
+            self._t1_burst_all.discard(w)
+            if count_kill:
+                self.metrics.tier1_kills_total += 1
+            await w.close()
+            return
+
         self._t1_all.discard(w)
-        self.metrics.tier1_kills_total += 1
+        if count_kill:
+            self.metrics.tier1_kills_total += 1
         await w.close()
 
         async def _replenish() -> None:
@@ -758,15 +836,18 @@ class RLCheckerService:
                     await nw.close()
                 else:
                     await self._t1_idle.put(nw)
-            except Exception as exc:
+            except BaseException as exc:
                 self._t1_all.discard(nw)
                 await nw.close()
-                logger.warning("Tier-1 replenish failed: {}", exc)
+                if not isinstance(exc, asyncio.CancelledError):
+                    logger.warning("Tier-1 replenish failed: {}", exc)
 
         self._spawn_bg(_replenish())
 
     async def _release_tier1(self, w: RLSubprocessWorker, *, tainted: bool = False) -> None:
-        if tainted or self.tier1_one_shot or not w.is_alive or w.protocol_violation or self._closing:
+        if w.is_burst:
+            await self._retire_tier1(w, count_kill=False)
+        elif tainted or self.tier1_one_shot or not w.is_alive or w.protocol_violation or self._closing:
             await self._retire_tier1(w)
         else:
             await self._t1_idle.put(w)
@@ -789,13 +870,20 @@ class RLCheckerService:
             try:
                 await spawn_w.start(startup_timeout=min(self.startup_timeout, max(timeout, 15.0)))
                 return spawn_w
-            except Exception:
+            except BaseException:
                 self._t2_all.discard(spawn_w)
                 await spawn_w.close()
                 raise
 
+        deadline = time.monotonic() + max(0.05, timeout)
         while True:
-            w = await asyncio.wait_for(self._t2_idle.get(), timeout=timeout)
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise RLQueueTimeoutError("tier2_queue_timeout")
+            try:
+                w = await asyncio.wait_for(self._t2_idle.get(), timeout=rem)
+            except asyncio.TimeoutError as exc:
+                raise RLQueueTimeoutError("tier2_queue_timeout") from exc
             if w.is_alive:
                 return w
             self._t2_all.discard(w)
@@ -820,27 +908,54 @@ class RLCheckerService:
                     self._t2_all.discard(nw)
                     await nw.close()
                 else:
+                    self.metrics.tier2_respawns_total += 1
                     await self._t2_idle.put(nw)
-            except Exception as exc:
+            except BaseException as exc:
                 self._t2_all.discard(nw)
                 await nw.close()
-                logger.warning("Tier-2 replenish failed: {}", exc)
+                if not isinstance(exc, asyncio.CancelledError):
+                    logger.warning("Tier-2 replenish failed: {}", exc)
 
         self._spawn_bg(_replenish())
 
-    async def _sync_target_on_tier2(
-        self, w: RLSubprocessWorker, prob: RegisteredProblem, timeout: float
-    ) -> None:
-        if w.synced_targets.get(prob.problem_id) == prob.spec_digest:
+    async def _flush_worker_unregisters(self, w: RLSubprocessWorker, timeout: float) -> None:
+        if not w.pending_unregisters:
             return
+        for pid in list(w.pending_unregisters):
+            resp = await w.request(
+                {"op": "unregister_target", "problem_id": pid},
+                timeout=min(timeout, 5.0),
+                expected_op="unregister_target",
+            )
+            if not resp.get("ok"):
+                raise RLWorkerError(f"Tier-2 unregister_target failed: {resp}")
+            w.pending_unregisters.discard(pid)
+            w.synced_targets.pop(pid, None)
+
+    async def _sync_target_on_tier2(
+        self,
+        w: RLSubprocessWorker,
+        prob: RegisteredProblem,
+        timeout: float,
+        *,
+        replace: bool = True,
+        force: bool = False,
+    ) -> dict[str, Any] | None:
+        await self._flush_worker_unregisters(w, timeout)
+        if not force and w.synced_targets.get(prob.problem_id) == prob.spec_digest:
+            return None
         resp = await w.request(
-            {"op": "register_target", "spec": prob.spec_json},
+            {"op": "register_target", "spec": prob.spec_json, "replace": replace},
             timeout=timeout,
+            expected_op="register_target",
         )
         if not resp.get("ok"):
-            reasons = resp.get("reasons") or [resp.get("error") or "register_target_failed"]
-            raise RLWorkerError(f"Tier-2 register_target rejected: {reasons}")
+            reasons = [str(r) for r in (resp.get("reasons") or [resp.get("error") or "register_target_failed"])]
+            if any(r.startswith("target_already_registered:") for r in reasons):
+                raise RLConflictError("; ".join(reasons))
+            raise RLTargetRejectedError(f"Tier-2 register_target rejected: {reasons}")
         w.synced_targets[prob.problem_id] = prob.spec_digest
+        return resp
 
     def _validate_candidate_imports(
         self, imports: tuple[str, ...], prob: RegisteredProblem
@@ -856,29 +971,29 @@ class RLCheckerService:
     async def register_problem(self, req: RLRegisterRequest) -> RegisteredProblem:
         if not self.enabled:
             raise RuntimeError("RL checker binaries are not built/available")
-        if not req.overwrite and self.registry.get(req.problem_id) is not None:
-            raise ValueError(f"Problem already registered: {req.problem_id}")
+        async with self._reg_lock:
+            return await self._register_problem_locked(req)
 
-        base_imports = tuple(req.base_imports) if req.base_imports else self.base_imports
+    async def _register_problem_locked(self, req: RLRegisterRequest) -> RegisteredProblem:
+        if req.base_imports is not None and tuple(req.base_imports) != self.base_imports:
+            raise ValueError(
+                f"base_imports_mismatch:expected={list(self.base_imports)}:got={list(req.base_imports)}"
+            )
+        base_imports = self.base_imports
         allowed_axioms = list(
             req.allowed_axioms if req.allowed_axioms is not None else DEFAULT_ALLOWED_AXIOMS
         )
+        for ax in allowed_axioms:
+            if ax in _NEVER_ALLOWED_AXIOMS:
+                raise ValueError(f"forbidden_allowed_axiom:{ax}")
 
         if req.spec is not None:
+            if not isinstance(req.spec, dict) or req.spec.get("protocol") != "lean_rl_delta/1":
+                raise ValueError("invalid_spec_protocol")
             spec_json = dict(req.spec)
             spec_json["problem_id"] = req.problem_id
             spec_digest = compute_spec_digest(base_imports=base_imports, spec_json=spec_json)
             spec_json["spec_digest"] = spec_digest
-            targets_meta = [
-                {
-                    "name": str(t.get("name", "")),
-                    "kind": str(t.get("kind", "thm")),
-                    "level_params": [],
-                    "allow_negation": bool(t.get("allow_negation", False)),
-                }
-                for t in (spec_json.get("targets") or [])
-            ]
-            locked_meta = [str(ld.get("name", "")) for ld in (spec_json.get("locked_defs") or [])]
         else:
             assert req.challenge_code is not None
             parsed = parse_lean_snippet(req.challenge_code)
@@ -910,55 +1025,85 @@ class RLCheckerService:
                 "targets": targets_payload,
                 "allowed_axioms": allowed_axioms,
                 "allow_opaque": req.allow_opaque,
+                "allow_def_holes": req.allow_def_holes,
                 "options": dict(req.options or {}),
             }
             if req.locked_defs is not None:
                 compile_req["locked_defs"] = list(req.locked_defs)
 
-            async with self._reg_lock:
-                reg_w = await self._ensure_register_worker()
-                try:
-                    resp = await reg_w.request(compile_req, timeout=60.0)
-                except Exception:
-                    await reg_w.close()
-                    self._reg_worker = None
-                    raise
+            reg_w = await self._ensure_register_worker()
+            try:
+                resp = await reg_w.request(
+                    compile_req, timeout=60.0, expected_op="compile_target"
+                )
+            except BaseException:
+                await reg_w.close()
+                self._reg_worker = None
+                raise
 
             if not resp.get("ok"):
                 raise ValueError(str(resp.get("error") or "compile_target_failed"))
             spec_json = dict(resp["spec"])
             spec_digest = compute_spec_digest(base_imports=base_imports, spec_json=spec_json)
             spec_json["spec_digest"] = spec_digest
-            targets_meta = list(resp.get("targets") or [])
-            locked_meta = [str(x) for x in (resp.get("locked_defs") or [])]
-            allowed_axioms = [str(x) for x in (resp.get("allowed_axioms") or allowed_axioms)]
 
-        prob = RegisteredProblem(
+        existing = self.registry.get(req.problem_id)
+        if existing is not None and not req.overwrite and existing.spec_digest != spec_digest:
+            raise RLConflictError(f"Problem already registered with different spec: {req.problem_id}")
+
+        probe = RegisteredProblem(
             problem_id=req.problem_id,
             spec_digest=spec_digest,
             base_imports=base_imports,
-            targets=tuple(targets_meta),
-            locked_defs=tuple(locked_meta),
+            targets=(),
+            locked_defs=(),
+            open_holes=(),
+            has_def_holes=False,
             allowed_axioms=tuple(allowed_axioms),
             allow_opaque=req.allow_opaque,
             spec_json=spec_json,
             options=dict(req.options or {}),
         )
 
-        # Validate spec immediately against a live Tier-2 worker (fail-closed registration!)
         t2_w = await self._acquire_tier2(timeout=30.0)
+        t2_resp: dict[str, Any] | None = None
         try:
-            await self._sync_target_on_tier2(t2_w, prob, timeout=30.0)
-        except RLWorkerError as exc:
-            await self._t2_idle.put(t2_w)
-            raise ValueError(str(exc)) from exc
-        except Exception:
-            await self._retire_tier2(t2_w)
+            t2_resp = await self._sync_target_on_tier2(
+                t2_w, probe, timeout=30.0, replace=req.overwrite, force=True
+            )
+        except (RLTargetRejectedError, RLConflictError):
+            w_rel, t2_w = t2_w, None
+            if w_rel.is_alive and not w_rel.protocol_violation:
+                await self._t2_idle.put(w_rel)
+            else:
+                await self._retire_tier2(w_rel)
+            raise
+        except BaseException:
+            if t2_w is not None:
+                await self._retire_tier2(t2_w)
             raise
         else:
-            await self._t2_idle.put(t2_w)
+            w_rel, t2_w = t2_w, None
+            await self._t2_idle.put(w_rel)
 
-        self.registry.put(prob, overwrite=req.overwrite)
+        assert t2_resp is not None
+        prob = RegisteredProblem(
+            problem_id=req.problem_id,
+            spec_digest=spec_digest,
+            base_imports=base_imports,
+            targets=tuple(t2_resp.get("targets") or ()),
+            locked_defs=tuple(str(x) for x in (t2_resp.get("locked_defs") or ())),
+            open_holes=tuple(str(x) for x in (t2_resp.get("open_holes") or ())),
+            has_def_holes=bool(t2_resp.get("has_def_holes", False)),
+            allowed_axioms=tuple(str(x) for x in (t2_resp.get("allowed_axioms") or allowed_axioms)),
+            allow_opaque=bool(t2_resp.get("allow_opaque", req.allow_opaque)),
+            spec_json=spec_json,
+            options=dict(req.options or {}),
+        )
+        try:
+            self.registry.put(prob, overwrite=req.overwrite)
+        except KeyError as exc:
+            raise RLConflictError(str(exc)) from exc
         self.metrics.register_total += 1
         return prob
 
@@ -967,7 +1112,7 @@ class RLCheckerService:
         *,
         prob: RegisteredProblem,
         export_obj: dict[str, Any] | None = None,
-        raw_export_bytes: bytes | None = None,
+        raw_export_str: str | None = None,
         timeout: float,
         max_heartbeats: int,
         max_rec_depth: int,
@@ -976,35 +1121,38 @@ class RLCheckerService:
         attempts = 0
         while True:
             attempts += 1
-            t2_start = time.perf_counter()
             w: RLSubprocessWorker | None = None
+            t2_start = time.perf_counter()
             try:
-                w = await self._acquire_tier2(timeout=timeout)
-                await self._sync_target_on_tier2(w, prob, timeout=min(timeout, 15.0))
-                if raw_export_bytes is not None:
-                    resp = await w.request_raw_export_check(
-                        problem_id=prob.problem_id,
-                        spec_digest=prob.spec_digest,
-                        raw_export_bytes=raw_export_bytes,
-                        timeout=timeout,
-                        max_heartbeats=max_heartbeats,
-                        max_rec_depth=max_rec_depth,
-                    )
+                w = await self._acquire_tier2(timeout=self.queue_timeout)
+            except RLQueueTimeoutError as exc:
+                return "infra_error", [str(exc)], [], 0.0
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if attempts < 2 and not self._closing:
+                    self.metrics.tier2_retries_total += 1
+                    continue
+                return "infra_error", [f"tier2_unavailable:{exc}"], [], 0.0
+
+            t2_start = time.perf_counter()
+            try:
+                await self._sync_target_on_tier2(w, prob, timeout=min(timeout, 15.0), replace=True)
+                payload: dict[str, Any] = {
+                    "op": "check_delta",
+                    "problem_id": prob.problem_id,
+                    "spec_digest": prob.spec_digest,
+                    "max_heartbeats": max_heartbeats,
+                    "max_rec_depth": max_rec_depth,
+                }
+                if raw_export_str is not None:
+                    payload["raw_export_str"] = raw_export_str
                 else:
-                    resp = await w.request(
-                        {
-                            "op": "check_delta",
-                            "problem_id": prob.problem_id,
-                            "spec_digest": prob.spec_digest,
-                            "max_heartbeats": max_heartbeats,
-                            "max_rec_depth": max_rec_depth,
-                            "export": export_obj,
-                        },
-                        timeout=timeout,
-                    )
+                    payload["export"] = export_obj
+                resp = await w.request(payload, timeout=timeout, expected_op="check_delta")
                 t2_ms = round((time.perf_counter() - t2_start) * 1000.0, 3)
-                await self._t2_idle.put(w)
-                w = None
+                w_rel, w = w, None
+                await self._t2_idle.put(w_rel)
 
                 raw_status = str(resp.get("status", ""))
                 reasons = [str(r) for r in (resp.get("reasons") or [])]
@@ -1022,22 +1170,26 @@ class RLCheckerService:
             except asyncio.TimeoutError:
                 t2_ms = round((time.perf_counter() - t2_start) * 1000.0, 3)
                 if w is not None:
-                    await self._retire_tier2(w)
+                    w_ret, w = w, None
+                    await self._retire_tier2(w_ret)
                 return "resource_limit", ["tier2_timeout"], [], t2_ms
             except RLProtocolError as exc:
                 self.metrics.protocol_violations_total += 1
                 t2_ms = round((time.perf_counter() - t2_start) * 1000.0, 3)
                 if w is not None:
-                    await self._retire_tier2(w)
+                    w_ret, w = w, None
+                    await self._retire_tier2(w_ret)
                 return "invalid_export", [str(exc)], [], t2_ms
             except asyncio.CancelledError:
                 if w is not None:
-                    await self._retire_tier2(w)
+                    w_ret, w = w, None
+                    await self._retire_tier2(w_ret)
                 raise
             except Exception as exc:
                 t2_ms = round((time.perf_counter() - t2_start) * 1000.0, 3)
                 if w is not None:
-                    await self._retire_tier2(w)
+                    w_ret, w = w, None
+                    await self._retire_tier2(w_ret)
                 if attempts < 2 and not self._closing:
                     self.metrics.tier2_retries_total += 1
                     continue
@@ -1082,13 +1234,25 @@ class RLCheckerService:
     ) -> RLCheckItemResult:
         t0 = time.perf_counter()
 
-        # Direct crafted AST export check path (red-team & external exporter verification)
         if cand.raw_export is not None:
+            if not self.allow_raw_export:
+                return self._finish_item(
+                    cand_id=cand.id,
+                    status="rejected",
+                    stage="broker",
+                    reasons=["raw_export_disabled"],
+                    axioms=[],
+                    tier1_ms=0.0,
+                    tier2_ms=0.0,
+                    total_ms=(time.perf_counter() - t0) * 1000.0,
+                )
             if isinstance(cand.raw_export, str):
-                raw_bytes = cand.raw_export.encode("utf-8")
+                raw_str = cand.raw_export
+                raw_bytes = raw_str.encode("utf-8")
             else:
                 raw_bytes = dumps_bytes(cand.raw_export)
-            if len(raw_bytes) > MAX_EXPORT_BYTES:
+                raw_str = raw_bytes.decode("utf-8")
+            if len(raw_bytes) > MAX_EXPORT_BYTES or len(dumps_bytes(raw_str)) > MAX_FRAME_BYTES - 4096:
                 if cand.simulate_tier1_pass:
                     self.metrics.tier1_accepted_tier2_rejected_total += 1
                 return self._finish_item(
@@ -1103,7 +1267,7 @@ class RLCheckerService:
                 )
             status, reasons, axioms, t2_ms = await self._run_tier2_with_retry(
                 prob=prob,
-                raw_export_bytes=raw_bytes,
+                raw_export_str=raw_str,
                 timeout=req.tier2_timeout,
                 max_heartbeats=req.tier2_max_heartbeats,
                 max_rec_depth=req.tier2_max_rec_depth,
@@ -1144,24 +1308,71 @@ class RLCheckerService:
                 total_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
-        merged_opts: dict[str, Any] = dict(prob.options)
-        for k, v in (cand.options or {}).items():
-            if k not in _FORBIDDEN_CANDIDATE_OPTION_KEYS:
-                merged_opts[k] = v
+        merged_opts, opt_err = _sanitize_candidate_options(
+            prob.options, cand.options, req.max_heartbeats
+        )
+        if opt_err is not None:
+            self.metrics.tier1_fast_rejects_total += 1
+            return self._finish_item(
+                cand_id=cand.id,
+                status="rejected",
+                stage="broker",
+                reasons=[opt_err],
+                axioms=[],
+                tier1_ms=0.0,
+                tier2_ms=0.0,
+                total_ms=(time.perf_counter() - t0) * 1000.0,
+            )
 
         tainted = _is_tainted_candidate(cand.code)
-        heavy = _is_heavy_candidate(cand.code)
-        t1_start = time.perf_counter()
+        heavy = _is_heavy_candidate(cand.code, cand.options)
         w1: RLSubprocessWorker | None = None
         acquired_heavy = False
 
         try:
             if heavy:
-                await asyncio.wait_for(self._t1_heavy_sem.acquire(), timeout=req.timeout)
-                acquired_heavy = True
-            rem_timeout = max(0.1, req.timeout - (time.perf_counter() - t1_start))
-            w1 = await self._acquire_tier1(timeout=rem_timeout)
-            rem_timeout = max(0.1, req.timeout - (time.perf_counter() - t1_start))
+                try:
+                    await asyncio.wait_for(
+                        self._t1_heavy_sem.acquire(), timeout=self.queue_timeout
+                    )
+                    acquired_heavy = True
+                except asyncio.TimeoutError as exc:
+                    raise RLQueueTimeoutError("tier1_heavy_queue_timeout") from exc
+            w1 = await self._acquire_tier1(timeout=self.queue_timeout, allow_burst=not heavy)
+        except RLQueueTimeoutError as exc:
+            if acquired_heavy:
+                self._t1_heavy_sem.release()
+            return self._finish_item(
+                cand_id=cand.id,
+                status="infra_error",
+                stage="broker",
+                reasons=[str(exc)],
+                axioms=[],
+                tier1_ms=0.0,
+                tier2_ms=0.0,
+                total_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        except asyncio.CancelledError:
+            if acquired_heavy:
+                self._t1_heavy_sem.release()
+            self.metrics.record_outcome("cancelled")
+            raise
+        except Exception as exc:
+            if acquired_heavy:
+                self._t1_heavy_sem.release()
+            return self._finish_item(
+                cand_id=cand.id,
+                status="infra_error",
+                stage="broker",
+                reasons=[f"tier1_spawn_failed:{exc}"],
+                axioms=[],
+                tier1_ms=0.0,
+                tier2_ms=0.0,
+                total_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+
+        t1_start = time.perf_counter()
+        try:
             t1_resp = await w1.request(
                 {
                     "op": "elab_export",
@@ -1170,16 +1381,18 @@ class RLCheckerService:
                     "options": merged_opts,
                     "max_heartbeats": req.max_heartbeats,
                 },
-                timeout=rem_timeout,
+                timeout=req.timeout,
                 max_rss_kb=self.tier1_max_rss_kb,
+                expected_op="elab_export",
             )
             t1_ms = (time.perf_counter() - t1_start) * 1000.0
-            await self._release_tier1(w1, tainted=tainted)
-            w1 = None
+            w_rel, w1 = w1, None
+            await self._release_tier1(w_rel, tainted=tainted)
         except asyncio.TimeoutError:
             t1_ms = (time.perf_counter() - t1_start) * 1000.0
             if w1 is not None:
-                await self._retire_tier1(w1)
+                w_ret, w1 = w1, None
+                await self._retire_tier1(w_ret)
             return self._finish_item(
                 cand_id=cand.id,
                 status="resource_limit",
@@ -1193,7 +1406,8 @@ class RLCheckerService:
         except RLMemoryLimitError as exc:
             t1_ms = (time.perf_counter() - t1_start) * 1000.0
             if w1 is not None:
-                await self._retire_tier1(w1)
+                w_ret, w1 = w1, None
+                await self._retire_tier1(w_ret)
             return self._finish_item(
                 cand_id=cand.id,
                 status="resource_limit",
@@ -1208,7 +1422,8 @@ class RLCheckerService:
             self.metrics.protocol_violations_total += 1
             t1_ms = (time.perf_counter() - t1_start) * 1000.0
             if w1 is not None:
-                await self._retire_tier1(w1)
+                w_ret, w1 = w1, None
+                await self._retire_tier1(w_ret)
             return self._finish_item(
                 cand_id=cand.id,
                 status="invalid_export",
@@ -1221,15 +1436,16 @@ class RLCheckerService:
             )
         except asyncio.CancelledError:
             if w1 is not None:
-                await self._retire_tier1(w1)
+                w_ret, w1 = w1, None
+                await self._retire_tier1(w_ret)
             self.metrics.record_outcome("cancelled")
             raise
         except Exception as exc:
             t1_ms = (time.perf_counter() - t1_start) * 1000.0
             if w1 is not None:
-                await self._retire_tier1(w1)
+                w_ret, w1 = w1, None
+                await self._retire_tier1(w_ret)
             err_s = str(exc)
-            # Candidate-induced process crash / OOM kill (e.g. SIGKILL=-9 or IO.Process.exit)
             if "rc=-9" in err_s or "rc=137" in err_s:
                 return self._finish_item(
                     cand_id=cand.id,
@@ -1358,12 +1574,24 @@ class RLCheckerService:
         if prob is None:
             raise KeyError(f"Unknown problem_id: {req.problem_id}")
 
+        require_digest = os.environ.get("LEAN_RL_REQUIRE_SPEC_DIGEST", "0") == "1"
+        if require_digest and not req.expected_spec_digest:
+            raise RLConflictError("missing_expected_spec_digest")
+        if req.expected_spec_digest and req.expected_spec_digest != prob.spec_digest:
+            raise RLConflictError(
+                f"spec_digest_mismatch:expected={req.expected_spec_digest}:actual={prob.spec_digest}"
+            )
+
         n = len(req.candidates)
-        # Schedule clean fast-lane proofs before heavy/bomb candidates
         order = sorted(
             range(n),
             key=lambda i: (
-                1 if (req.candidates[i].code and _is_heavy_candidate(req.candidates[i].code or "")) else 0,
+                1
+                if (
+                    req.candidates[i].code
+                    and _is_heavy_candidate(req.candidates[i].code or "", req.candidates[i].options)
+                )
+                else 0,
                 i,
             ),
         )
@@ -1371,7 +1599,15 @@ class RLCheckerService:
         for idx in order:
             tasks[idx] = asyncio.create_task(self.check_candidate(prob, req.candidates[idx], req))
 
-        raw = await asyncio.gather(*(t for t in tasks if t is not None), return_exceptions=True)
+        try:
+            raw = await asyncio.gather(*(t for t in tasks if t is not None), return_exceptions=True)
+        except asyncio.CancelledError:
+            for t in tasks:
+                if t is not None and not t.done():
+                    t.cancel()
+            await asyncio.gather(*(t for t in tasks if t is not None), return_exceptions=True)
+            raise
+
         out: list[RLCheckItemResult] = []
         for idx, res in enumerate(raw):
             if isinstance(res, BaseException):
@@ -1396,12 +1632,28 @@ class RLCheckerService:
                 out.append(res)
         return prob, out
 
-    def delete_problem(self, problem_id: str) -> bool:
+    async def delete_problem(self, problem_id: str) -> bool:
         deleted = self.registry.delete(problem_id)
-        if deleted:
-            for w in list(self._t2_all):
-                w.synced_targets.pop(problem_id, None)
-        return deleted
+        if not deleted:
+            return False
+        for w in list(self._t2_all):
+            w.synced_targets.pop(problem_id, None)
+            w.pending_unregisters.add(problem_id)
+
+        idle_workers: list[RLSubprocessWorker] = []
+        while not self._t2_idle.empty():
+            idle_workers.append(self._t2_idle.get_nowait())
+        for w in idle_workers:
+            if not w.is_alive:
+                self._t2_all.discard(w)
+                await w.close()
+                continue
+            try:
+                await self._flush_worker_unregisters(w, timeout=5.0)
+                await self._t2_idle.put(w)
+            except Exception:
+                await self._retire_tier2(w)
+        return True
 
     def stats_snapshot(self) -> dict[str, Any]:
         return {
@@ -1419,6 +1671,7 @@ class RLCheckerService:
             "tier1_accepted_tier2_rejected_total": self.metrics.tier1_accepted_tier2_rejected_total,
             "tier1_kills_total": self.metrics.tier1_kills_total,
             "tier2_kills_total": self.metrics.tier2_kills_total,
+            "tier2_respawns_total": self.metrics.tier2_respawns_total,
             "tier2_retries_total": self.metrics.tier2_retries_total,
             "protocol_violations_total": self.metrics.protocol_violations_total,
             "outcomes": dict(self.metrics.outcomes),

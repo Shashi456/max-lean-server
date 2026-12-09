@@ -2,6 +2,7 @@ import Lean
 import Lean.Compiler.ImplementedByAttr
 import Lean.Compiler.ExternAttr
 import Lean.Compiler.CSimpAttr
+import Lean.Compiler.InitAttr
 import LeanRL.Protocol
 
 namespace LeanRL
@@ -64,6 +65,18 @@ def detectForbiddenAttrs (baseEnv candEnv : Environment) (deltaNames : Std.HashS
     if !baseCsMap.contains n then
       raw := raw.push (n, "csimp")
 
+  let baseInit : Std.HashSet Name :=
+    (regularInitAttr.ext.getState baseEnv).1.foldl (init := {}) fun s n => s.insert n
+  for n in (regularInitAttr.ext.getState candEnv).1 do
+    if !baseInit.contains n then
+      raw := raw.push (n, "init")
+
+  let baseBInit : Std.HashSet Name :=
+    (builtinInitAttr.ext.getState baseEnv).1.foldl (init := {}) fun s n => s.insert n
+  for n in (builtinInitAttr.ext.getState candEnv).1 do
+    if !baseBInit.contains n then
+      raw := raw.push (n, "builtin_init")
+
   for n in deltaNames do
     if (Compiler.getImplementedBy? candEnv n).isSome then
       raw := raw.push (n, "implemented_by")
@@ -71,6 +84,8 @@ def detectForbiddenAttrs (baseEnv candEnv : Environment) (deltaNames : Std.HashS
       raw := raw.push (n, "extern")
     if Compiler.hasCSimpAttribute candEnv n then
       raw := raw.push (n, "csimp")
+    if (getInitFnNameFor? candEnv n).isSome then
+      raw := raw.push (n, "init")
 
   for (n, attr) in raw do
     let key := (n.toString, attr)
@@ -86,22 +101,24 @@ def extractDeltaConstants (baseKEnv candKEnv : Kernel.Environment) : Array (Name
     if (baseKEnv.find? n).isNone then
       rawMap := rawMap.insert n ci
 
-  let mut referenced : Std.HashSet Name := {}
+  let mut safeUnsafeRecs : Std.HashSet Name := {}
   for (n, ci) in rawMap.toList do
-    for used in collectConstantUsedNames ci do
-      if used != n then
-        referenced := referenced.insert used
+    if let some parent := isCompilerUnsafeRec n then
+      if ci.isPartial then
+        if let some (.defnInfo dv) := rawMap[parent]? then
+          if dv.safety == .safe then
+            safeUnsafeRecs := safeUnsafeRecs.insert n
+
+  let mut referencedByNonShim : Std.HashSet Name := {}
+  for (n, ci) in rawMap.toList do
+    if !safeUnsafeRecs.contains n then
+      for used in collectConstantUsedNames ci do
+        referencedByNonShim := referencedByNonShim.insert used
 
   let mut kept : Array (Name × ConstantInfo) := #[]
   for (n, ci) in rawMap.toList do
-    let dropSafeUnsafeRec := match isCompilerUnsafeRec n with
-      | some parent =>
-        ci.isPartial && !referenced.contains n &&
-        match rawMap[parent]? with
-        | some (.defnInfo dv) => dv.safety == .safe
-        | _ => false
-      | none => false
-    if !dropSafeUnsafeRec then
+    let dropShim := safeUnsafeRecs.contains n && !referencedByNonShim.contains n
+    if !dropShim then
       kept := kept.push (n, ci)
 
   return kept.qsort fun a b => Name.quickLt a.1 b.1

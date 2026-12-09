@@ -16,21 +16,10 @@ private def mkErr (msg : String) (rid? : Option String) : Json :=
     ("error", Json.str msg)
   ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
 
-private def declDependsOnSorry (deltaMap : Std.HashMap Name ConstantInfo) (root : Name) : Bool := Id.run do
-  let mut stack : Array Name := #[root]
-  let mut visited : Std.HashSet Name := {}
-  while !stack.isEmpty do
-    let c := stack.back!
-    stack := stack.pop
-    if visited.contains c then continue
-    visited := visited.insert c
-    if c == ``sorryAx then return true
-    if let some ci := deltaMap[c]? then
-      for dep in collectConstantUsedNames ci do
-        if dep == ``sorryAx then return true
-        if !visited.contains dep then
-          stack := stack.push dep
-  return false
+private def isDirectSorryHole (ci : ConstantInfo) : Bool :=
+  match ci with
+  | .defnInfo dv => dv.safety == .safe && dv.value.getUsedConstantsAsSet.contains ``sorryAx
+  | _ => false
 
 private def parseRequestedTargets (j : Json) : Except String (Array (Name × String × Bool)) := do
   match j.getObjVal? "targets" with
@@ -38,13 +27,15 @@ private def parseRequestedTargets (j : Json) : Except String (Array (Name × Str
   | .ok (.arr arr) =>
     let mut out : Array (Name × String × Bool) := #[]
     for tj in arr do
-      let nStr ← match tj.getObjValAs? String "name" with
-        | .ok s => pure s
+      let nameVal ← match tj.getObjVal? "name" with
+        | .ok v => pure v
         | .error _ => throw "missing_target_name"
+      let nm ← parseNameJson nameVal
+      if nm.isAnonymous then throw "anonymous_target_name"
       let kStr := (tj.getObjValAs? String "kind").toOption.getD "thm"
       let kind ← normalizeKindString kStr
       let allowNeg := (tj.getObjValAs? Bool "allow_negation").toOption.getD false
-      out := out.push (parseNameString nStr, kind, allowNeg)
+      out := out.push (nm, kind, allowNeg)
     return out
   | .ok _ => throw "invalid_targets_field"
 
@@ -54,9 +45,9 @@ private def parseRequestedLockedDefs (j : Json) : Except String (Option (Array N
   | .ok (.arr arr) =>
     let mut out : Array Name := #[]
     for el in arr do
-      let s ← el.getStr?.mapError fun _ => "invalid_locked_def_name"
-      if !s.isEmpty then
-        out := out.push (parseNameString s)
+      let nm ← parseNameJson el
+      if !nm.isAnonymous then
+        out := out.push nm
     return some out
   | .ok _ => throw "invalid_locked_defs_field"
 
@@ -66,9 +57,10 @@ private def parseAllowedAxioms (j : Json) : Except String (Array Name) := do
   | .ok (.arr arr) =>
     let mut out : Array Name := #[]
     for el in arr do
-      let s ← el.getStr?.mapError fun _ => "invalid_allowed_axiom"
-      if !s.isEmpty then
-        out := out.push (parseNameString s)
+      let nm ← parseNameJson el
+      if isNeverAllowedAxiom nm then
+        throw s!"forbidden_allowed_axiom:{nm}"
+      out := out.push nm
     return out
   | .ok _ => throw "invalid_allowed_axioms_field"
 
@@ -81,6 +73,7 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
     | .error _ => return mkErr "missing_code" rid?
   let specDigest := (j.getObjValAs? String "spec_digest").toOption.getD ""
   let allowOpaque := (j.getObjValAs? Bool "allow_opaque").toOption.getD false
+  let allowDefHoles := (j.getObjValAs? Bool "allow_def_holes").toOption.getD false
 
   let reqTargets ← match parseRequestedTargets j with
     | .ok ts => pure ts
@@ -94,10 +87,12 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
 
   let mut opts : Options := {}
   opts := opts.setBool `autoImplicit false
-  opts := Elab.async.set opts false
   let optsJson? := (j.getObjVal? "options").toOption
-  opts := applyOptionsJson opts optsJson?
+  opts ← match applyOptionsJsonStrict opts optsJson? with
+    | .ok o => pure o
+    | .error e => return mkErr e rid?
   opts := Elab.async.set opts false
+  opts := opts.setBool `debug.skipKernelTC false
 
   let baseCmdState := Command.mkState baseEnv {} opts
   let inputCtx := Parser.mkInputContext code "<challenge>"
@@ -127,6 +122,8 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
     deltaMap := deltaMap.insert n ci
 
   for ax in allowedAxioms do
+    if isNeverAllowedAxiom ax then
+      return mkErr s!"forbidden_allowed_axiom:{ax}" rid?
     match baseKEnv.find? ax with
     | some (.axiomInfo _) => pure ()
     | _ => return mkErr s!"unknown_allowed_axiom:{ax}" rid?
@@ -157,27 +154,84 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
   if targetSpecs.isEmpty then
     return mkErr "no_targets_found_in_challenge" rid?
 
-  let mut lockedDefs : Array ConstantInfo := #[]
+  -- Index recursors by inductive family so locking an inductive also locks its recursors.
+  let mut recsByInduct : Std.HashMap Name (Array Name) := {}
+  for (n, ci) in deltaArr do
+    if let .recInfo rv := ci then
+      for indName in rv.all do
+        let prev := recsByInduct[indName]?.getD #[]
+        recsByInduct := recsByInduct.insert indName (prev.push n)
+
+  let mut worklist : Array Name := #[]
+  for t in targetSpecs do
+    for dep in t.type.getUsedConstants do
+      worklist := worklist.push dep
+
   match reqLocked? with
   | some names =>
     for ln in names do
-      let ci? := match deltaMap[ln]? with
-        | some ci => some ci
-        | none => baseKEnv.find? ln
-      let some ci := ci?
-        | return mkErr s!"locked_def_not_found:{ln}" rid?
-      lockedDefs := lockedDefs.push ci
+      if (deltaMap[ln]?).isNone && (baseKEnv.find? ln).isNone then
+        return mkErr s!"locked_def_not_found:{ln}" rid?
+      worklist := worklist.push ln
   | none =>
-    for (n, ci) in deltaArr do
-      if !n.isInternalDetail && !targetNameSet.contains n then
-        match ci with
-        | .defnInfo dv =>
-          if dv.safety == .safe && !declDependsOnSorry deltaMap n then
-            lockedDefs := lockedDefs.push ci
-        | _ => pure ()
+    for (n, _) in deltaArr do
+      if !targetNameSet.contains n then
+        worklist := worklist.push n
+
+  let mut visited : Std.HashSet Name := {}
+  let mut lockedDefs : Array ConstantInfo := #[]
+  let mut openHoles : Array TargetDeclSpec := #[]
+
+  while !worklist.isEmpty do
+    let c := worklist.back!
+    worklist := worklist.pop
+    if visited.contains c || targetNameSet.contains c then
+      continue
+    visited := visited.insert c
+    if let some ci := deltaMap[c]? then
+      if isDirectSorryHole ci then
+        if !allowDefHoles then
+          return mkErr s!"def_holes_not_allowed:{c}" rid?
+        openHoles := openHoles.push {
+          name := c
+          kind := constKindTag ci
+          levelParams := ci.levelParams
+          type := ci.type
+          allowNegation := false
+        }
+        for dep in ci.type.getUsedConstants do
+          if !visited.contains dep then
+            worklist := worklist.push dep
+      else
+        lockedDefs := lockedDefs.push ci
+        for dep in collectConstantUsedNames ci do
+          if !visited.contains dep then
+            worklist := worklist.push dep
+        if let .inductInfo iv := ci then
+          for a in iv.all do
+            if !visited.contains a then worklist := worklist.push a
+          for cn in iv.ctors do
+            if !visited.contains cn then worklist := worklist.push cn
+          for rn in recsByInduct[c]?.getD #[] do
+            if !visited.contains rn then worklist := worklist.push rn
+    else if let some baseCi := baseKEnv.find? c then
+      -- Base constants are immutable in baseKEnv; lock only if explicitly requested.
+      if let some reqNames := reqLocked? then
+        if reqNames.contains c then
+          lockedDefs := lockedDefs.push baseCi
+
+  lockedDefs := lockedDefs.qsort fun a b => Name.quickLt a.name b.name
+  openHoles := openHoles.qsort fun a b => Name.quickLt a.name b.name
 
   let reg : RegisteredTarget := {
-    problemId, specDigest, targets := targetSpecs, lockedDefs, allowedAxioms, allowOpaque
+    problemId
+    specDigest
+    targets := targetSpecs
+    lockedDefs
+    openHoles
+    allowedAxioms
+    allowOpaque
+    hasDefHoles := !openHoles.isEmpty
   }
   match encodeTargetSpec reg with
   | .error e => return mkErr s!"encode_target_spec_failed:{e}" rid?
@@ -190,13 +244,17 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
         ("allow_negation", Json.bool t.allowNegation)
       ]
     let lockedNames := lockedDefs.map fun ld => Json.str ld.name.toString
+    let holeNames := openHoles.map fun h => Json.str h.name.toString
     return Json.mkObj ([
       ("ok", Json.bool true),
       ("op", Json.str "compile_target"),
       ("problem_id", Json.str problemId),
       ("targets", Json.arr targetSummaries),
       ("locked_defs", Json.arr lockedNames),
+      ("open_holes", Json.arr holeNames),
+      ("has_def_holes", Json.bool (!openHoles.isEmpty)),
       ("allowed_axioms", Json.arr (allowedAxioms.map (Json.str ·.toString))),
+      ("allow_opaque", Json.bool allowOpaque),
       ("spec", specJson)
     ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
 

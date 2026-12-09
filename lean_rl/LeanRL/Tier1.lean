@@ -6,18 +6,22 @@ namespace LeanRL.Tier1
 
 open Lean Elab
 
+private def maxMessagesPerReply : Nat := 128
+private def maxMessageDataBytes : Nat := 4096
+
 private def openOutputStream (resultFd? : Option String) : IO IO.FS.Stream := do
   match resultFd? with
   | none => IO.getStdout
   | some fdStr =>
     let paths := #[s!"/proc/self/fd/{fdStr}", s!"/dev/fd/{fdStr}"]
+    let mut lastErr := "open_failed"
     for p in paths do
       try
         let h ← IO.FS.Handle.mk p IO.FS.Mode.write
         return IO.FS.Stream.ofHandle h
-      catch _ =>
-        pure ()
-    IO.getStdout
+      catch ex =>
+        lastErr := ex.toString
+    throw <| IO.userError s!"failed_to_open_result_fd:{fdStr}:{lastErr}"
 
 private def writeJsonLine (out : IO.FS.Stream) (j : Json) : IO Unit := do
   out.putStr (Json.compress j ++ "\n")
@@ -28,8 +32,21 @@ private def severityToStr : MessageSeverity → String
   | .warning => "warning"
   | .error => "error"
 
+private def truncateUtf8 (s : String) (maxBytes : Nat) : String :=
+  if s.utf8ByteSize ≤ maxBytes then s
+  else
+    let rec go (cs : List Char) (acc : String) (used : Nat) : String :=
+      match cs with
+      | [] => acc
+      | c :: rest =>
+        let sz := c.utf8Size
+        if used + sz > maxBytes then acc ++ "…"
+        else go rest (acc.push c) (used + sz)
+    go s.toList "" 0
+
 private def messageToJson (m : Message) : IO Json := do
-  let data ← m.data.toString
+  let rawData ← m.data.toString
+  let data := truncateUtf8 rawData maxMessageDataBytes
   let mut fields : List (String × Json) := [
     ("severity", Json.str (severityToStr m.severity)),
     ("pos", Json.mkObj [("line", Json.num m.pos.line), ("column", Json.num m.pos.column)]),
@@ -44,10 +61,10 @@ private def hasSubstr (haystack needle : String) : Bool :=
 
 private def isResourceLimitMsg (s : String) : Bool :=
   hasSubstr s "deterministic timeout"
+    || hasSubstr s "(deterministic) timeout"
     || hasSubstr s "maximum recursion depth"
     || hasSubstr s "deep recursion"
     || hasSubstr s "excessive memory"
-    || hasSubstr s "maxHeartbeats"
 
 private def deltaUsesSorry (baseKEnv candKEnv : Kernel.Environment) : Bool := Id.run do
   for (n, ci) in candKEnv.constants.map₂.toList do
@@ -57,14 +74,17 @@ private def deltaUsesSorry (baseKEnv candKEnv : Kernel.Environment) : Bool := Id
           return true
   return false
 
-private def parseTargetNames (j : Json) : Array Name :=
+private def parseTargetNames (j : Json) : Except String (Array Name) := do
   match j.getObjVal? "target_names" with
+  | .error _ | .ok .null => return #[]
   | .ok (.arr arr) =>
-    arr.foldl (init := #[]) fun acc el =>
-      match el.getStr? with
-      | .ok s => if s.isEmpty then acc else acc.push (parseNameString s)
-      | .error _ => acc
-  | _ => #[]
+    let mut out : Array Name := #[]
+    for el in arr do
+      let nm ← parseNameJson el
+      if !nm.isAnonymous then
+        out := out.push nm
+    return out
+  | .ok _ => throw "invalid_target_names"
 
 private def runElabExport (baseEnv : Environment) (j : Json) (rid? : Option String) : IO Json := do
   let t0 ← IO.monoMsNow
@@ -77,20 +97,40 @@ private def runElabExport (baseEnv : Environment) (j : Json) (rid? : Option Stri
         ("error", Json.str "missing_code")
       ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
 
-  let targetNames := parseTargetNames j
-  let exportAlways := match j.getObjValAs? Bool "export_always" with
-    | .ok b => b
-    | .error _ => false
+  let targetNames ← match parseTargetNames j with
+    | .ok ns => pure ns
+    | .error e =>
+      return Json.mkObj ([
+        ("ok", Json.bool false),
+        ("op", Json.str "elab_export"),
+        ("error", Json.str e)
+      ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
 
-  let mut opts : Options := {}
-  opts := Elab.async.set opts false
+  let exportAlways := (j.getObjValAs? Bool "export_always").toOption.getD false
+  let reqHbRaw := (j.getObjValAs? Nat "max_heartbeats").toOption.getD 400000
+  let reqHb := if reqHbRaw == 0 then 400000 else Nat.min reqHbRaw 10000000
+
+  let optsJson? := (j.getObjVal? "options").toOption
+  let mut opts ← match applyOptionsJsonStrict {} optsJson? with
+    | .ok o => pure o
+    | .error e =>
+      return Json.mkObj ([
+        ("ok", Json.bool true),
+        ("op", Json.str "elab_export"),
+        ("tier1_passed", Json.bool false),
+        ("fast_reject_reason", Json.str e),
+        ("resource_limit", Json.bool false),
+        ("messages", Json.arr #[]),
+        ("heartbeats", Json.num 0),
+        ("tier1_ms", Json.num 0)
+      ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
+
+  -- Enforce protected options strictly AFTER candidate options are applied.
+  let candHb := opts.get `maxHeartbeats reqHb
+  let effectiveHb := if candHb == 0 then reqHb else Nat.min reqHb candHb
+  opts := opts.set `maxHeartbeats effectiveHb
   opts := opts.setBool `warn.sorry true
-  if let .ok hb := j.getObjValAs? Nat "max_heartbeats" then
-    opts := opts.set `maxHeartbeats hb
-  let optsJson? := match j.getObjVal? "options" with
-    | .ok v => some v
-    | .error _ => none
-  opts := applyOptionsJson opts optsJson?
+  opts := opts.setBool `debug.skipKernelTC false
   opts := Elab.async.set opts false
 
   let hb0 ← IO.getNumHeartbeats
@@ -116,7 +156,7 @@ private def runElabExport (baseEnv : Environment) (j : Json) (rid? : Option Stri
       ("tier1_passed", Json.bool false),
       ("fast_reject_reason", Json.str (if resLim then "resource_limit" else "elab_exception")),
       ("resource_limit", Json.bool resLim),
-      ("messages", Json.arr #[Json.mkObj [("severity", Json.str "error"), ("data", Json.str errStr)]]),
+      ("messages", Json.arr #[Json.mkObj [("severity", Json.str "error"), ("data", Json.str (truncateUtf8 errStr maxMessageDataBytes))]]),
       ("heartbeats", Json.num heartbeats),
       ("tier1_ms", Json.num elapsedMs)
     ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
@@ -135,7 +175,8 @@ private def runElabExport (baseEnv : Environment) (j : Json) (rid? : Option Stri
           hasResourceLimit := true
       if m.severity == .warning && hasSubstr txt "uses 'sorry'" then
         hasSorryWarning := true
-      msgJsons := msgJsons.push (← messageToJson m)
+      if msgJsons.size < maxMessagesPerReply then
+        msgJsons := msgJsons.push (← messageToJson m)
 
     let baseKEnv := baseEnv.checked.get
     let candKEnv := finalCmdState.env.checked.get
@@ -204,12 +245,8 @@ private partial def loop (baseEnv : Environment) (baseImports : Array String)
           ("error", Json.str s!"json_parse_error:{e}")
         ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
       | .ok j =>
-        let rid? := match j.getObjValAs? String "rid" with
-          | .ok s => some s
-          | .error _ => none
-        let op := match j.getObjValAs? String "op" with
-          | .ok s => s
-          | .error _ => ""
+        let rid? := (j.getObjValAs? String "rid").toOption
+        let op := (j.getObjValAs? String "op").toOption.getD ""
         match op with
         | "ping" =>
           pure <| Json.mkObj ([
@@ -241,6 +278,7 @@ unsafe def runMain (args : List String) : IO Unit := do
     ]
     IO.Process.exit 0
 
+  let out ← openOutputStream (getFlagValue args "--result-fd")
   Lean.initSearchPath (← Lean.findSysroot)
   Lean.enableInitializersExecution
   let importsCsv := (getFlagValue args "--imports").getD "Init"
@@ -257,7 +295,6 @@ unsafe def runMain (args : List String) : IO Unit := do
     throw <| IO.userError s!"base_import_failed:\n{errs}"
 
   let stdin ← IO.getStdin
-  let out ← openOutputStream (getFlagValue args "--result-fd")
   let baseImportNames := imports.map fun i => i.module.toString
   loop baseEnv baseImportNames stdin out
   IO.Process.exit 0

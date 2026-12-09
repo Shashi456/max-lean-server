@@ -41,7 +41,8 @@ class RLRegisterRequest(BaseModel):
     base_imports: list[str] | None = None
     options: dict[str, bool | int | str] | None = None
     allow_opaque: bool = False
-    overwrite: bool = True
+    allow_def_holes: bool = False
+    overwrite: bool = False
     spec: dict[str, Any] | None = None
 
     @model_validator(mode="after")
@@ -66,6 +67,8 @@ class RLRegisterResponse(BaseModel):
     base_imports: list[str]
     targets: list[RLTargetSummary]
     locked_defs: list[str]
+    open_holes: list[str] = Field(default_factory=list)
+    has_def_holes: bool = False
     allowed_axioms: list[str]
     allow_opaque: bool = False
 
@@ -75,10 +78,13 @@ class RLCandidateIn(BaseModel):
     code: str | None = None
     raw_export: str | dict[str, Any] | None = None
     simulate_tier1_pass: bool = False
+    synthetic_tier1_pass: bool = False
     options: dict[str, bool | int | str] | None = None
 
     @model_validator(mode="after")
     def _validate_payload(self) -> "RLCandidateIn":
+        if self.synthetic_tier1_pass:
+            self.simulate_tier1_pass = True
         if self.code is None and self.raw_export is None:
             raise ValueError("Candidate must include either code or raw_export")
         return self
@@ -86,12 +92,13 @@ class RLCandidateIn(BaseModel):
 
 class RLCheckRequest(BaseModel):
     problem_id: str = Field(..., min_length=1, max_length=256)
+    expected_spec_digest: str | None = None
     candidates: list[RLCandidateIn] = Field(..., min_length=1, max_length=512)
     timeout: float = Field(default=30.0, gt=0.0, le=300.0)
     tier2_timeout: float = Field(default=10.0, gt=0.0, le=120.0)
-    max_heartbeats: int = Field(default=400000, ge=0, le=10000000)
-    tier2_max_heartbeats: int = Field(default=400000, ge=0, le=10000000)
-    tier2_max_rec_depth: int = Field(default=2048, ge=64, le=16384)
+    max_heartbeats: int = Field(default=400000, ge=1, le=10000000)
+    tier2_max_heartbeats: int = Field(default=400000, ge=1, le=10000000)
+    tier2_max_rec_depth: int = Field(default=2048, ge=64, le=4096)
     include_messages: bool = True
     bypass_cache: bool = False
 
