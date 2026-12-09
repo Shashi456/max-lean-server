@@ -1,0 +1,10 @@
+[Unit]
+Description=Resource-isolated cgroup slice for max-lean-server
+Before=slices.target
+
+[Slice]
+MemoryAccounting=yes
+CPUAccounting=yes
+TasksAccounting=yes
+MemoryMax=300G
+TasksMax=65536

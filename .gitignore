@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local environment & logs
+.env
+.env.local
+*.log
+*.pid
+
+# Lean / Mathlib workspaces cloned by scripts/setup.sh
+repl/
+mathlib4/
+.lake/
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

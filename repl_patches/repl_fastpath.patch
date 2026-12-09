@@ -1,0 +1,494 @@
+diff -ru a/REPL/Frontend.lean b/REPL/Frontend.lean
+--- a/REPL/Frontend.lean	2026-12-08 15:49:39
++++ b/REPL/Frontend.lean	2026-12-09 14:23:20
+@@ -34,10 +34,18 @@
+ 3. List of messages
+ 4. List of info trees
+ -/
++initialize searchPathInitializedRef : IO.Ref Bool ← IO.mkRef false
++
++def ensureSearchPathInitialized : IO Unit := do
++  unless ← searchPathInitializedRef.get do
++    Lean.initSearchPath (← Lean.findSysroot)
++    searchPathInitializedRef.set true
++
+ def processInput (input : String) (cmdState? : Option Command.State)
+-    (opts : Options := {}) (fileName : Option String := none) :
++    (opts : Options := {}) (fileName : Option String := none)
++    (leakEnv : Bool := false) :
+     IO (Command.State × Command.State × List Message × List InfoTree) := unsafe do
+-  Lean.initSearchPath (← Lean.findSysroot)
++  ensureSearchPathInitialized
+   enableInitializersExecution
+   let fileName   := fileName.getD "<input>"
+   let inputCtx   := Parser.mkInputContext input fileName
+@@ -45,11 +53,14 @@
+   match cmdState? with
+   | none => do
+     -- Split the processing into two phases to prevent self-reference in proofs in tactic mode
+-    let (header, parserState, messages) ← Parser.parseHeader inputCtx
+-    let (env, messages) ← processHeader header opts messages inputCtx
+-    let headerOnlyState := Command.mkState env messages opts
+-    let (cmdState, messages, trees) ← processCommandsWithInfoTrees inputCtx parserState headerOnlyState
+-    return (headerOnlyState, cmdState, messages, trees)
++    let (header, parserState, headerMessages) ← Parser.parseHeader inputCtx
++    let (env, headerMessages) ← processHeader header opts headerMessages inputCtx (leakEnv := leakEnv)
++    let headerOnlyState := Command.mkState env headerMessages opts
++    if headerMessages.hasErrors then
++      return (headerOnlyState, headerOnlyState, headerMessages.toList, [])
++    let (cmdState, bodyMessages, trees) ← processCommandsWithInfoTrees inputCtx parserState { headerOnlyState with messages := {} }
++    let allMessages := headerMessages.toList ++ bodyMessages
++    return ({ headerOnlyState with messages := {} }, cmdState, allMessages, trees)
+ 
+   | some cmdStateBefore => do
+     let parserState : Parser.ModuleParserState := {}
+diff -ru a/REPL/JSON.lean b/REPL/JSON.lean
+--- a/REPL/JSON.lean	2026-12-08 15:49:39
++++ b/REPL/JSON.lean	2026-12-09 14:23:20
+@@ -19,6 +19,14 @@
+   Anything else is ignored.
+   -/
+   infotree : Option String
++  /-- Stateless verification mode: run against base `env` without storing new snapshots. -/
++  ephemeral : Option Bool := none
++  /-- Backward-compatible alias for stateless verification when `env` is provided. -/
++  gc : Option Bool := none
++  /-- Mark freshly imported base environment persistent via Lean's `finalizeImport` (`env = none` only). -/
++  leakEnv : Option Bool := none
++  /-- Optional opaque request-ID nonce echoed verbatim in the response to block stdout frame spoofing. -/
++  rid : Option String := none
+ 
+ /-- Run Lean commands.
+ If `env = none`, starts a new session (in which you can use `import`).
+@@ -127,6 +135,8 @@
+   sorries : List Sorry := []
+   tactics : List Tactic := []
+   infotree : Option Json := none
++  rid : Option String := none
++  heartbeats : Option Nat := none
+ deriving FromJson
+ 
+ def Json.nonemptyList [ToJson α] (k : String) : List α → List (String × Json)
+@@ -139,7 +149,9 @@
+     Json.nonemptyList "messages" r.messages,
+     Json.nonemptyList "sorries" r.sorries,
+     Json.nonemptyList "tactics" r.tactics,
+-    match r.infotree with | some j => [("infotree", j)] | none => []
++    match r.infotree with | some j => [("infotree", j)] | none => [],
++    match r.rid with | some rid => [("rid", toJson rid)] | none => [],
++    match r.heartbeats with | some hb => [("heartbeats", toJson hb)] | none => []
+   ]
+ 
+ /--
+@@ -165,11 +177,18 @@
+     [("proofStatus", r.proofStatus)]
+   ]
+ 
+-/-- Json wrapper for an error. -/
++/-- Json wrapper for an error (echoes optional `rid` when present). -/
+ structure Error where
+   message : String
+-deriving ToJson, FromJson
++  rid : Option String := none
++deriving FromJson
+ 
++instance : ToJson Error where
++  toJson e := Json.mkObj <| .flatten [
++    [("message", toJson e.message)],
++    match e.rid with | some rid => [("rid", toJson rid)] | none => []
++  ]
++
+ structure PickleEnvironment where
+   env : Nat
+   pickleTo : System.FilePath
+@@ -187,6 +206,15 @@
+ structure UnpickleProofState where
+   unpickleProofStateFrom : System.FilePath
+   env : Option Nat
++deriving ToJson, FromJson
++
++structure StatsRequest where
++  stats : Bool
++deriving ToJson, FromJson
++
++structure StatsResponse where
++  cmdStatesSize : Nat
++  proofStatesSize : Nat
+ deriving ToJson, FromJson
+ 
+ end REPL
+diff -ru a/REPL/Main.lean b/REPL/Main.lean
+--- a/REPL/Main.lean	2026-12-08 15:49:39
++++ b/REPL/Main.lean	2026-12-09 14:23:20
+@@ -95,7 +95,7 @@
+   return id
+ 
+ def sorries (trees : List InfoTree) (env? : Option Environment) (rootGoals? : Option (List MVarId))
+-: M m (List Sorry) :=
++    (recordProofs : Bool := true) : M m (List Sorry) :=
+   trees.flatMap InfoTree.sorries |>.filter (fun t => match t.2.1 with
+     | .term _ none => false
+     | _ => true ) |>.mapM
+@@ -112,7 +112,7 @@
+           let s ← ProofSnapshot.create ctx lctx env? [] rootGoals? [t]
+           pure ("\n".intercalate <| (← s.ppGoals).map fun s => s!"{s}", some s)
+         | .term _ none => unreachable!
+-        let proofStateId ← proofState.mapM recordProofSnapshot
++        let proofStateId ← if recordProofs then proofState.mapM recordProofSnapshot else pure none
+         return Sorry.of goal pos endPos proofStateId
+ 
+ def ppTactic (ctx : ContextInfo) (stx : Syntax) : IO Format :=
+@@ -121,22 +121,30 @@
+   catch _ =>
+     pure "<failed to pretty print>"
+ 
+-def tactics (trees : List InfoTree) (env? : Option Environment) : M m (List Tactic) :=
++def tactics (trees : List InfoTree) (env? : Option Environment)
++    (recordProofs : Bool := true) : M m (List Tactic) :=
+   trees.flatMap InfoTree.tactics |>.mapM
+     fun ⟨ctx, stx, rootGoals, goals, pos, endPos, ns⟩ => do
+-      let proofState := some (← ProofSnapshot.create ctx none env? goals rootGoals)
+-      let goals := s!"{(← ctx.ppGoals goals)}".trimAscii.toString
++      let goalsText := s!"{(← ctx.ppGoals goals)}".trimAscii.toString
+       let tactic := Format.pretty (← ppTactic ctx stx)
+-      let proofStateId ← proofState.mapM recordProofSnapshot
+-      return Tactic.of goals tactic pos endPos proofStateId ns
++      let proofStateId ← if recordProofs then do
++        let ps ← ProofSnapshot.create ctx none env? goals rootGoals
++        some <$> recordProofSnapshot ps
++      else
++        pure none
++      return Tactic.of goalsText tactic pos endPos proofStateId ns
+ 
+-def collectRootGoalsAsSorries (trees : List InfoTree) (env? : Option Environment) : M m (List Sorry) := do
++def collectRootGoalsAsSorries (trees : List InfoTree) (env? : Option Environment)
++    (recordProofs : Bool := true) : M m (List Sorry) := do
+   trees.flatMap InfoTree.rootGoals |>.mapM
+     fun ⟨ctx, goals, pos⟩ => do
+-      let proofState := some (← ProofSnapshot.create ctx none env? goals goals)
+-      let goals := s!"{(← ctx.ppGoals goals)}".trimAscii.toString
+-      let proofStateId ← proofState.mapM recordProofSnapshot
+-      return Sorry.of goals pos pos proofStateId
++      let goalsText := s!"{(← ctx.ppGoals goals)}".trimAscii.toString
++      let proofStateId ← if recordProofs then do
++        let ps ← ProofSnapshot.create ctx none env? goals goals
++        some <$> recordProofSnapshot ps
++      else
++        pure none
++      return Sorry.of goalsText pos pos proofStateId
+ 
+ 
+ private def collectFVarsAux : Expr → NameSet
+@@ -258,7 +266,7 @@
+ /-- Pickle a `CommandSnapshot`, generating a JSON response. -/
+ def pickleCommandSnapshot (n : PickleEnvironment) : M m (CommandResponse ⊕ Error) := do
+   match (← get).cmdStates[n.env]? with
+-  | none => return .inr ⟨"Unknown environment."⟩
++  | none => return .inr { message := "Unknown environment." }
+   | some env =>
+     discard <| env.pickle n.pickleTo
+     return .inl { env := n.env }
+@@ -273,7 +281,7 @@
+ -- This generates a new identifier, which perhaps is not what we want?
+ def pickleProofSnapshot (n : PickleProofState) : M m (ProofStepResponse ⊕ Error) := do
+   match (← get).proofStates[n.proofState]? with
+-  | none => return .inr ⟨"Unknown proof State."⟩
++  | none => return .inr { message := "Unknown proof State." }
+   | some proofState =>
+     discard <| proofState.pickle n.pickleTo
+     return .inl (← createProofStepReponse proofState)
+@@ -286,44 +294,65 @@
+     | some env => pure (some env, false)
+     | none => pure (none, true)
+   if notFound then
+-    return .inr ⟨"Unknown environment."⟩
++    return .inr { message := "Unknown environment." }
+   let (proofState, _) ← ProofSnapshot.unpickle n.unpickleProofStateFrom cmdSnapshot?
+   Sum.inl <$> createProofStepReponse proofState
+ 
+ /--
+ Run a command, returning the id of the new environment, and any messages and sorries.
+ -/
+-def runCommand (s : Command) : M IO (CommandResponse ⊕ Error) := do
++def runCommand (s : Command) (defaultLeakEnv0 : Bool := false) : M IO (CommandResponse ⊕ Error) := do
++  if s.env.isNone && s.ephemeral == some true then
++    return .inr { message := "ephemeral mode requires an explicit base `env`.", rid := s.rid }
+   let (cmdSnapshot?, notFound) ← do match s.env with
+   | none => pure (none, false)
+   | some i => do match (← get).cmdStates[i]? with
+     | some env => pure (some env, false)
+     | none => pure (none, true)
+   if notFound then
+-    return .inr ⟨"Unknown environment."⟩
++    return .inr { message := "Unknown environment.", rid := s.rid }
++  let isEphemeral := s.env.isSome && (s.ephemeral == some true || s.gc == some true)
++  let isFirstBase := s.env.isNone && (← get).cmdStates.isEmpty
++  let useLeakEnv := isFirstBase && (s.leakEnv.getD defaultLeakEnv0)
+   let initialCmdState? := cmdSnapshot?.map fun c => c.cmdState
+-  let (initialCmdState, cmdState, messages, trees) ← try
+-    IO.processInput s.cmd initialCmdState?
++  let hb0 ← IO.getNumHeartbeats
++  let (initialCmdState, cmdState, rawMessages, trees) ← try
++    IO.processInput s.cmd initialCmdState? (leakEnv := useLeakEnv)
+   catch ex =>
+-    return .inr ⟨ex.toString⟩
+-  let messages ← messages.mapM fun m => Message.of m
+-  -- For debugging purposes, sometimes we print out the trees here:
+-  -- trees.forM fun t => do IO.println (← t.format)
+-  let sorries ← sorries trees initialCmdState.env none
++    return .inr { message := ex.toString, rid := s.rid }
++  let hb1 ← IO.getNumHeartbeats
++  let heartbeats := some (hb1 - hb0)
++  let messages ← rawMessages.mapM fun m => Message.of m
++  let recordProofs := !isEphemeral
++  let sorries ← sorries trees initialCmdState.env none (recordProofs := recordProofs)
+   let sorries ← match s.rootGoals with
+-  | some true => pure (sorries ++ (← collectRootGoalsAsSorries trees initialCmdState.env))
++  | some true => pure (sorries ++ (← collectRootGoalsAsSorries trees initialCmdState.env (recordProofs := recordProofs)))
+   | _ => pure sorries
+   let tactics ← match s.allTactics with
+-  | some true => tactics trees initialCmdState.env
++  | some true => tactics trees initialCmdState.env (recordProofs := recordProofs)
+   | _ => pure []
+-  let cmdSnapshot :=
+-  { cmdState
+-    cmdContext := (cmdSnapshot?.map fun c => c.cmdContext).getD
+-      { fileName := "",
+-        fileMap := default,
+-        snap? := none,
+-        cancelTk? := none } }
+-  let env ← recordCommandSnapshot cmdSnapshot
++  let env ← match s.env with
++  | some baseEnv =>
++    if isEphemeral then
++      pure baseEnv
++    else
++      let cmdSnapshot :=
++        { cmdState
++          cmdContext := (cmdSnapshot?.map fun c => c.cmdContext).getD
++            { fileName := "",
++              fileMap := default,
++              snap? := none,
++              cancelTk? := none } }
++      recordCommandSnapshot cmdSnapshot
++  | none =>
++    let cmdSnapshot :=
++      { cmdState
++        cmdContext :=
++          { fileName := "",
++            fileMap := default,
++            snap? := none,
++            cancelTk? := none } }
++    recordCommandSnapshot cmdSnapshot
+   let jsonTrees := match s.infotree with
+   | some "full" => trees
+   | some "tactics" => trees.flatMap InfoTree.retainTacticInfo
+@@ -338,15 +367,17 @@
+     { env,
+       messages,
+       sorries,
+-      tactics
+-      infotree }
++      tactics,
++      infotree,
++      rid := s.rid,
++      heartbeats }
+ 
+-def processFile (s : File) : M IO (CommandResponse ⊕ Error) := do
++def processFile (s : File) (defaultLeakEnv0 : Bool := false) : M IO (CommandResponse ⊕ Error) := do
+   try
+     let cmd ← IO.FS.readFile s.path
+-    runCommand { s with env := s.env, cmd }
++    runCommand { s with env := s.env, cmd } (defaultLeakEnv0 := defaultLeakEnv0)
+   catch e =>
+-    pure <| .inr ⟨e.toString⟩
++    pure <| .inr { message := e.toString, rid := s.rid }
+ 
+ /--
+ Run a single tactic, returning the id of the new proof statement, and the new goals.
+@@ -354,19 +385,19 @@
+ -- TODO detect sorries?
+ def runProofStep (s : ProofStep) : M IO (ProofStepResponse ⊕ Error) := do
+   match (← get).proofStates[s.proofState]? with
+-  | none => return .inr ⟨"Unknown proof state."⟩
++  | none => return .inr { message := "Unknown proof state." }
+   | some proofState =>
+     try
+       let proofState' ← proofState.runString s.tactic
+       return .inl (← createProofStepReponse proofState' proofState)
+     catch ex =>
+-      return .inr ⟨"Lean error:\n" ++ ex.toString⟩
++      return .inr { message := "Lean error:\n" ++ ex.toString }
+ 
+ end REPL
+ 
+ open REPL
+ 
+-/-- Get lines from stdin until a blank line is entered. -/
++/-- Get lines from stdin until a blank line is entered (stock multi-line framing). -/
+ partial def getLines : IO String := do
+   let line ← (← IO.getStdin).getLine
+   if line.trimAscii.isEmpty then
+@@ -374,6 +405,16 @@
+   else
+     return line.trimAsciiEnd.toString ++ (← getLines)
+ 
++/-- Get next non-empty line in NDJSON mode (tolerates trailing blank lines / `\n\n` framing). -/
++partial def getLineNdjson : IO String := do
++  let line ← (← IO.getStdin).getLine
++  if line == "" then
++    return ""
++  if line.trimAscii.isEmpty then
++    getLineNdjson
++  else
++    return line.trimAsciiEnd.toString
++
+ instance [ToJson α] [ToJson β] : ToJson (α ⊕ β) where
+   toJson x := match x with
+   | .inl a => toJson a
+@@ -388,30 +429,51 @@
+ | unpickleEnvironment : REPL.UnpickleEnvironment → Input
+ | pickleProofSnapshot : REPL.PickleProofState → Input
+ | unpickleProofSnapshot : REPL.UnpickleProofState → Input
++| stats : REPL.StatsRequest → Input
+ 
+-/-- Parse a user input string to an input command. -/
+-def parse (query : String) : IO Input := do
+-  let json := Json.parse query
+-  match json with
+-  | .error e => throw <| IO.userError <| toString <| toJson <|
+-      (⟨"Could not parse JSON:\n" ++ e⟩ : Error)
+-  | .ok j => match fromJson? j with
+-    | .ok (r : REPL.ProofStep) => return .proofStep r
+-    | .error _ => match fromJson? j with
+-    | .ok (r : REPL.PickleEnvironment) => return .pickleEnvironment r
+-    | .error _ => match fromJson? j with
+-    | .ok (r : REPL.UnpickleEnvironment) => return .unpickleEnvironment r
+-    | .error _ => match fromJson? j with
+-    | .ok (r : REPL.PickleProofState) => return .pickleProofSnapshot r
+-    | .error _ => match fromJson? j with
+-    | .ok (r : REPL.UnpickleProofState) => return .unpickleProofSnapshot r
+-    | .error _ => match fromJson? j with
+-    | .ok (r : REPL.Command) => return .command r
+-    | .error _ => match fromJson? j with
+-    | .ok (r : REPL.File) => return .file r
+-    | .error e => throw <| IO.userError <| toString <| toJson <|
+-        (⟨"Could not parse as a valid JSON command:\n" ++ e⟩ : Error)
++private def hasJsonKey (j : Json) (k : String) : Bool :=
++  match j.getObjVal? k with
++  | .ok _ => true
++  | .error _ => false
+ 
++/-- Dispatch an already-parsed JSON object on discriminating keys (O(1) on hot path). -/
++def parseJson (j : Json) : Except String Input := do
++  if hasJsonKey j "tactic" || (hasJsonKey j "proofState" && !hasJsonKey j "pickleTo") then
++    .proofStep <$> (fromJson? j : Except String REPL.ProofStep)
++  else if hasJsonKey j "pickleTo" then
++    if hasJsonKey j "proofState" then
++      .pickleProofSnapshot <$> (fromJson? j : Except String REPL.PickleProofState)
++    else
++      .pickleEnvironment <$> (fromJson? j : Except String REPL.PickleEnvironment)
++  else if hasJsonKey j "unpickleEnvFrom" then
++    .unpickleEnvironment <$> (fromJson? j : Except String REPL.UnpickleEnvironment)
++  else if hasJsonKey j "unpickleProofStateFrom" then
++    .unpickleProofSnapshot <$> (fromJson? j : Except String REPL.UnpickleProofState)
++  else if hasJsonKey j "cmd" then
++    .command <$> (fromJson? j : Except String REPL.Command)
++  else if hasJsonKey j "path" then
++    .file <$> (fromJson? j : Except String REPL.File)
++  else if hasJsonKey j "stats" then
++    .stats <$> (fromJson? j : Except String REPL.StatsRequest)
++  else
++    .error "Could not parse as a valid JSON command: missing known operation key"
++
++/-- Parse a user input string by dispatching on discriminating JSON keys (O(1) on hot path). -/
++def parse (query : String) : Except String Input := do
++  let j ← Json.parse query |>.mapError fun e => "Could not parse JSON:\n" ++ e
++  parseJson j
++
++private def attachRidIfMissing (j : Json) (rid? : Option String) : Json :=
++  match rid? with
++  | none => j
++  | some rid =>
++    match j with
++    | .obj _ =>
++      match j.getObjVal? "rid" with
++      | .ok _ => j
++      | .error _ => j.setObjVal! "rid" (toJson rid)
++    | _ => j
++
+ /-- Avoid buffering the output. -/
+ def printFlush [ToString α] (s : α) : IO Unit := do
+   let out ← IO.getStdout
+@@ -419,25 +481,57 @@
+   out.flush -- Flush the output
+ 
+ /-- Read-eval-print loop for Lean. -/
+-unsafe def repl : IO Unit :=
++unsafe def repl (ndjson : Bool := false) (defaultLeakEnv0 : Bool := false) : IO Unit :=
+   StateT.run' loop {}
+ where loop : M IO Unit := do
+-  let query ← getLines
++  let query ← if ndjson then getLineNdjson else getLines
+   if query = "" then
+     return ()
+   if query.startsWith "#" || query.startsWith "--" then loop else
+-  IO.println <| toString <| ← match ← parse query with
+-  | .command r => pure <| toJson (← runCommand r)
+-  | .file r => pure <| toJson (← processFile r)
+-  | .proofStep r => pure <| toJson (← runProofStep r)
+-  | .pickleEnvironment r => pure <| toJson (← pickleCommandSnapshot r)
+-  | .unpickleEnvironment r => pure <| toJson (← unpickleCommandSnapshot r)
+-  | .pickleProofSnapshot r => pure <| toJson (← pickleProofSnapshot r)
+-  | .unpickleProofSnapshot r => pure <| toJson (← unpickleProofSnapshot r)
+-  printFlush "\n" -- easier to parse the output if there are blank lines
++  let outJson : Json ← match Json.parse query with
++  | .error e => pure <| toJson ({ message := "Could not parse JSON:\n" ++ e } : Error)
++  | .ok j =>
++    let reqRid? : Option String := match j.getObjValAs? String "rid" with
++      | .ok s => some s
++      | .error _ => none
++    match parseJson j with
++    | .error errMsg => pure <| toJson ({ message := errMsg, rid := reqRid? } : Error)
++    | .ok parsed =>
++      try
++        match parsed with
++        | .command r => pure <| toJson (← runCommand r (defaultLeakEnv0 := defaultLeakEnv0))
++        | .file r => pure <| toJson (← processFile r (defaultLeakEnv0 := defaultLeakEnv0))
++        | .proofStep r => pure <| attachRidIfMissing (toJson (← runProofStep r)) reqRid?
++        | .pickleEnvironment r => pure <| attachRidIfMissing (toJson (← pickleCommandSnapshot r)) reqRid?
++        | .unpickleEnvironment r => pure <| attachRidIfMissing (toJson (← unpickleCommandSnapshot r)) reqRid?
++        | .pickleProofSnapshot r => pure <| attachRidIfMissing (toJson (← pickleProofSnapshot r)) reqRid?
++        | .unpickleProofSnapshot r => pure <| attachRidIfMissing (toJson (← unpickleProofSnapshot r)) reqRid?
++        | .stats _ => do
++          let st ← get
++          pure <| attachRidIfMissing (toJson ({ cmdStatesSize := st.cmdStates.size, proofStatesSize := st.proofStates.size } : StatsResponse)) reqRid?
++      catch ex =>
++        pure <| toJson ({ message := ex.toString, rid := reqRid? } : Error)
++  if ndjson then
++    printFlush (Json.compress outJson ++ "\n")
++  else
++    printFlush (toString outJson ++ "\n\n")
+   loop
+ 
+ /-- Main executable function, run as `lake exe repl`. -/
+-unsafe def main (_ : List String) : IO Unit := do
+-  initSearchPath (← Lean.findSysroot)
+-  repl
++unsafe def main (args : List String) : IO Unit := do
++  if args.contains "--capabilities" then
++    printFlush (Json.compress (Json.mkObj [
++      ("repl_capabilities", true),
++      ("ndjson", true),
++      ("ephemeral", true),
++      ("leak_env", true),
++      ("stats", true),
++      ("rid", true),
++      ("rid_echo", true),
++      ("heartbeats", true)
++    ]) ++ "\n")
++    return ()
++  let ndjson := args.contains "--ndjson"
++  let defaultLeakEnv0 := args.contains "--leak-env"
++  IO.ensureSearchPathInitialized
++  repl (ndjson := ndjson) (defaultLeakEnv0 := defaultLeakEnv0)

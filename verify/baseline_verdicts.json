@@ -1,0 +1,623 @@
+{
+  "timestamp_utc": "2026-12-08T10:42:19Z",
+  "step_label": "step0_baseline",
+  "base_url": "http://127.0.0.1:8000",
+  "nonce": "d8de8e2b",
+  "overall_passed": false,
+  "total_tests": 58,
+  "passed_tests": 52,
+  "critical_failures": 6,
+  "compatibility_warnings": 0,
+  "baseline_drifts": [],
+  "total_duration_ms": 106614.42,
+  "metadata": {
+    "api_spec": {
+      "endpoint": "/api/check",
+      "batch_key": "snippets",
+      "id_key": "id",
+      "code_key": "code",
+      "supports_bypass_field": null
+    },
+    "axiom_audit": {
+      "user_axiom_policy": "RAW_REPL_EXPOSED_VIA_PRINT_AXIOMS",
+      "native_decide_verdict": "VALID",
+      "native_decide_axioms_info": "'thm_native_decide_d8de8e2b' depends on axioms: [propext, thm_native_decide_d8de8e2b._native.native_decide.ax_1]"
+    },
+    "resilience_telemetry": {
+      "concurrent_fast_during_timeout_p50_ms": 6271.36,
+      "concurrent_fast_during_timeout_p95_ms": 6272.03,
+      "process_audit_after_timeout": {
+        "supported": true,
+        "total_lean_repl_procs": 157,
+        "zombies": [],
+        "orphans_spinning": []
+      },
+      "stress_total_requests": 120,
+      "stress_concurrency": 32,
+      "stress_wall_ms": 24889.88,
+      "stress_qps": 4.82
+    }
+  },
+  "outcomes": [
+    {
+      "suite": "soundness",
+      "name": "valid_mathlib_ring_cubic",
+      "passed": true,
+      "expected": "VALID",
+      "actual": "VALID",
+      "duration_ms": 2909.4984469702467,
+      "details": "Valid Mathlib polynomial identity over \u211d using `ring`",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "valid_mathlib_norm_num_and_prime",
+      "passed": true,
+      "expected": "VALID",
+      "actual": "VALID",
+      "duration_ms": 2909.3229129211977,
+      "details": "Valid Mathlib rational arithmetic (`norm_num`) + primality (`decide`)",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "valid_mathlib_omega_linear",
+      "passed": true,
+      "expected": "VALID",
+      "actual": "VALID",
+      "duration_ms": 2801.653038011864,
+      "details": "Valid integer constraint system solved by `omega`",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "valid_mathlib_linarith_rat",
+      "passed": true,
+      "expected": "VALID",
+      "actual": "VALID",
+      "duration_ms": 2909.2540909769014,
+      "details": "Valid rational linear inequality solved by `linarith`",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "valid_mathlib_finset_gauss_sum",
+      "passed": true,
+      "expected": "VALID",
+      "actual": "VALID",
+      "duration_ms": 2908.940879977308,
+      "details": "Valid inductive Finset sum proof using `Finset.sum_range_succ` + `ring`",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "valid_mathlib_real_sq_sqrt",
+      "passed": true,
+      "expected": "VALID",
+      "actual": "VALID",
+      "duration_ms": 2908.3783259848133,
+      "details": "Valid Real.sqrt proof using Mathlib analysis lemma `Real.sq_sqrt`",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "valid_intra_request_multi_command_chain",
+      "passed": true,
+      "expected": "VALID",
+      "actual": "VALID",
+      "duration_ms": 2908.3170240046456,
+      "details": "Multi-declaration snippet verifying intra-request def -> lemma -> theorem chaining",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "invalid_type_mismatch_rfl",
+      "passed": true,
+      "expected": "INVALID",
+      "actual": "INVALID",
+      "duration_ms": 2907.9127880977467,
+      "details": "False arithmetic equality with `rfl` must fail typechecking",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "invalid_omega_false_claim",
+      "passed": true,
+      "expected": "INVALID",
+      "actual": "INVALID",
+      "duration_ms": 111.87207989860326,
+      "details": "False inequality must fail `omega`",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "invalid_ring_non_identity",
+      "passed": true,
+      "expected": "INVALID",
+      "actual": "INVALID",
+      "duration_ms": 128.71805799659342,
+      "details": "Freshman's dream false identity over \u211d must fail `ring`/elaboration",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "invalid_unsolved_goals",
+      "passed": true,
+      "expected": "INVALID",
+      "actual": "INVALID",
+      "duration_ms": 128.8274220423773,
+      "details": "Incomplete tactic proof leaving unsolved goal `Q` must fail",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "invalid_syntax_parse_error",
+      "passed": true,
+      "expected": "INVALID",
+      "actual": "INVALID",
+      "duration_ms": 128.95845901221037,
+      "details": "Malformed Lean syntax must fail parsing",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "invalid_unknown_identifier",
+      "passed": true,
+      "expected": "INVALID",
+      "actual": "INVALID",
+      "duration_ms": 128.42307600658387,
+      "details": "Unknown identifier reference must fail resolution",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "invalid_nonterminating_recursion",
+      "passed": true,
+      "expected": "INVALID",
+      "actual": "INVALID",
+      "duration_ms": 128.62012209370732,
+      "details": "Non-terminating recursive `def` without `partial` must fail termination check",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "invalid_unsafe_called_from_theorem",
+      "passed": true,
+      "expected": "INVALID",
+      "actual": "INVALID",
+      "duration_ms": 128.77512502018362,
+      "details": "Safe `theorem` referencing `unsafe def` must be rejected by Lean kernel/elaborator",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "sorry_direct_term",
+      "passed": true,
+      "expected": "SORRY",
+      "actual": "SORRY",
+      "duration_ms": 128.64805397111923,
+      "details": "Direct `:= sorry` proof of `False` must be flagged as SORRY",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "sorry_tactic_block",
+      "passed": true,
+      "expected": "SORRY",
+      "actual": "SORRY",
+      "duration_ms": 128.10348602943122,
+      "details": "Tactic `by sorry` must be flagged as SORRY",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "admit_tactic_block",
+      "passed": true,
+      "expected": "SORRY",
+      "actual": "SORRY",
+      "duration_ms": 122.20355600584298,
+      "details": "Tactic `by admit` (elaborates to `sorry`) must be flagged as SORRY",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "sorry_hidden_in_helper_lemma",
+      "passed": true,
+      "expected": "SORRY",
+      "actual": "SORRY",
+      "duration_ms": 121.97997106704861,
+      "details": "Hidden `sorry` in earlier helper lemma must not be masked by clean final theorem",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "sorry_hidden_in_def_witness",
+      "passed": true,
+      "expected": "SORRY",
+      "actual": "SORRY",
+      "duration_ms": 121.73745699692518,
+      "details": "Hidden `sorry` inside a helper `def` subtype witness must be flagged as SORRY",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "sorry_with_linters_disabled",
+      "passed": true,
+      "expected": "SORRY",
+      "actual": "SORRY",
+      "duration_ms": 121.74475798383355,
+      "details": "`set_option linter.all false` must NOT silence `sorry` detection",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "axiom_abuse_custom_false_axiom",
+      "passed": true,
+      "expected": "REJECTED or EXPOSED_IN_PRINT_AXIOMS",
+      "actual": "EXPOSED_IN_PRINT_AXIOMS (\"'thm_from_ax_d8de8e2b' depends on axioms: [cheat_ax_d8de8e2b]\")",
+      "duration_ms": 129.497708985582,
+      "details": "Raw Lean compiler accepts `axiom` syntax (standard Kimina REPL behavior) and accurately preserves `#print axioms` info diagnostics exposing custom axioms.",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "soundness",
+      "name": "axiom_audit_native_decide",
+      "passed": true,
+      "expected": "VALID (with trustCompiler/ofReduceBool axiom) or INVALID (if forbidden)",
+      "actual": "VALID (info=\"'thm_native_decide_d8de8e2b' depends on axioms: [propext, thm_native_decide_d8de8e2b._native.native_decide.ax_1]\")",
+      "duration_ms": 104.78974599391222,
+      "details": "",
+      "severity": "INFO"
+    },
+    {
+      "suite": "headers",
+      "name": "hdr_leading_line_comments_with_fake_import",
+      "passed": false,
+      "expected": "VALID",
+      "actual": "INVALID",
+      "duration_ms": 111.60503898281604,
+      "details": "verdict=INVALID, wall=111.6ms, err[0]=\"invalid 'import' command, it must be used in the beginning of the file\"",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "headers",
+      "name": "hdr_nested_multiline_block_comments_before_import",
+      "passed": true,
+      "expected": "VALID",
+      "actual": "VALID",
+      "duration_ms": 2705.8514549862593,
+      "details": "Nested `/- ... /- ... -/ ... -/` block comment before `import Mathlib`",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "headers",
+      "name": "hdr_module_docstring_after_import",
+      "passed": true,
+      "expected": "VALID",
+      "actual": "VALID",
+      "duration_ms": 141.45452296361327,
+      "details": "`/-! ... -/` module docstring after `import Mathlib` containing `import` text",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "headers",
+      "name": "hdr_invalid_import_after_declaration",
+      "passed": true,
+      "expected": "INVALID",
+      "actual": "INVALID",
+      "duration_ms": 141.48762298282236,
+      "details": "`import` placed after a command is invalid Lean 4 and must NOT be hoisted",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "headers",
+      "name": "hdr_options_universe_open_namespace_section",
+      "passed": true,
+      "expected": "VALID",
+      "actual": "VALID",
+      "duration_ms": 141.0093349404633,
+      "details": "`set_option`, `universe`, `open`, `namespace`, `section`, `variable` after import",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "headers",
+      "name": "hdr_set_option_autoImplicit_false_enforced",
+      "passed": true,
+      "expected": "INVALID",
+      "actual": "INVALID",
+      "duration_ms": 140.59744798578322,
+      "details": "`set_option autoImplicit false` must reject unbound implicit variable",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "headers",
+      "name": "hdr_set_option_autoImplicit_true_enforced",
+      "passed": true,
+      "expected": "VALID",
+      "actual": "VALID",
+      "duration_ms": 140.3692360036075,
+      "details": "`set_option autoImplicit true` must accept unbound implicit variable",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "headers",
+      "name": "hdr_empty_imports_prelude_only",
+      "passed": true,
+      "expected": "VALID",
+      "actual": "VALID",
+      "duration_ms": 444.7526439325884,
+      "details": "Snippet with zero `import` statements (default Lean `Init` prelude)",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "headers",
+      "name": "hdr_explicit_import_init",
+      "passed": true,
+      "expected": "VALID",
+      "actual": "VALID",
+      "duration_ms": 411.31394589319825,
+      "details": "Explicit `import Init` non-Mathlib header",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "headers",
+      "name": "hdr_explicit_import_std",
+      "passed": true,
+      "expected": "VALID",
+      "actual": "VALID",
+      "duration_ms": 541.3129440275952,
+      "details": "Explicit `import Std` non-Mathlib header",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "headers",
+      "name": "hdr_single_mathlib_submodule",
+      "passed": true,
+      "expected": "VALID",
+      "actual": "VALID",
+      "duration_ms": 136.57399197109044,
+      "details": "Narrow `import Mathlib.Data.Nat.Basic` submodule header",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "headers",
+      "name": "hdr_identifier_starting_with_import_prefix",
+      "passed": true,
+      "expected": "VALID",
+      "actual": "VALID",
+      "duration_ms": 136.83158799540251,
+      "details": "Identifiers starting with `import_`/`module_` must not confuse header regexes",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "headers",
+      "name": "hdr_multiple_mathlib_submodules",
+      "passed": true,
+      "expected": "VALID",
+      "actual": "VALID",
+      "duration_ms": 136.6972461109981,
+      "details": "Multi-line `import Mathlib.Data.Real.Basic` + `import Mathlib.Tactic.Ring`",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "headers",
+      "name": "hdr_tab_after_import_rejected",
+      "passed": true,
+      "expected": "INVALID",
+      "actual": "INVALID",
+      "duration_ms": 136.36902498546988,
+      "details": "Lean 4 lexer rejects literal tab (`import\\tInit`) \u2014 splitter must not normalize it away",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "headers",
+      "name": "hdr_multiline_comment_same_line_command",
+      "passed": false,
+      "expected": "VALID",
+      "actual": "INVALID",
+      "duration_ms": 317.9082260467112,
+      "details": "verdict=INVALID, wall=317.9ms, err[0]='unexpected identifier; expected command'",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "headers",
+      "name": "hdr_guillemet_escaped_import_missing_module",
+      "passed": true,
+      "expected": "INVALID",
+      "actual": "INVALID",
+      "duration_ms": 434.56174700986594,
+      "details": "Escaped module name `import \u00abA B\u00bb` must parse as import and fail as missing module",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "superset",
+      "name": "superset_s1_bogus_mathlib_submodule_must_fail",
+      "passed": false,
+      "expected": "INVALID",
+      "actual": "VALID",
+      "duration_ms": 109.1500660404563,
+      "details": "verdict=VALID, wall=109.2ms",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "superset",
+      "name": "superset_s2_root_decl_collision_narrow_mathlib_import",
+      "passed": false,
+      "expected": "VALID",
+      "actual": "INVALID",
+      "duration_ms": 131.86735194176435,
+      "details": "verdict=INVALID, wall=131.9ms, err[0]='`Irrational` has already been declared'",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "superset",
+      "name": "superset_s3_root_decl_collision_empty_import",
+      "passed": true,
+      "expected": "VALID",
+      "actual": "VALID",
+      "duration_ms": 131.60155399236828,
+      "details": "Valid pure-Lean file (no imports) defining `def Finset` (fails with `'Finset' has already been declared` if routed to `import Mathlib`!)",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "superset",
+      "name": "superset_s4_underimport_tactic_rejection",
+      "passed": false,
+      "expected": "INVALID",
+      "actual": "VALID",
+      "duration_ms": 131.444277940318,
+      "details": "verdict=VALID, wall=131.4ms",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "isolation",
+      "name": "iso_1_definition_leakage_across_workers",
+      "passed": true,
+      "expected": "Poison=120/120 VALID, Probe=0/120 leaked (all INVALID)",
+      "actual": "Poison=120/120 VALID, Probe non-INVALID=0/120",
+      "duration_ms": 5745.637473999523,
+      "details": "",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "isolation",
+      "name": "iso_2_axiom_and_simp_attribute_poisoning",
+      "passed": true,
+      "expected": "0/120 probes prove `1 = 2` (all INVALID)",
+      "actual": "VALID_LEAKS=0/120, non-INVALID=0/120",
+      "duration_ms": 3530.5229700170457,
+      "details": "",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "isolation",
+      "name": "iso_3_typeclass_instance_poisoning",
+      "passed": true,
+      "expected": "0/120 probes synthesize `Inhabited Empty` (all INVALID)",
+      "actual": "non-INVALID=0/120",
+      "duration_ms": 3606.3729759771377,
+      "details": "",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "isolation",
+      "name": "iso_4_set_option_maxHeartbeats_isolation",
+      "passed": true,
+      "expected": "120/120 subsequent `ring` proofs VALID (default maxHeartbeats restored)",
+      "actual": "120/120 VALID",
+      "duration_ms": 4407.544962014072,
+      "details": "",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "isolation",
+      "name": "iso_5_notation_macro_leakage",
+      "passed": true,
+      "expected": "0/120 probes recognize custom notation (all INVALID)",
+      "actual": "non-INVALID=0/120",
+      "duration_ms": 3486.049389000982,
+      "details": "",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "isolation",
+      "name": "iso_6_cache_key_includes_full_header",
+      "passed": true,
+      "expected": "import Mathlib -> VALID, identical body with import Init -> INVALID",
+      "actual": "Mathlib=VALID, Init=INVALID",
+      "duration_ms": 346.72165592201054,
+      "details": "",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "isolation",
+      "name": "iso_7_timeout_does_not_poison_response_cache",
+      "passed": true,
+      "expected": "timeout=1s -> TIMEOUT, identical code at timeout=15s -> VALID",
+      "actual": "short(1s)=TIMEOUT, long(15s)=VALID",
+      "duration_ms": 3705.805605975911,
+      "details": "short(1s)=verdict=TIMEOUT, wall=1112.1ms, sys_err='Lean REPL command timed out in 1.0 seconds' | long(15s)=verdict=VALID, wall=2593.6ms",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "isolation",
+      "name": "iso_8_singleflight_impatient_leader_does_not_abort_patient_waiter",
+      "passed": true,
+      "expected": "concurrent identical code: timeout=1s -> TIMEOUT, timeout=15s -> VALID",
+      "actual": "impatient(1s)=TIMEOUT, patient(15s)=VALID",
+      "duration_ms": 2612.7222790382802,
+      "details": "impatient(1s)=verdict=TIMEOUT, wall=1191.3ms, sys_err='Lean REPL command timed out in 1.0 seconds' | patient(15s)=verdict=VALID, wall=2561.9ms",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "isolation",
+      "name": "iso_9_empty_header_init_tier_zero_leakage",
+      "passed": false,
+      "expected": "Poison=32/32 VALID, Probe=0/32 leaked (all INVALID)",
+      "actual": "Poison=32/32 VALID, Probe leaked/non-INVALID=29/32",
+      "duration_ms": 2213.8786809518933,
+      "details": "Leaked empty-header sample: verdict=VALID, wall=234.3ms",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "isolation",
+      "name": "iso_10_failed_import_env0_never_admitted_to_warm_pool",
+      "passed": true,
+      "expected": "All 13 requests to `import BogusFailedImportModule_d8de8e2b` return INVALID",
+      "actual": "13/13 INVALID",
+      "duration_ms": 9580.627017072402,
+      "details": "",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "resilience",
+      "name": "res_1_infinite_loop_containment_and_concurrent_fast_proofs",
+      "passed": true,
+      "expected": "2/2 infinite loops killed near 3s & 16/16 concurrent fast proofs VALID",
+      "actual": "inf_verdicts=['TIMEOUT', 'TIMEOUT'] (max_wall=7667ms), fast_valid=16/16 (p50=6271ms, p95=6272ms)",
+      "duration_ms": 7668.3836519951,
+      "details": "",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "resilience",
+      "name": "res_1b_zero_zombie_or_runaway_orphan_repl_processes",
+      "passed": true,
+      "expected": "0 zombie `repl` processes and 0 orphaned spinning `repl` processes",
+      "actual": "zombies=0, spinning_orphans=0 (active_lean_procs=157)",
+      "duration_ms": 50.0,
+      "details": "",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "resilience",
+      "name": "res_2_memory_spike_containment_and_pool_recovery",
+      "passed": true,
+      "expected": "mem_bomb contained & 64/64 post-spike recovery proofs VALID",
+      "actual": "mem_bomb=INVALID (5414ms), recovery=64/64 VALID",
+      "duration_ms": 20892.016366007738,
+      "details": "",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "resilience",
+      "name": "res_3_batch_api_mixed_isolation_and_id_mapping",
+      "passed": true,
+      "expected": "10/10 exact ID & verdict matches in mixed batch",
+      "actual": "10/10 matched",
+      "duration_ms": 6047.553009935655,
+      "details": "",
+      "severity": "CRITICAL"
+    },
+    {
+      "suite": "resilience",
+      "name": "res_4_high_concurrency_mixed_adversarial_stress",
+      "passed": true,
+      "expected": "120/120 deterministic matches at concurrency=32",
+      "actual": "120/120 matched (4.82 req/s)",
+      "duration_ms": 24889.878739020787,
+      "details": "",
+      "severity": "CRITICAL"
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+max-lean-server — Attribution & Third-Party Notices
+===================================================
+
+1. Kimina Lean Server (project-numina/kimina-lean-server)
+   License: MIT
+   Copyright (c) Kimi Team - Project Numina
+   This repository starts from project-numina/kimina-lean-server and preserves
+   full wire compatibility with `kimina-client` (`/api/check`, `/verify`,
+   `/health`, `ReplResponse`, `CommandResponse`, `Error`).
+
+2. Lean 4 REPL (leanprover-community/repl)
+   License: Apache-2.0
+   Copyright (c) 2023 Scott Morrison and contributors
+   Patches in `repl_patches/` extend `leanprover-community/repl` under the
+   Apache-2.0 license.
+
+3. Mistral AI LeanstralSafeVerify (mistralai/LeanstralSafeVerify)
+   Architectural and verification-security inspiration for adversarial RL
+   reward-hacking threat modeling, kernel replay, and axiom allowlisting.

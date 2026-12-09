@@ -1,0 +1,43 @@
+[Unit]
+Description=max-lean-server Multi-Toolchain Instance (%i)
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=leanpool
+Group=leanpool
+WorkingDirectory=/opt/max-lean-server
+Slice=kimina-lean.slice
+
+LimitNOFILE=65536
+LimitNPROC=65536
+OOMScoreAdjust=-500
+
+NoNewPrivileges=yes
+IPAddressDeny=any
+IPAddressAllow=localhost
+ReadOnlyPaths=-/home/leanpool/.elan -/opt/max-lean-server/mathlib4/.lake/build -/opt/max-lean-server/mathlib4/.lake/packages -/opt/max-lean-server/repl
+InaccessiblePaths=-/home/leanpool/.ssh -/home/leanpool/.config/gcloud
+
+Environment="HOME=/home/leanpool"
+Environment="PATH=/home/leanpool/.elan/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="PYTHONUNBUFFERED=1"
+Environment="LEAN_SERVER_HOST=127.0.0.1"
+Environment="LEAN_NUM_THREADS=1"
+EnvironmentFile=-/opt/max-lean-server/.env
+EnvironmentFile=/etc/kimina-lean/%i.env
+
+ExecStart=/opt/max-lean-server/.venv/bin/python -m server
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=2
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=max-lean-server-%i
+
+[Install]
+WantedBy=multi-user.target
