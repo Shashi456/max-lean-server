@@ -1,41 +1,92 @@
-"""Byte-bounded content cache and refcounted singleflight coalescer."""
+"""Byte-bounded content cache, refcounted singleflight coalescer, and batch trace summarizer."""
 
 from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
-import json
-import math
-from typing import Any, Awaitable, Callable, Dict, Optional, Set, Tuple
+import time
+from typing import Any, Awaitable, Callable
 
-try:
-    import orjson as _orjson
-except ImportError:  # pragma: no cover - clean stdlib fallback locally
-    _orjson = None  # type: ignore[assignment]
+from .settings import dumps_bytes, loads_bytes
 
-
-def _dumps_bytes(obj: Dict[str, Any]) -> bytes:
-    if _orjson is not None:
-        return _orjson.dumps(obj)
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-
-
-def _loads_bytes(data: bytes) -> Dict[str, Any]:
-    if _orjson is not None:
-        return _orjson.loads(data)
-    return json.loads(data.decode("utf-8"))
-
-
+SEMANTICS_VERSION = 2
 _VOLATILE_KEYS = ("id", "custom_id", "diagnostics", "repl_uuid", "time")
+_NON_DET_IO_TOKENS = ("IO.FS.", "IO.Process.", "IO.monoMsNow", "IO.monoNanosNow", "IO.rand", "IO.getEnv")
+_SORRY_WARN_SNIPPETS = ("declaration uses 'sorry'", "declaration uses `sorry`", "using '#exit' to interrupt Lean")
 
 
-def sanitize_cacheable_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Strip per-request volatile metadata (IDs, timings, worker UUIDs) before caching."""
-    if not any(k in payload for k in _VOLATILE_KEYS):
+def sanitize_cacheable_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    return payload if not any(k in payload for k in _VOLATILE_KEYS) else {k: v for k, v in payload.items() if k not in _VOLATILE_KEYS}
+
+
+def is_deterministic_for_cache(code: str) -> bool:
+    return not any(tok in code for tok in _NON_DET_IO_TOKENS)
+
+
+def summarize_lean_payload(payload: dict[str, Any]) -> tuple[bool, int]:
+    has_err, has_sorry_warn = ("message" in payload and "env" not in payload), False
+    for m in payload.get("messages") or []:
+        if isinstance(m, dict):
+            if m.get("severity") == "error":
+                has_err = True
+            if any(w in str(m.get("data") or "") for w in _SORRY_WARN_SNIPPETS):
+                has_sorry_warn = True
+    sorry_cnt = len(sorries) if isinstance(sorries := payload.get("sorries"), list) else 0
+    return has_err, (1 if (sorry_cnt == 0 and has_sorry_warn) else sorry_cnt)
+
+
+def build_batch_trace_event(
+    *, endpoint: str, results: list[dict[str, Any]], cache_status: str, wall_ms: float, lean_exec_ms: float,
+    timeout_s: float, infotree: Any | None, bypass_cache: bool, import_policy: str, lean_version: str, fingerprint: str,
+) -> dict[str, Any]:
+    err_cnt = sorry_cnt = promoted_cnt = 0
+    for item in results:
+        promoted_cnt += int(bool(item.get("header_promoted")))
+        if item.get("error") is not None:
+            err_cnt += 1
+        elif "_trace_has_err" in item:
+            err_cnt += int(bool(item.get("_trace_has_err")))
+            sorry_cnt += int(item.get("_trace_sorries") or 0)
+        elif isinstance(resp := item.get("response"), dict):
+            has_err, s_cnt = summarize_lean_payload(resp)
+            err_cnt += int(has_err)
+            sorry_cnt += s_cnt
+    return {
+        "ts": round(time.time(), 4), "endpoint": endpoint, "batch_size": len(results),
+        "wall_ms": round(wall_ms, 3), "lean_exec_ms": round(lean_exec_ms, 3), "cache_status": cache_status,
+        "bypass_cache": bypass_cache, "import_policy": import_policy, "promoted": promoted_cnt, "timeout_s": timeout_s,
+        "infotree": getattr(infotree, "value", str(infotree)) if infotree is not None else None,
+        "errors": err_cnt, "sorries": sorry_cnt, "lean_version": lean_version, "fingerprint": fingerprint,
+    }
+
+
+def make_cache_key(
+    workspace_fingerprint: str, canonical_header: str, body: str,
+    infotree_type: str | None = None, all_tactics: bool = False, extra_options: str = "",
+) -> bytes:
+    h = hashlib.blake2b(digest_size=16)
+    for part in (workspace_fingerprint, canonical_header, body, infotree_type or "", "1" if all_tactics else "0", extra_options):
+        encoded = part.encode("utf-8", errors="surrogatepass")
+        h.update(len(encoded).to_bytes(8, "little"))
+        h.update(encoded)
+    return h.digest()
+
+
+def apply_line_offset(payload: dict[str, Any], line_offset: int) -> dict[str, Any]:
+    if line_offset == 0:
         return payload
-    return {k: v for k, v in payload.items() if k not in _VOLATILE_KEYS}
+    if payload.get("infotree") is not None:
+        raise ValueError("Cannot post-shift line numbers when `infotree` is present; use `line_aligned_body`.")
+    for list_key in ("messages", "sorries", "tactics"):
+        if isinstance(items := payload.get(list_key), list):
+            for item in items:
+                if isinstance(item, dict):
+                    for pos_key in ("pos", "endPos"):
+                        if isinstance(pos := item.get(pos_key), dict) and isinstance(pos.get("line"), int):
+                            pos["line"] += line_offset
+    return payload
 
 
 @dataclass(slots=True)
@@ -52,189 +103,48 @@ class CacheStats:
     evictions: int = 0
     uncacheable_errors: int = 0
 
-    def snapshot(
-        self,
-        current_entries: int,
-        current_bytes: int,
-        inflight_keys: int,
-        cancelling_tasks: int,
-        generation: int,
-    ) -> Dict[str, int]:
-        return {
-            "hits": self.hits,
-            "misses": self.misses,
-            "singleflight_coalesced": self.singleflight_coalesced,
-            "singleflight_cancelled": self.singleflight_cancelled,
-            "bypassed": self.bypassed,
-            "ineligible": self.ineligible,
-            "oversized_skipped": self.oversized_skipped,
-            "stale_gen_skipped": self.stale_gen_skipped,
-            "stores": self.stores,
-            "evictions": self.evictions,
-            "uncacheable_errors": self.uncacheable_errors,
-            "entries": current_entries,
-            "bytes": current_bytes,
-            "inflight_keys": inflight_keys,
-            "cancelling_tasks": cancelling_tasks,
-            "generation": generation,
-        }
-
 
 @dataclass(frozen=True, slots=True)
 class RawVerifyOutcome:
-    """Verification payload returned by `compute_fn`."""
-
-    payload: Dict[str, Any]
-    is_cacheable: bool  # False for timeouts, worker crashes, or transient errors
+    payload: dict[str, Any]
+    is_cacheable: bool
 
 
 @dataclass(frozen=True, slots=True)
-class _PreparedFlightResult:
+class _PreparedResult:
     outcome: RawVerifyOutcome
-    clean_payload: Dict[str, Any]
-    raw_bytes: Optional[bytes]
+    clean_payload: dict[str, Any]
+    raw_bytes: bytes | None
     has_error: bool
     sorry_count: int
 
 
-@dataclass(frozen=True, slots=True)
-class _CachedBytesEntry:
-    raw_bytes: bytes
-    size_bytes: int
-    has_error: bool = False
-    sorry_count: int = 0
-
-
-def _summarize_lean_payload(payload: Dict[str, Any]) -> Tuple[bool, int]:
-    has_err = "message" in payload and "env" not in payload
-    has_sorry_warn = False
-    for m in payload.get("messages") or []:
-        if not isinstance(m, dict):
-            continue
-        if m.get("severity") == "error":
-            has_err = True
-        data = str(m.get("data") or "")
-        if (
-            "declaration uses 'sorry'" in data
-            or "declaration uses `sorry`" in data
-            or "using '#exit' to interrupt Lean" in data
-        ):
-            has_sorry_warn = True
-    sorries = payload.get("sorries")
-    sorry_cnt = len(sorries) if isinstance(sorries, list) else 0
-    if sorry_cnt == 0 and has_sorry_warn:
-        sorry_cnt = 1
-    return has_err, sorry_cnt
-
-
 @dataclass(slots=True)
 class InflightFlight:
-    """Tracks an active Singleflight execution across coalesced waiters."""
-
     key: bytes
     generation: int
-    task: asyncio.Task[_PreparedFlightResult]
-    active_waiters: int
-    max_waiter_timeout: float
-    max_deadline: float
+    task: asyncio.Task[_PreparedResult]
+    active_waiters: int = 1
     total_waiters: int = 1
     cancelled: bool = False
 
-    def register_waiter(self, now: float, timeout: Optional[float]) -> None:
-        self.active_waiters += 1
-        self.total_waiters += 1
-        if timeout is None:
-            self.max_waiter_timeout = math.inf
-            self.max_deadline = math.inf
-        else:
-            if timeout > self.max_waiter_timeout:
-                self.max_waiter_timeout = timeout
-            deadline = now + timeout
-            if deadline > self.max_deadline:
-                self.max_deadline = deadline
-
-
-def make_cache_key(
-    workspace_fingerprint: str,
-    canonical_header: str,
-    body: str,
-    infotree_type: Optional[str] = None,
-    all_tactics: bool = False,
-    extra_options: str = "",
-) -> bytes:
-    """Compute deterministic 16-byte BLAKE2b content key."""
-    h = hashlib.blake2b(digest_size=16)
-    for part in (
-        workspace_fingerprint,
-        canonical_header,
-        body,
-        infotree_type or "",
-        "1" if all_tactics else "0",
-        extra_options,
-    ):
-        encoded = part.encode("utf-8", errors="surrogatepass")
-        h.update(len(encoded).to_bytes(8, "little"))
-        h.update(encoded)
-    return h.digest()
-
-
-def apply_line_offset(payload: Dict[str, Any], line_offset: int) -> Dict[str, Any]:
-    """Shift top-level diagnostic line numbers when `line_offset != 0` (disallowed with `infotree`)."""
-    if line_offset == 0:
-        return payload
-    if payload.get("infotree") is not None:
-        raise ValueError(
-            "Cannot post-shift line numbers when `infotree` is present; use `line_aligned_body` (`line_offset=0`)."
-        )
-
-    for list_key in ("messages", "sorries", "tactics"):
-        items = payload.get(list_key)
-        if isinstance(items, list):
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                for pos_key in ("pos", "endPos"):
-                    pos_obj = item.get(pos_key)
-                    if isinstance(pos_obj, dict) and isinstance(
-                        pos_obj.get("line"), int
-                    ):
-                        pos_obj["line"] += line_offset
-    return payload
-
 
 class VerificationCacheSingleflight:
-    """Byte-bounded L1 LRU cache + generation-guarded, refcounted Singleflight coalescer."""
-
     def __init__(
-        self,
-        max_entries: int = 65536,
-        max_bytes: int = 256 * 1024 * 1024,  # 256 MiB total cache cap
-        max_entry_bytes: int = 2 * 1024 * 1024,  # 2 MiB per-entry cap
-        max_inflight_keys: int = 4096,
-        max_waiters_per_key: int = 512,
-        server_max_timeout: float = 300.0,
-        enabled: bool = True,
-        cache_enabled: Optional[bool] = None,
-        singleflight_enabled: Optional[bool] = None,
-        eligibility_fn: Optional[Callable[[], bool]] = None,
+        self, max_entries: int = 65536, max_bytes: int = 256 * 1024 * 1024, max_entry_bytes: int = 2 * 1024 * 1024,
+        max_inflight_keys: int = 4096, max_waiters_per_key: int = 512, server_max_timeout: float = 300.0,
+        enabled: bool = True, cache_enabled: bool | None = None, singleflight_enabled: bool | None = None,
+        eligibility_fn: Callable[[], bool] | None = None,
     ) -> None:
-        self.max_entries = max_entries
-        self.max_bytes = max_bytes
-        self.max_entry_bytes = max_entry_bytes
-        self.max_inflight_keys = max_inflight_keys
-        self.max_waiters_per_key = max_waiters_per_key
-        self.server_max_timeout = server_max_timeout
-        self.cache_enabled: bool = enabled if cache_enabled is None else bool(cache_enabled)
-        self.singleflight_enabled: bool = (
-            enabled if singleflight_enabled is None else bool(singleflight_enabled)
-        )
+        self.max_entries, self.max_bytes, self.max_entry_bytes = max_entries, max_bytes, max_entry_bytes
+        self.max_inflight_keys, self.max_waiters_per_key, self.server_max_timeout = max_inflight_keys, max_waiters_per_key, server_max_timeout
+        self.cache_enabled = enabled if cache_enabled is None else bool(cache_enabled)
+        self.singleflight_enabled = enabled if singleflight_enabled is None else bool(singleflight_enabled)
         self.eligibility_fn = eligibility_fn
-
-        self._lru: OrderedDict[bytes, _CachedBytesEntry] = OrderedDict()
-        self._current_bytes: int = 0
-        self._generation: int = 0
-        self._inflight: Dict[bytes, InflightFlight] = {}
-        self._cancelling_tasks: Set[asyncio.Task[Any]] = set()
+        self._lru: OrderedDict[bytes, tuple[bytes, bool, int]] = OrderedDict()
+        self._current_bytes = self._generation = 0
+        self._inflight: dict[bytes, InflightFlight] = {}
+        self._cancelling_tasks: set[asyncio.Task[Any]] = set()
         self.stats = CacheStats()
 
     @property
@@ -243,9 +153,7 @@ class VerificationCacheSingleflight:
 
     @enabled.setter
     def enabled(self, val: bool) -> None:
-        b = bool(val)
-        self.cache_enabled = b
-        self.singleflight_enabled = b
+        self.cache_enabled = self.singleflight_enabled = bool(val)
 
     @property
     def current_bytes(self) -> int:
@@ -256,264 +164,107 @@ class VerificationCacheSingleflight:
         return self._generation
 
     def clear(self) -> None:
-        """Invalidate all cached entries & detach old flights so post-clear callers never join stale generation."""
         self._generation += 1
         self._lru.clear()
         self._inflight.clear()
         self._current_bytes = 0
 
-    def get_stats(self) -> Dict[str, int]:
-        snap = self.stats.snapshot(
-            len(self._lru),
-            self._current_bytes,
-            len(self._inflight),
-            len(self._cancelling_tasks),
-            self._generation,
-        )
-        snap["cache_enabled"] = 1 if self.cache_enabled else 0
-        snap["singleflight_enabled"] = 1 if self.singleflight_enabled else 0
-        return snap
-
-    def get_inflight_flight(self, key: bytes) -> Optional[InflightFlight]:
-        return self._inflight.get(key)
+    def get_stats(self) -> dict[str, int]:
+        return {
+            **asdict(self.stats), "entries": len(self._lru), "bytes": self._current_bytes,
+            "inflight_keys": len(self._inflight), "cancelling_tasks": len(self._cancelling_tasks),
+            "generation": self._generation, "cache_enabled": int(self.cache_enabled), "singleflight_enabled": int(self.singleflight_enabled),
+        }
 
     def _on_task_finalized(self, task: asyncio.Task[Any]) -> None:
         self._cancelling_tasks.discard(task)
         if not task.cancelled():
-            try:
-                task.exception()
-            except Exception:
-                pass
+            task.exception()
 
-    def _put_lru_raw(
-        self,
-        key: bytes,
-        raw: bytes,
-        *,
-        has_error: bool = False,
-        sorry_count: int = 0,
-    ) -> None:
+    def _put_lru_raw(self, key: bytes, raw: bytes, has_err: bool, sorry_cnt: int) -> None:
         if self.max_entries <= 0 or self.max_bytes <= 0:
             return
-        sz = len(raw)
-        if sz > self.max_entry_bytes or sz > self.max_bytes:
+        if (sz := len(raw)) > self.max_entry_bytes or sz > self.max_bytes:
             self.stats.oversized_skipped += 1
             return
-
-        old = self._lru.pop(key, None)
-        if old is not None:
-            self._current_bytes -= old.size_bytes
+        if (old := self._lru.pop(key, None)) is not None:
+            self._current_bytes -= len(old[0])
         else:
             self.stats.stores += 1
-
-        self._lru[key] = _CachedBytesEntry(
-            raw_bytes=raw,
-            size_bytes=sz,
-            has_error=has_error,
-            sorry_count=sorry_count,
-        )
+        self._lru[key] = (raw, has_err, sorry_cnt)
         self._current_bytes += sz
-
         while len(self._lru) > self.max_entries or self._current_bytes > self.max_bytes:
-            _, evicted = self._lru.popitem(last=False)
-            self._current_bytes -= evicted.size_bytes
+            self._current_bytes -= len(self._lru.popitem(last=False)[1][0])
             self.stats.evictions += 1
 
-    def _put_lru_bytes(self, key: bytes, payload: Dict[str, Any]) -> None:
-        clean = sanitize_cacheable_payload(payload)
-        has_err, sorry_cnt = _summarize_lean_payload(clean)
-        self._put_lru_raw(
-            key, _dumps_bytes(clean), has_error=has_err, sorry_count=sorry_cnt
-        )
+    def _prepare_and_store(self, key: bytes, res: RawVerifyOutcome, can_store: bool) -> _PreparedResult:
+        if not res.is_cacheable:
+            self.stats.uncacheable_errors += 1
+            return _PreparedResult(res, res.payload, None, True, 0)
+        clean = sanitize_cacheable_payload(res.payload)
+        has_err, sorry_cnt = summarize_lean_payload(clean)
+        raw = dumps_bytes(clean)
+        if self.cache_enabled:
+            if can_store:
+                self._put_lru_raw(key, raw, has_err, sorry_cnt)
+            else:
+                self.stats.stale_gen_skipped += 1
+        return _PreparedResult(res, clean, raw, has_err, sorry_cnt)
 
     async def execute(
-        self,
-        *,
-        key: bytes,
-        header_line_count: int = 0,
-        timeout: Optional[float],
-        bypass_cache: bool,
-        eligible: bool = True,
-        return_raw_bytes: bool = False,
-        compute_fn: Callable[[], Awaitable[RawVerifyOutcome]],
-    ) -> Tuple[Any, str]:
-        """Execute or retrieve a cached/coalesced verification outcome.
-
-        When `return_raw_bytes=True` and `header_line_count == 0` on a cacheable response,
-        returns `((raw_json_bytes, has_err, sorry_cnt), status)` for zero-copy splicing.
-        """
-        if bypass_cache or (not self.cache_enabled and not self.singleflight_enabled):
+        self, *, key: bytes, header_line_count: int = 0, timeout: float | None, bypass_cache: bool,
+        eligible: bool = True, return_raw_bytes: bool = False, compute_fn: Callable[[], Awaitable[RawVerifyOutcome]],
+    ) -> tuple[Any, str]:
+        eff_to = min(timeout, self.server_max_timeout) if timeout is not None else self.server_max_timeout
+        if bypass_cache or not self.enabled:
             self.stats.bypassed += 1
-            eff_to = (
-                min(timeout, self.server_max_timeout)
-                if timeout is not None
-                else self.server_max_timeout
-            )
-            outcome = await asyncio.wait_for(compute_fn(), timeout=eff_to)
-            return apply_line_offset(outcome.payload, header_line_count), "BYPASS"
-
+            return apply_line_offset((await asyncio.wait_for(compute_fn(), timeout=eff_to)).payload, header_line_count), "BYPASS"
         if not eligible or (self.eligibility_fn is not None and not self.eligibility_fn()):
             self.stats.ineligible += 1
-            eff_to = (
-                min(timeout, self.server_max_timeout)
-                if timeout is not None
-                else self.server_max_timeout
-            )
-            outcome = await asyncio.wait_for(compute_fn(), timeout=eff_to)
-            return apply_line_offset(outcome.payload, header_line_count), "BYPASS"
+            return apply_line_offset((await asyncio.wait_for(compute_fn(), timeout=eff_to)).payload, header_line_count), "BYPASS"
 
-        if self.cache_enabled:
-            cached_entry = self._lru.get(key)
-            if cached_entry is not None:
-                self._lru.move_to_end(key)
-                self.stats.hits += 1
-                if return_raw_bytes and header_line_count == 0:
-                    return (
-                        (
-                            cached_entry.raw_bytes,
-                            cached_entry.has_error,
-                            cached_entry.sorry_count,
-                        ),
-                        "HIT",
-                    )
-                fresh = _loads_bytes(cached_entry.raw_bytes)
-                return apply_line_offset(fresh, header_line_count), "HIT"
+        if self.cache_enabled and (cached := self._lru.get(key)) is not None:
+            self._lru.move_to_end(key)
+            self.stats.hits += 1
+            return (cached, "HIT") if (return_raw_bytes and header_line_count == 0) else (apply_line_offset(loads_bytes(cached[0]), header_line_count), "HIT")
 
         if not self.singleflight_enabled:
             self.stats.misses += 1
             miss_gen = self._generation
-            eff_to = (
-                min(timeout, self.server_max_timeout)
-                if timeout is not None
-                else self.server_max_timeout
-            )
-            res = await asyncio.wait_for(compute_fn(), timeout=eff_to)
-            if res.is_cacheable:
-                clean = sanitize_cacheable_payload(res.payload)
-                has_err, sorry_cnt = _summarize_lean_payload(clean)
-                raw = _dumps_bytes(clean)
-                if self.cache_enabled and self._generation == miss_gen:
-                    self._put_lru_raw(
-                        key, raw, has_error=has_err, sorry_count=sorry_cnt
-                    )
-                else:
-                    self.stats.stale_gen_skipped += 1
-                if return_raw_bytes and header_line_count == 0:
-                    return (raw, has_err, sorry_cnt), "MISS"
-                return apply_line_offset(clean, header_line_count), "MISS"
-            self.stats.uncacheable_errors += 1
-            return apply_line_offset(res.payload, header_line_count), "MISS"
-
-        loop = asyncio.get_running_loop()
-        now = loop.time()
+            prep = self._prepare_and_store(key, await asyncio.wait_for(compute_fn(), timeout=eff_to), self._generation == miss_gen)
+            if return_raw_bytes and header_line_count == 0 and prep.raw_bytes is not None:
+                return (prep.raw_bytes, prep.has_error, prep.sorry_count), "MISS"
+            return apply_line_offset(prep.clean_payload, header_line_count), "MISS"
 
         flight = self._inflight.get(key)
-        if (
-            flight is not None
-            and flight.generation == self._generation
-            and not flight.cancelled
-            and not flight.task.done()
-            and flight.active_waiters < self.max_waiters_per_key
-        ):
-            flight.register_waiter(now, timeout)
+        live = flight is not None and not flight.cancelled and not flight.task.done()
+        if live and flight is not None and flight.generation == self._generation and flight.active_waiters < self.max_waiters_per_key:
+            flight.active_waiters += 1
+            flight.total_waiters += 1
             self.stats.singleflight_coalesced += 1
-            cache_status = "COALESCE"
-        elif flight is None and len(self._inflight) >= self.max_inflight_keys:
+            status = "COALESCE"
+        elif (flight is None and len(self._inflight) >= self.max_inflight_keys) or (live and flight is not None and flight.active_waiters >= self.max_waiters_per_key):
             self.stats.ineligible += 1
-            eff_to = (
-                min(timeout, self.server_max_timeout)
-                if timeout is not None
-                else self.server_max_timeout
-            )
-            outcome = await asyncio.wait_for(compute_fn(), timeout=eff_to)
-            return apply_line_offset(outcome.payload, header_line_count), "BYPASS"
-        elif (
-            flight is not None
-            and not flight.cancelled
-            and not flight.task.done()
-            and flight.active_waiters >= self.max_waiters_per_key
-        ):
-            self.stats.ineligible += 1
-            eff_to = (
-                min(timeout, self.server_max_timeout)
-                if timeout is not None
-                else self.server_max_timeout
-            )
-            outcome = await asyncio.wait_for(compute_fn(), timeout=eff_to)
-            return apply_line_offset(outcome.payload, header_line_count), "BYPASS"
+            return apply_line_offset((await asyncio.wait_for(compute_fn(), timeout=eff_to)).payload, header_line_count), "BYPASS"
         else:
             self.stats.misses += 1
-            cache_status = "MISS"
-            flight_gen = self._generation
-            init_max_timeout = math.inf if timeout is None else timeout
-            init_deadline = math.inf if timeout is None else (now + timeout)
-            flight_holder: Optional[InflightFlight] = None
+            status, f_gen, holder = "MISS", self._generation, None
 
-            async def _runner() -> _PreparedFlightResult:
+            async def _runner() -> _PreparedResult:
                 try:
-                    res = await asyncio.wait_for(
-                        compute_fn(), timeout=self.server_max_timeout
-                    )
-                    if res.is_cacheable:
-                        clean = sanitize_cacheable_payload(res.payload)
-                        has_err, sorry_cnt = _summarize_lean_payload(clean)
-                        raw = _dumps_bytes(clean)
-                        if self.cache_enabled:
-                            if (
-                                flight_holder is not None
-                                and not flight_holder.cancelled
-                                and self._generation == flight_gen
-                                and self._inflight.get(key) is flight_holder
-                            ):
-                                self._put_lru_raw(
-                                    key, raw, has_error=has_err, sorry_count=sorry_cnt
-                                )
-                            else:
-                                self.stats.stale_gen_skipped += 1
-                        return _PreparedFlightResult(
-                            outcome=res,
-                            clean_payload=clean,
-                            raw_bytes=raw,
-                            has_error=has_err,
-                            sorry_count=sorry_cnt,
-                        )
-                    self.stats.uncacheable_errors += 1
-                    return _PreparedFlightResult(
-                        outcome=res,
-                        clean_payload=res.payload,
-                        raw_bytes=None,
-                        has_error=True,
-                        sorry_count=0,
-                    )
+                    res = await asyncio.wait_for(compute_fn(), timeout=self.server_max_timeout)
+                    ok = holder is not None and not holder.cancelled and self._generation == f_gen and self._inflight.get(key) is holder
+                    return self._prepare_and_store(key, res, ok)
                 finally:
-                    if (
-                        flight_holder is not None
-                        and self._inflight.get(key) is flight_holder
-                    ):
+                    if holder is not None and self._inflight.get(key) is holder:
                         del self._inflight[key]
 
             task = asyncio.create_task(_runner())
             task.add_done_callback(self._on_task_finalized)
-            flight = InflightFlight(
-                key=key,
-                generation=flight_gen,
-                task=task,
-                active_waiters=1,
-                max_waiter_timeout=init_max_timeout,
-                max_deadline=init_deadline,
-            )
-            flight_holder = flight
-            self._inflight[key] = flight
+            flight = holder = self._inflight[key] = InflightFlight(key, f_gen, task)
 
-        waiter_to = (
-            min(timeout, self.server_max_timeout)
-            if timeout is not None
-            else self.server_max_timeout
-        )
         try:
-            prep_res = await asyncio.wait_for(
-                asyncio.shield(flight.task), timeout=waiter_to
-            )
+            prep = await asyncio.wait_for(asyncio.shield(flight.task), timeout=eff_to)
         finally:
             flight.active_waiters -= 1
             if flight.active_waiters <= 0 and not flight.task.done():
@@ -524,37 +275,8 @@ class VerificationCacheSingleflight:
                 flight.task.cancel()
                 self.stats.singleflight_cancelled += 1
 
-        if (
-            return_raw_bytes
-            and header_line_count == 0
-            and prep_res.outcome.is_cacheable
-            and prep_res.raw_bytes is not None
-        ):
-            return (
-                (prep_res.raw_bytes, prep_res.has_error, prep_res.sorry_count),
-                cache_status,
-            )
-
-        if flight.total_waiters <= 1 and cache_status == "MISS":
-            return apply_line_offset(prep_res.clean_payload, header_line_count), cache_status
-
-        if prep_res.raw_bytes is not None:
-            fresh = _loads_bytes(prep_res.raw_bytes)
-        else:
-            fresh = _loads_bytes(_dumps_bytes(prep_res.clean_payload))
-        return apply_line_offset(fresh, header_line_count), cache_status
-
-
-_NON_DETERMINISTIC_HOST_IO_TOKENS = (
-    "IO.FS.",
-    "IO.Process.",
-    "IO.monoMsNow",
-    "IO.monoNanosNow",
-    "IO.rand",
-    "IO.getEnv",
-)
-
-
-def is_deterministic_for_cache(code: str) -> bool:
-    """Reject caching/coalescing for snippets that explicitly invoke host IO, clocks, or RNG."""
-    return not any(tok in code for tok in _NON_DETERMINISTIC_HOST_IO_TOKENS)
+        if return_raw_bytes and header_line_count == 0 and prep.outcome.is_cacheable and prep.raw_bytes is not None:
+            return (prep.raw_bytes, prep.has_error, prep.sorry_count), status
+        if flight.total_waiters <= 1 and status == "MISS":
+            return apply_line_offset(prep.clean_payload, header_line_count), status
+        return apply_line_offset(loads_bytes(prep.raw_bytes or dumps_bytes(prep.clean_payload)), header_line_count), status
