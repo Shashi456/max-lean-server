@@ -1,0 +1,117 @@
+"""Pydantic models for `/rl/register`, `/rl/check`, and `TargetRegistry`."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, model_validator
+
+RLOutcome = Literal[
+    "accepted",
+    "rejected",
+    "invalid_export",
+    "resource_limit",
+    "cancelled",
+    "infra_error",
+]
+
+DEFAULT_ALLOWED_AXIOMS: tuple[str, ...] = (
+    "propext",
+    "Quot.sound",
+    "Classical.choice",
+)
+
+
+class RLTargetSpecIn(BaseModel):
+    name: str
+    kind: str = "theorem"
+    allow_negation: bool = False
+
+
+class RLRegisterRequest(BaseModel):
+    problem_id: str = Field(..., min_length=1, max_length=256)
+    challenge_code: str | None = None
+    code: str | None = None
+    targets: list[RLTargetSpecIn] | None = None
+    target_name: str | None = None
+    target_kind: str = "theorem"
+    allow_negation: bool = False
+    locked_defs: list[str] | None = None
+    allowed_axioms: list[str] | None = None
+    base_imports: list[str] | None = None
+    options: dict[str, bool | int | str] | None = None
+    allow_opaque: bool = False
+    overwrite: bool = True
+    spec: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _validate_source(self) -> "RLRegisterRequest":
+        if self.challenge_code is None and self.code is not None:
+            self.challenge_code = self.code
+        if self.challenge_code is None and self.spec is None:
+            raise ValueError("Either challenge_code (or code) or spec must be provided")
+        return self
+
+
+class RLTargetSummary(BaseModel):
+    name: str
+    kind: str
+    level_params: list[str] = Field(default_factory=list)
+    allow_negation: bool = False
+
+
+class RLRegisterResponse(BaseModel):
+    problem_id: str
+    spec_digest: str
+    base_imports: list[str]
+    targets: list[RLTargetSummary]
+    locked_defs: list[str]
+    allowed_axioms: list[str]
+    allow_opaque: bool = False
+
+
+class RLCandidateIn(BaseModel):
+    id: str = Field(..., min_length=1, max_length=256)
+    code: str | None = None
+    raw_export: str | dict[str, Any] | None = None
+    simulate_tier1_pass: bool = False
+    options: dict[str, bool | int | str] | None = None
+
+    @model_validator(mode="after")
+    def _validate_payload(self) -> "RLCandidateIn":
+        if self.code is None and self.raw_export is None:
+            raise ValueError("Candidate must include either code or raw_export")
+        return self
+
+
+class RLCheckRequest(BaseModel):
+    problem_id: str = Field(..., min_length=1, max_length=256)
+    candidates: list[RLCandidateIn] = Field(..., min_length=1, max_length=512)
+    timeout: float = Field(default=30.0, gt=0.0, le=300.0)
+    tier2_timeout: float = Field(default=10.0, gt=0.0, le=120.0)
+    max_heartbeats: int = Field(default=400000, ge=0, le=10000000)
+    tier2_max_heartbeats: int = Field(default=400000, ge=0, le=10000000)
+    tier2_max_rec_depth: int = Field(default=2048, ge=64, le=16384)
+    include_messages: bool = True
+    bypass_cache: bool = False
+
+
+class RLCheckItemResult(BaseModel):
+    id: str
+    status: RLOutcome
+    verified: bool
+    reward: float
+    stage: Literal["broker", "tier1", "tier2"]
+    reasons: list[str] = Field(default_factory=list)
+    axioms: list[str] = Field(default_factory=list)
+    tier1_ms: float = 0.0
+    tier2_ms: float = 0.0
+    total_ms: float = 0.0
+    heartbeats: int | None = None
+    messages: list[dict[str, Any]] | None = None
+
+
+class RLCheckResponse(BaseModel):
+    problem_id: str
+    spec_digest: str
+    results: list[RLCheckItemResult]

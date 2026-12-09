@@ -20,10 +20,12 @@ from .db import db
 from .fast_json import HAS_ORJSON
 from .logger import setup_logging
 from .manager import Manager
+from .rl_workers import RLCheckerService
 from .routers.backward import router as backward_router
 from .routers.check import router as check_router
 from .routers.health import router as health_router
-from .settings import Settings
+from .routers.rl import router as rl_router
+from .settings import BASE_DIR, Settings
 from .telemetry import (
     AsyncJsonlTelemetrySink,
     RequestTraceRing,
@@ -200,6 +202,7 @@ def create_app(
     cfg: Settings,
     launch_spec_override: Any | None = None,
     zygote_spawner_override: Any | None = None,
+    rl_service_override: Any | None = None,
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
@@ -300,7 +303,28 @@ def create_app(
             telemetry_sink.start()
             logger.info("Async JSONL request telemetry sink enabled -> {}", telem_path)
 
+        rl_enabled_env = os.environ.get("LEAN_RL_ENABLED", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        rl_service: RLCheckerService | None
+        if rl_service_override is not None:
+            rl_service = rl_service_override
+        elif rl_enabled_env:
+            rl_service = RLCheckerService(
+                repo_root=BASE_DIR,
+                project_dir=cfg.project_dir,
+                lean_version=cfg.lean_version,
+                launch_spec=launch_spec,
+                mathlib_closure_modules=manager.mathlib_closure_modules,
+            )
+        else:
+            rl_service = None
+
         app.state.manager = manager
+        app.state.rl_service = rl_service
         app.state.cache = cache
         app.state.workspace_fingerprint = workspace_fp
         app.state.launch_spec = launch_spec
@@ -310,9 +334,14 @@ def create_app(
         app.state.telemetry_sink = telemetry_sink
         app.state.api_key = cfg.api_key
         await manager.initialize_repls()
+        if rl_service is not None and rl_service.enabled:
+            rl_service.mathlib_closure_modules = frozenset(manager.mathlib_closure_modules)
+            await rl_service.start()
 
         yield
 
+        if rl_service is not None:
+            await rl_service.close()
         if telemetry_sink is not None:
             await telemetry_sink.aclose()
         await manager.cleanup()
@@ -331,6 +360,7 @@ def create_app(
     )
 
     app.include_router(check_router, prefix="/api", tags=["check"])
+    app.include_router(rl_router, prefix="/rl", tags=["rl"])
     app.include_router(health_router, tags=["health"])
     app.include_router(backward_router, tags=["backward"])
     return app

@@ -1,0 +1,20 @@
+name = "lean_rl"
+defaultTargets = ["leancheck_tier1", "leancheck_tier2", "leancheck_register"]
+
+[[lean_lib]]
+name = "LeanRL"
+
+[[lean_exe]]
+name = "leancheck_tier1"
+root = "LeanRL.Tier1"
+supportInterpreter = true
+
+[[lean_exe]]
+name = "leancheck_tier2"
+root = "LeanRL.Tier2"
+supportInterpreter = false
+
+[[lean_exe]]
+name = "leancheck_register"
+root = "LeanRL.Register"
+supportInterpreter = true

@@ -127,6 +127,9 @@ async def get_health(request: Request) -> Response:
             "warm_headers": warm_headers,
         }
 
+    rl_service = getattr(request.app.state, "rl_service", None)
+    rl_snap = rl_service.stats_snapshot() if rl_service is not None else {"enabled": False}
+
     # Spread `**pins` first so live lifecycle fields (`status`, `state`) always take precedence.
     payload: dict[str, Any] = {
         **pins,
@@ -141,6 +144,7 @@ async def get_health(request: Request) -> Response:
         "warm_headers": warm_headers,
         "tier1_closure_modules_count": closure_cnt,
         "capacity": capacity,
+        "rl": rl_snap,
     }
     headers: dict[str, str] = {}
     if http_code == 503:
@@ -240,6 +244,28 @@ def _render_prometheus(snap: dict[str, Any], pins: dict[str, Any]) -> str:
         emit("kimina_telemetry_flushed_total", tsink.get("flushed", 0), mtype="counter")
         emit("kimina_telemetry_dropped_total", tsink.get("dropped", 0), mtype="counter")
 
+    rl = snap.get("rl")
+    if isinstance(rl, dict):
+        emit(
+            "tier1_accepted_tier2_rejected_total",
+            rl.get("tier1_accepted_tier2_rejected_total", 0),
+            "Reward-hacking alarm: Tier-1 passes rejected by Tier-2 kernel checker",
+            mtype="counter",
+        )
+        emit("kimina_rl_enabled", 1 if rl.get("enabled") else 0)
+        emit("kimina_rl_registered_targets", rl.get("registered_targets", 0))
+        emit("kimina_rl_tier1_ready", rl.get("tier1_ready", 0))
+        emit("kimina_rl_tier2_ready", rl.get("tier2_ready", 0))
+        emit("kimina_rl_tier1_fast_rejects_total", rl.get("tier1_fast_rejects_total", 0), mtype="counter")
+        emit("kimina_rl_tier2_checks_total", rl.get("tier2_checks_total", 0), mtype="counter")
+        emit("kimina_rl_protocol_violations_total", rl.get("protocol_violations_total", 0), mtype="counter")
+        outcomes = rl.get("outcomes") or {}
+        if outcomes:
+            lines.append("# HELP kimina_rl_checks_total RL verification outcomes by status")
+            lines.append("# TYPE kimina_rl_checks_total counter")
+            for st_key, st_val in outcomes.items():
+                lines.append(f'kimina_rl_checks_total{{status="{_prom_escape(str(st_key))}"}} {st_val}')
+
     return "\n".join(lines) + "\n"
 
 
@@ -253,6 +279,8 @@ async def get_metrics(request: Request, format: str | None = None) -> Response:
     pins: dict[str, Any] = getattr(request.app.state, "health_pins", {})
     telem_sink = getattr(request.app.state, "telemetry_sink", None)
     trace_ring = getattr(request.app.state, "trace_ring", None)
+    rl_service = getattr(request.app.state, "rl_service", None)
+    rl_snap = rl_service.stats_snapshot() if rl_service is not None else {"enabled": False}
 
     snapshot: dict[str, Any] = {
         "status": "ok" if manager is not None else "starting",
@@ -277,6 +305,8 @@ async def get_metrics(request: Request, format: str | None = None) -> Response:
         "pool": manager.stats_snapshot() if manager is not None else {},
         "cache": cache.get_stats() if cache is not None else {},
         "telemetry_sink": telem_sink.stats() if telem_sink is not None else {"enabled": False},
+        "rl": rl_snap,
+        "tier1_accepted_tier2_rejected_total": rl_snap.get("tier1_accepted_tier2_rejected_total", 0),
     }
 
     accept = request.headers.get("accept", "")

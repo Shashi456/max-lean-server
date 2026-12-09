@@ -1,0 +1,997 @@
+import Lean
+import Lean.Util.CollectLevelParams
+
+namespace LeanRL
+
+open Lean
+
+def protocolVersion : String := "lean_rl_delta/1"
+
+def maxExportBytes : Nat := 16 * 1024 * 1024
+def maxFrameBytes : Nat := maxExportBytes + 65536
+def maxExprNodes : Nat := 250000
+def maxDecls : Nat := 4096
+def maxDepth : Nat := 512
+def maxNameNodes : Nat := 250000
+def maxLevelNodes : Nat := 65536
+def maxJsonNesting : Nat := 64
+def maxNatLitDigits : Nat := 4096
+def maxStrLitBytes : Nat := 262144
+def maxNamePartBytes : Nat := 4096
+def maxLevelParams : Nat := 256
+def maxBVarIdx : Nat := 65536
+def maxCompareSteps : Nat := 500000
+
+structure ForbiddenAttr where
+  name : String
+  attr : String
+  deriving Inhabited, BEq
+
+structure TargetDeclSpec where
+  name : Name
+  kind : String
+  levelParams : List Name
+  type : Expr
+  allowNegation : Bool := false
+  deriving Inhabited
+
+structure RegisteredTarget where
+  problemId : String
+  specDigest : String
+  targets : Array TargetDeclSpec
+  lockedDefs : Array ConstantInfo
+  allowedAxioms : Array Name
+  allowOpaque : Bool := false
+  deriving Inhabited
+
+structure DecodedDelta where
+  decls : Array (Name × ConstantInfo)
+  forbiddenAttrs : Array ForbiddenAttr
+  exprCount : Nat
+  deriving Inhabited
+
+def defaultAllowedAxioms : Array Name :=
+  #[``propext, ``Quot.sound, ``Classical.choice]
+
+def precheckJsonBytes (bytes : ByteArray) (maxBytes : Nat := maxFrameBytes)
+    (maxNest : Nat := maxJsonNesting) : Except String Unit := do
+  if bytes.size > maxBytes then
+    throw "export_too_large"
+  let mut depth : Nat := 0
+  let mut inStr : Bool := false
+  let mut escaped : Bool := false
+  for i in [:bytes.size] do
+    let b := bytes.get! i
+    if inStr then
+      if escaped then
+        escaped := false
+      else if b == 92 then
+        escaped := true
+      else if b == 34 then
+        inStr := false
+    else
+      if b == 34 then
+        inStr := true
+      else if b == 123 || b == 91 then
+        depth := depth + 1
+        if depth > maxNest then
+          throw "json_nesting_too_deep"
+      else if b == 125 || b == 93 then
+        if depth == 0 then
+          throw "malformed_json_brackets"
+        depth := depth - 1
+  if inStr || depth != 0 then
+    throw "truncated_or_unbalanced_json"
+
+def precheckJsonLine (s : String) (maxBytes : Nat := maxFrameBytes)
+    (maxNest : Nat := maxJsonNesting) : Except String Unit :=
+  precheckJsonBytes s.toUTF8 maxBytes maxNest
+
+def extractRidBestEffort (s : String) : Option String := Id.run do
+  let bytes := s.toUTF8
+  let lim := Nat.min bytes.size 4096
+  let pat : ByteArray := "\"rid\"".toUTF8
+  if lim < pat.size + 4 then
+    return none
+  let mut i : Nat := 0
+  while i + pat.size < lim do
+    let mut matched := true
+    for j in [:pat.size] do
+      if bytes.get! (i + j) != pat.get! j then
+        matched := false
+        break
+    if matched then
+      let mut k := i + pat.size
+      while k < lim && (bytes.get! k == 32 || bytes.get! k == 9) do
+        k := k + 1
+      if k < lim && bytes.get! k == 58 then
+        k := k + 1
+        while k < lim && (bytes.get! k == 32 || bytes.get! k == 9) do
+          k := k + 1
+        if k < lim && bytes.get! k == 34 then
+          k := k + 1
+          let start := k
+          while k < lim && bytes.get! k != 34 && bytes.get! k != 92 && bytes.get! k >= 32 do
+            k := k + 1
+          if k < lim && bytes.get! k == 34 && k - start <= 128 then
+            return String.fromUTF8? (bytes.extract start k)
+    i := i + 1
+  return none
+
+def parseNameString (s : String) : Name :=
+  if s.isEmpty || s == "[anonymous]" then
+    .anonymous
+  else
+    s.splitOn "." |>.foldl (init := Name.anonymous) fun acc part =>
+      if part.isEmpty then acc else .str acc part
+
+def constKindTag : ConstantInfo → String
+  | .thmInfo _ => "thm"
+  | .defnInfo _ => "defn"
+  | .axiomInfo _ => "axiom"
+  | .opaqueInfo _ => "opaque"
+  | .quotInfo _ => "quot"
+  | .inductInfo _ => "induct"
+  | .ctorInfo _ => "ctor"
+  | .recInfo _ => "rec"
+
+def normalizeKindString (s : String) : Except String String :=
+  match s with
+  | "thm" | "theorem" => pure "thm"
+  | "defn" | "def" | "definition" => pure "defn"
+  | "axiom" => pure "axiom"
+  | "opaque" => pure "opaque"
+  | "induct" | "inductive" => pure "induct"
+  | "ctor" | "constructor" => pure "ctor"
+  | "rec" | "recursor" => pure "rec"
+  | "quot" => pure "quot"
+  | _ => throw s!"unknown_kind:{s}"
+
+def stripMData (e : Expr) : Expr :=
+  match e with
+  | .mdata _ inner => stripMData inner
+  | other => other
+
+def exprStructEq (a b : Expr) : Bool := Id.run do
+  let mut stack : Array (Expr × Expr) := #[(a, b)]
+  let mut visited : Std.HashSet (Expr × Expr) := {}
+  let mut steps : Nat := 0
+  while !stack.isEmpty do
+    steps := steps + 1
+    if steps > maxCompareSteps then
+      return false
+    let (e1Raw, e2Raw) := stack.back!
+    stack := stack.pop
+    let e1 := stripMData e1Raw
+    let e2 := stripMData e2Raw
+    if visited.contains (e1, e2) then
+      continue
+    visited := visited.insert (e1, e2)
+    match e1, e2 with
+    | .bvar i1, .bvar i2 =>
+      if i1 != i2 then return false
+    | .sort u1, .sort u2 =>
+      if u1 != u2 then return false
+    | .const n1 us1, .const n2 us2 =>
+      if n1 != n2 || us1 != us2 then return false
+    | .app f1 a1, .app f2 a2 =>
+      stack := stack.push (a1, a2)
+      stack := stack.push (f1, f2)
+    | .lam _ t1 b1 bi1, .lam _ t2 b2 bi2 =>
+      if bi1 != bi2 then return false
+      stack := stack.push (b1, b2)
+      stack := stack.push (t1, t2)
+    | .forallE _ t1 b1 bi1, .forallE _ t2 b2 bi2 =>
+      if bi1 != bi2 then return false
+      stack := stack.push (b1, b2)
+      stack := stack.push (t1, t2)
+    | .letE _ t1 v1 b1 nd1, .letE _ t2 v2 b2 nd2 =>
+      if nd1 != nd2 then return false
+      stack := stack.push (b1, b2)
+      stack := stack.push (v1, v2)
+      stack := stack.push (t1, t2)
+    | .lit l1, .lit l2 =>
+      if l1 != l2 then return false
+    | .proj s1 i1 x1, .proj s2 i2 x2 =>
+      if s1 != s2 || i1 != i2 then return false
+      stack := stack.push (x1, x2)
+    | _, _ =>
+      return false
+  return true
+
+def binderInfoToStr : BinderInfo → String
+  | .default => "d"
+  | .implicit => "i"
+  | .strictImplicit => "s"
+  | .instImplicit => "c"
+
+def strToBinderInfo : String → Except String BinderInfo
+  | "d" => pure .default
+  | "i" => pure .implicit
+  | "s" => pure .strictImplicit
+  | "c" => pure .instImplicit
+  | s => throw s!"invalid_binder_info:{s}"
+
+def hintsToJson : ReducibilityHints → Json
+  | .opaque => Json.str "o"
+  | .abbrev => Json.str "a"
+  | .regular h => Json.arr #[Json.str "r", Json.num h.toNat]
+
+def jsonToHints (j : Json) : Except String ReducibilityHints := do
+  match j with
+  | .str "o" => pure .opaque
+  | .str "a" => pure .abbrev
+  | .arr a =>
+    if a.size != 2 then throw "invalid_hints"
+    let tag ← a[0]!.getStr?
+    if tag != "r" then throw "invalid_hints_tag"
+    let h ← a[1]!.getNat?
+    if h > UInt32.size - 1 then throw "invalid_hints_height"
+    pure (.regular h.toUInt32)
+  | _ => throw "invalid_hints"
+
+def safetyToStr : DefinitionSafety → String
+  | .safe => "safe"
+  | .unsafe => "unsafe"
+  | .partial => "partial"
+
+def strToSafety : String → Except String DefinitionSafety
+  | "safe" => pure .safe
+  | "unsafe" => pure .unsafe
+  | "partial" => pure .partial
+  | s => throw s!"invalid_safety:{s}"
+
+def quotKindToStr : QuotKind → String
+  | .type => "type"
+  | .ctor => "ctor"
+  | .lift => "lift"
+  | .ind => "ind"
+
+def strToQuotKind : String → Except String QuotKind
+  | "type" => pure .type
+  | "ctor" => pure .ctor
+  | "lift" => pure .lift
+  | "ind" => pure .ind
+  | s => throw s!"invalid_quot_kind:{s}"
+
+structure DagBuilder where
+  names : Array Json := #[]
+  nameMap : Std.HashMap Name Nat := {}
+  nameDepths : Array Nat := #[]
+  levels : Array Json := #[]
+  levelMap : Std.HashMap Level Nat := {}
+  levelDepths : Array Nat := #[]
+  exprs : Array Json := #[]
+  exprMap : Std.HashMap Expr Nat := {}
+  exprDepths : Array Nat := #[]
+  deriving Inhabited
+
+abbrev EncodeM := StateT DagBuilder (Except String)
+
+partial def encodeName (n : Name) : EncodeM Nat := do
+  if let some idx := (← get).nameMap[n]? then
+    return idx
+  let (node, depth) ← match n with
+    | .anonymous => pure (Json.arr #[Json.str "a"], 1)
+    | .str p s =>
+      if s.utf8ByteSize > maxNamePartBytes then
+        throw "name_part_too_large"
+      let pi ← encodeName p
+      let d := (← get).nameDepths[pi]! + 1
+      if d > maxDepth then throw "name_depth_exceeded"
+      pure (Json.arr #[Json.str "s", Json.num pi, Json.str s], d)
+    | .num p k =>
+      let pi ← encodeName p
+      let d := (← get).nameDepths[pi]! + 1
+      if d > maxDepth then throw "name_depth_exceeded"
+      pure (Json.arr #[Json.str "n", Json.num pi, Json.num k], d)
+  let st ← get
+  if st.names.size >= maxNameNodes then
+    throw "max_name_nodes_exceeded"
+  let idx := st.names.size
+  set { st with
+    names := st.names.push node
+    nameMap := st.nameMap.insert n idx
+    nameDepths := st.nameDepths.push depth
+  }
+  return idx
+
+partial def encodeLevel (u : Level) : EncodeM Nat := do
+  if let some idx := (← get).levelMap[u]? then
+    return idx
+  let (node, depth) ← match u with
+    | .zero => pure (Json.arr #[Json.str "z"], 1)
+    | .succ v =>
+      let vi ← encodeLevel v
+      let d := (← get).levelDepths[vi]! + 1
+      if d > maxDepth then throw "level_depth_exceeded"
+      pure (Json.arr #[Json.str "s", Json.num vi], d)
+    | .max a b =>
+      let ai ← encodeLevel a
+      let bi ← encodeLevel b
+      let d := Nat.max (← get).levelDepths[ai]! (← get).levelDepths[bi]! + 1
+      if d > maxDepth then throw "level_depth_exceeded"
+      pure (Json.arr #[Json.str "m", Json.num ai, Json.num bi], d)
+    | .imax a b =>
+      let ai ← encodeLevel a
+      let bi ← encodeLevel b
+      let d := Nat.max (← get).levelDepths[ai]! (← get).levelDepths[bi]! + 1
+      if d > maxDepth then throw "level_depth_exceeded"
+      pure (Json.arr #[Json.str "im", Json.num ai, Json.num bi], d)
+    | .param n =>
+      let ni ← encodeName n
+      pure (Json.arr #[Json.str "p", Json.num ni], 1)
+    | .mvar _ =>
+      throw "level_mvar_forbidden"
+  let st ← get
+  if st.levels.size >= maxLevelNodes then
+    throw "max_level_nodes_exceeded"
+  let idx := st.levels.size
+  set { st with
+    levels := st.levels.push node
+    levelMap := st.levelMap.insert u idx
+    levelDepths := st.levelDepths.push depth
+  }
+  return idx
+
+partial def encodeExpr (eRaw : Expr) : EncodeM Nat := do
+  let e := stripMData eRaw
+  if let some idx := (← get).exprMap[e]? then
+    return idx
+  let (node, depth) ← match e with
+    | .bvar i =>
+      if i > maxBVarIdx then throw "bvar_index_too_large"
+      pure (Json.arr #[Json.str "bv", Json.num i], 1)
+    | .sort u =>
+      let ui ← encodeLevel u
+      pure (Json.arr #[Json.str "so", Json.num ui], 1)
+    | .const n us =>
+      if us.length > maxLevelParams then throw "too_many_level_args"
+      let ni ← encodeName n
+      let mut uis : Array Json := #[]
+      for u in us do
+        uis := uis.push (Json.num (← encodeLevel u))
+      pure (Json.arr #[Json.str "co", Json.num ni, Json.arr uis], 1)
+    | .app f a =>
+      let fi ← encodeExpr f
+      let ai ← encodeExpr a
+      let d := Nat.max (← get).exprDepths[fi]! (← get).exprDepths[ai]! + 1
+      if d > maxDepth then throw "expr_depth_exceeded"
+      pure (Json.arr #[Json.str "ap", Json.num fi, Json.num ai], d)
+    | .lam n t b bi =>
+      let ni ← encodeName n
+      let ti ← encodeExpr t
+      let biIdx ← encodeExpr b
+      let d := Nat.max (← get).exprDepths[ti]! (← get).exprDepths[biIdx]! + 1
+      if d > maxDepth then throw "expr_depth_exceeded"
+      pure (Json.arr #[Json.str "la", Json.num ni, Json.num ti, Json.num biIdx, Json.str (binderInfoToStr bi)], d)
+    | .forallE n t b bi =>
+      let ni ← encodeName n
+      let ti ← encodeExpr t
+      let biIdx ← encodeExpr b
+      let d := Nat.max (← get).exprDepths[ti]! (← get).exprDepths[biIdx]! + 1
+      if d > maxDepth then throw "expr_depth_exceeded"
+      pure (Json.arr #[Json.str "fa", Json.num ni, Json.num ti, Json.num biIdx, Json.str (binderInfoToStr bi)], d)
+    | .letE n t v b nd =>
+      let ni ← encodeName n
+      let ti ← encodeExpr t
+      let vi ← encodeExpr v
+      let biIdx ← encodeExpr b
+      let st ← get
+      let d := Nat.max (Nat.max st.exprDepths[ti]! st.exprDepths[vi]!) st.exprDepths[biIdx]! + 1
+      if d > maxDepth then throw "expr_depth_exceeded"
+      pure (Json.arr #[Json.str "le", Json.num ni, Json.num ti, Json.num vi, Json.num biIdx, Json.bool nd], d)
+    | .lit (.natVal n) =>
+      let s := toString n
+      if s.length > maxNatLitDigits then throw "nat_lit_too_large"
+      pure (Json.arr #[Json.str "ln", Json.str s], 1)
+    | .lit (.strVal s) =>
+      if s.utf8ByteSize > maxStrLitBytes then throw "str_lit_too_large"
+      pure (Json.arr #[Json.str "ls", Json.str s], 1)
+    | .proj s i x =>
+      let si ← encodeName s
+      let xi ← encodeExpr x
+      let d := (← get).exprDepths[xi]! + 1
+      if d > maxDepth then throw "expr_depth_exceeded"
+      pure (Json.arr #[Json.str "pr", Json.num si, Json.num i, Json.num xi], d)
+    | .mdata _ inner =>
+      let ii ← encodeExpr inner
+      pure (Json.arr #[Json.str "md", Json.num ii], (← get).exprDepths[ii]! + 1)
+    | .fvar _ => throw "fvar_forbidden"
+    | .mvar _ => throw "mvar_forbidden"
+  let st ← get
+  if st.exprs.size >= maxExprNodes then
+    throw "max_expr_nodes_exceeded"
+  let idx := st.exprs.size
+  set { st with
+    exprs := st.exprs.push node
+    exprMap := st.exprMap.insert e idx
+    exprDepths := st.exprDepths.push depth
+  }
+  return idx
+
+def encodeNameList (ns : List Name) : EncodeM Json := do
+  let mut arr : Array Json := #[]
+  for n in ns do
+    arr := arr.push (Json.num (← encodeName n))
+  return Json.arr arr
+
+def encodeConstantInfo (key : Name) (ci : ConstantInfo) : EncodeM Json := do
+  let keyIdx ← encodeName key
+  let nameIdx ← encodeName ci.name
+  let lpJson ← encodeNameList ci.levelParams
+  let tyIdx ← encodeExpr ci.type
+  let base : List (String × Json) := [
+    ("key", Json.num keyIdx),
+    ("name", Json.num nameIdx),
+    ("kind", Json.str (constKindTag ci)),
+    ("lparams", lpJson),
+    ("type", Json.num tyIdx)
+  ]
+  match ci with
+  | .thmInfo v =>
+    let valIdx ← encodeExpr v.value
+    let allJson ← encodeNameList v.all
+    return Json.mkObj (base ++ [("value", Json.num valIdx), ("all", allJson)])
+  | .defnInfo v =>
+    let valIdx ← encodeExpr v.value
+    let allJson ← encodeNameList v.all
+    return Json.mkObj (base ++ [
+      ("value", Json.num valIdx),
+      ("hints", hintsToJson v.hints),
+      ("safety", Json.str (safetyToStr v.safety)),
+      ("all", allJson)
+    ])
+  | .axiomInfo v =>
+    return Json.mkObj (base ++ [("is_unsafe", Json.bool v.isUnsafe)])
+  | .opaqueInfo v =>
+    let valIdx ← encodeExpr v.value
+    let allJson ← encodeNameList v.all
+    return Json.mkObj (base ++ [
+      ("value", Json.num valIdx),
+      ("is_unsafe", Json.bool v.isUnsafe),
+      ("all", allJson)
+    ])
+  | .quotInfo v =>
+    return Json.mkObj (base ++ [("qkind", Json.str (quotKindToStr v.kind))])
+  | .inductInfo v =>
+    let allJson ← encodeNameList v.all
+    let ctorsJson ← encodeNameList v.ctors
+    return Json.mkObj (base ++ [
+      ("num_params", Json.num v.numParams),
+      ("num_indices", Json.num v.numIndices),
+      ("all", allJson),
+      ("ctors", ctorsJson),
+      ("num_nested", Json.num v.numNested),
+      ("is_rec", Json.bool v.isRec),
+      ("is_unsafe", Json.bool v.isUnsafe),
+      ("is_reflexive", Json.bool v.isReflexive)
+    ])
+  | .ctorInfo v =>
+    let indIdx ← encodeName v.induct
+    return Json.mkObj (base ++ [
+      ("induct", Json.num indIdx),
+      ("cidx", Json.num v.cidx),
+      ("num_params", Json.num v.numParams),
+      ("num_fields", Json.num v.numFields),
+      ("is_unsafe", Json.bool v.isUnsafe)
+    ])
+  | .recInfo v =>
+    let allJson ← encodeNameList v.all
+    let mut rulesArr : Array Json := #[]
+    for r in v.rules do
+      let cIdx ← encodeName r.ctor
+      let rhsIdx ← encodeExpr r.rhs
+      rulesArr := rulesArr.push (Json.mkObj [
+        ("ctor", Json.num cIdx),
+        ("nfields", Json.num r.nfields),
+        ("rhs", Json.num rhsIdx)
+      ])
+    return Json.mkObj (base ++ [
+      ("all", allJson),
+      ("num_params", Json.num v.numParams),
+      ("num_indices", Json.num v.numIndices),
+      ("num_motives", Json.num v.numMotives),
+      ("num_minors", Json.num v.numMinors),
+      ("rules", Json.arr rulesArr),
+      ("k", Json.bool v.k),
+      ("is_unsafe", Json.bool v.isUnsafe)
+    ])
+
+def encodeDeltaExport (decls : Array (Name × ConstantInfo)) (forbiddenAttrs : Array ForbiddenAttr) :
+    Except String (Json × Nat) := do
+  if decls.size > maxDecls then
+    throw "max_decls_exceeded"
+  let (declJsons, st) ← (do
+    let mut out : Array Json := #[]
+    for (k, ci) in decls do
+      out := out.push (← encodeConstantInfo k ci)
+    return out
+  ).run {}
+  let attrJsons := forbiddenAttrs.map fun a =>
+    Json.mkObj [("name", Json.str a.name), ("attr", Json.str a.attr)]
+  let obj := Json.mkObj [
+    ("protocol", Json.str protocolVersion),
+    ("names", Json.arr st.names),
+    ("levels", Json.arr st.levels),
+    ("exprs", Json.arr st.exprs),
+    ("decls", Json.arr declJsons),
+    ("forbidden_attrs", Json.arr attrJsons)
+  ]
+  return (obj, st.exprs.size)
+
+def encodeTargetSpec (spec : RegisteredTarget) : Except String Json := do
+  let ((targetsJson, lockedJson), st) ← (do
+    let mut ts : Array Json := #[]
+    for t in spec.targets do
+      let ni ← encodeName t.name
+      let lps ← encodeNameList t.levelParams
+      let ti ← encodeExpr t.type
+      ts := ts.push (Json.mkObj [
+        ("name", Json.num ni),
+        ("kind", Json.str t.kind),
+        ("lparams", lps),
+        ("type", Json.num ti),
+        ("allow_negation", Json.bool t.allowNegation)
+      ])
+    let mut lds : Array Json := #[]
+    for ld in spec.lockedDefs do
+      lds := lds.push (← encodeConstantInfo ld.name ld)
+    return (ts, lds)
+  ).run {}
+  return Json.mkObj [
+    ("protocol", Json.str protocolVersion),
+    ("problem_id", Json.str spec.problemId),
+    ("spec_digest", Json.str spec.specDigest),
+    ("names", Json.arr st.names),
+    ("levels", Json.arr st.levels),
+    ("exprs", Json.arr st.exprs),
+    ("targets", Json.arr targetsJson),
+    ("locked_defs", Json.arr lockedJson),
+    ("allowed_axioms", Json.arr (spec.allowedAxioms.map (Json.str ·.toString))),
+    ("allow_opaque", Json.bool spec.allowOpaque)
+  ]
+
+private def parseNatStrict (s : String) : Except String Nat := do
+  if s.isEmpty || s.length > maxNatLitDigits then
+    throw "invalid_nat_literal"
+  let mut acc : Nat := 0
+  for c in s.toList do
+    if '0' ≤ c && c ≤ '9' then
+      acc := acc * 10 + (c.toNat - '0'.toNat)
+    else
+      throw "invalid_nat_literal_char"
+  return acc
+
+private def getField (j : Json) (k : String) : Except String Json :=
+  match j.getObjVal? k with
+  | .ok v => pure v
+  | .error _ => throw s!"missing_field:{k}"
+
+private def getNatField (j : Json) (k : String) : Except String Nat := do
+  let v ← getField j k
+  v.getNat?.mapError fun _ => s!"invalid_nat_field:{k}"
+
+private def getStrField (j : Json) (k : String) : Except String String := do
+  let v ← getField j k
+  v.getStr?.mapError fun _ => s!"invalid_str_field:{k}"
+
+private def getBoolField (j : Json) (k : String) : Except String Bool := do
+  let v ← getField j k
+  v.getBool?.mapError fun _ => s!"invalid_bool_field:{k}"
+
+private def getArrField (j : Json) (k : String) : Except String (Array Json) := do
+  let v ← getField j k
+  v.getArr?.mapError fun _ => s!"invalid_arr_field:{k}"
+
+structure DecodedTables where
+  names : Array Name
+  levels : Array Level
+  exprs : Array Expr
+
+private def decodeTables (j : Json) : Except String DecodedTables := do
+  let namesArr ← getArrField j "names"
+  if namesArr.size > maxNameNodes then throw "max_name_nodes_exceeded"
+  let mut names : Array Name := Array.mkEmpty namesArr.size
+  let mut nameDepths : Array Nat := Array.mkEmpty namesArr.size
+  for i in [:namesArr.size] do
+    let row ← namesArr[i]!.getArr?.mapError fun _ => "invalid_name_row"
+    if row.isEmpty then throw "empty_name_row"
+    let tag ← row[0]!.getStr?.mapError fun _ => "invalid_name_tag"
+    match tag with
+    | "a" =>
+      if row.size != 1 then throw "invalid_name_anon"
+      names := names.push .anonymous
+      nameDepths := nameDepths.push 1
+    | "s" =>
+      if row.size != 3 then throw "invalid_name_str"
+      let pi ← row[1]!.getNat?.mapError fun _ => "invalid_name_parent"
+      if pi >= i then throw "cyclic_or_oob_name_ref"
+      let part ← row[2]!.getStr?.mapError fun _ => "invalid_name_part"
+      if part.utf8ByteSize > maxNamePartBytes then throw "name_part_too_large"
+      let d := nameDepths[pi]! + 1
+      if d > maxDepth then throw "name_depth_exceeded"
+      names := names.push (.str names[pi]! part)
+      nameDepths := nameDepths.push d
+    | "n" =>
+      if row.size != 3 then throw "invalid_name_num"
+      let pi ← row[1]!.getNat?.mapError fun _ => "invalid_name_parent"
+      if pi >= i then throw "cyclic_or_oob_name_ref"
+      let num ← row[2]!.getNat?.mapError fun _ => "invalid_name_num_val"
+      let d := nameDepths[pi]! + 1
+      if d > maxDepth then throw "name_depth_exceeded"
+      names := names.push (.num names[pi]! num)
+      nameDepths := nameDepths.push d
+    | _ => throw s!"unknown_name_tag:{tag}"
+
+  let levelsArr ← getArrField j "levels"
+  if levelsArr.size > maxLevelNodes then throw "max_level_nodes_exceeded"
+  let mut levels : Array Level := Array.mkEmpty levelsArr.size
+  let mut levelDepths : Array Nat := Array.mkEmpty levelsArr.size
+  for i in [:levelsArr.size] do
+    let row ← levelsArr[i]!.getArr?.mapError fun _ => "invalid_level_row"
+    if row.isEmpty then throw "empty_level_row"
+    let tag ← row[0]!.getStr?.mapError fun _ => "invalid_level_tag"
+    match tag with
+    | "z" =>
+      if row.size != 1 then throw "invalid_level_zero"
+      levels := levels.push .zero
+      levelDepths := levelDepths.push 1
+    | "s" =>
+      if row.size != 2 then throw "invalid_level_succ"
+      let ui ← row[1]!.getNat?.mapError fun _ => "invalid_level_ref"
+      if ui >= i then throw "cyclic_or_oob_level_ref"
+      let d := levelDepths[ui]! + 1
+      if d > maxDepth then throw "level_depth_exceeded"
+      levels := levels.push (.succ levels[ui]!)
+      levelDepths := levelDepths.push d
+    | "m" =>
+      if row.size != 3 then throw "invalid_level_max"
+      let ai ← row[1]!.getNat?.mapError fun _ => "invalid_level_ref"
+      let bi ← row[2]!.getNat?.mapError fun _ => "invalid_level_ref"
+      if ai >= i || bi >= i then throw "cyclic_or_oob_level_ref"
+      let d := Nat.max levelDepths[ai]! levelDepths[bi]! + 1
+      if d > maxDepth then throw "level_depth_exceeded"
+      levels := levels.push (.max levels[ai]! levels[bi]!)
+      levelDepths := levelDepths.push d
+    | "im" =>
+      if row.size != 3 then throw "invalid_level_imax"
+      let ai ← row[1]!.getNat?.mapError fun _ => "invalid_level_ref"
+      let bi ← row[2]!.getNat?.mapError fun _ => "invalid_level_ref"
+      if ai >= i || bi >= i then throw "cyclic_or_oob_level_ref"
+      let d := Nat.max levelDepths[ai]! levelDepths[bi]! + 1
+      if d > maxDepth then throw "level_depth_exceeded"
+      levels := levels.push (.imax levels[ai]! levels[bi]!)
+      levelDepths := levelDepths.push d
+    | "p" =>
+      if row.size != 2 then throw "invalid_level_param"
+      let ni ← row[1]!.getNat?.mapError fun _ => "invalid_name_ref"
+      if ni >= names.size then throw "oob_name_ref"
+      levels := levels.push (.param names[ni]!)
+      levelDepths := levelDepths.push 1
+    | _ => throw s!"unknown_level_tag:{tag}"
+
+  let exprsArr ← getArrField j "exprs"
+  if exprsArr.size > maxExprNodes then throw "max_expr_nodes_exceeded"
+  let mut exprs : Array Expr := Array.mkEmpty exprsArr.size
+  let mut exprDepths : Array Nat := Array.mkEmpty exprsArr.size
+  for i in [:exprsArr.size] do
+    let row ← exprsArr[i]!.getArr?.mapError fun _ => "invalid_expr_row"
+    if row.isEmpty then throw "empty_expr_row"
+    let tag ← row[0]!.getStr?.mapError fun _ => "invalid_expr_tag"
+    match tag with
+    | "bv" =>
+      if row.size != 2 then throw "invalid_expr_bvar"
+      let idx ← row[1]!.getNat?.mapError fun _ => "invalid_bvar_idx"
+      if idx > maxBVarIdx then throw "bvar_index_too_large"
+      exprs := exprs.push (.bvar idx)
+      exprDepths := exprDepths.push 1
+    | "so" =>
+      if row.size != 2 then throw "invalid_expr_sort"
+      let ui ← row[1]!.getNat?.mapError fun _ => "invalid_level_ref"
+      if ui >= levels.size then throw "oob_level_ref"
+      exprs := exprs.push (.sort levels[ui]!)
+      exprDepths := exprDepths.push 1
+    | "co" =>
+      if row.size != 3 then throw "invalid_expr_const"
+      let ni ← row[1]!.getNat?.mapError fun _ => "invalid_name_ref"
+      if ni >= names.size then throw "oob_name_ref"
+      let lvlsRaw ← row[2]!.getArr?.mapError fun _ => "invalid_const_levels"
+      if lvlsRaw.size > maxLevelParams then throw "too_many_level_args"
+      let mut lvls : List Level := []
+      for lj in lvlsRaw do
+        let li ← lj.getNat?.mapError fun _ => "invalid_level_ref"
+        if li >= levels.size then throw "oob_level_ref"
+        lvls := levels[li]! :: lvls
+      exprs := exprs.push (.const names[ni]! lvls.reverse)
+      exprDepths := exprDepths.push 1
+    | "ap" =>
+      if row.size != 3 then throw "invalid_expr_app"
+      let fi ← row[1]!.getNat?.mapError fun _ => "invalid_expr_ref"
+      let ai ← row[2]!.getNat?.mapError fun _ => "invalid_expr_ref"
+      if fi >= i || ai >= i then throw "cyclic_or_oob_expr_ref"
+      let d := Nat.max exprDepths[fi]! exprDepths[ai]! + 1
+      if d > maxDepth then throw "expr_depth_exceeded"
+      exprs := exprs.push (.app exprs[fi]! exprs[ai]!)
+      exprDepths := exprDepths.push d
+    | "la" | "fa" =>
+      if row.size != 5 then throw "invalid_expr_binder"
+      let ni ← row[1]!.getNat?.mapError fun _ => "invalid_name_ref"
+      let ti ← row[2]!.getNat?.mapError fun _ => "invalid_expr_ref"
+      let biIdx ← row[3]!.getNat?.mapError fun _ => "invalid_expr_ref"
+      let biStr ← row[4]!.getStr?.mapError fun _ => "invalid_binder_info"
+      let bi ← strToBinderInfo biStr
+      if ni >= names.size then throw "oob_name_ref"
+      if ti >= i || biIdx >= i then throw "cyclic_or_oob_expr_ref"
+      let d := Nat.max exprDepths[ti]! exprDepths[biIdx]! + 1
+      if d > maxDepth then throw "expr_depth_exceeded"
+      let e := if tag == "la" then
+        Expr.lam names[ni]! exprs[ti]! exprs[biIdx]! bi
+      else
+        Expr.forallE names[ni]! exprs[ti]! exprs[biIdx]! bi
+      exprs := exprs.push e
+      exprDepths := exprDepths.push d
+    | "le" =>
+      if row.size != 6 then throw "invalid_expr_let"
+      let ni ← row[1]!.getNat?.mapError fun _ => "invalid_name_ref"
+      let ti ← row[2]!.getNat?.mapError fun _ => "invalid_expr_ref"
+      let vi ← row[3]!.getNat?.mapError fun _ => "invalid_expr_ref"
+      let biIdx ← row[4]!.getNat?.mapError fun _ => "invalid_expr_ref"
+      let nd ← row[5]!.getBool?.mapError fun _ => "invalid_let_nondep"
+      if ni >= names.size then throw "oob_name_ref"
+      if ti >= i || vi >= i || biIdx >= i then throw "cyclic_or_oob_expr_ref"
+      let d := Nat.max (Nat.max exprDepths[ti]! exprDepths[vi]!) exprDepths[biIdx]! + 1
+      if d > maxDepth then throw "expr_depth_exceeded"
+      exprs := exprs.push (.letE names[ni]! exprs[ti]! exprs[vi]! exprs[biIdx]! nd)
+      exprDepths := exprDepths.push d
+    | "ln" =>
+      if row.size != 2 then throw "invalid_expr_nat_lit"
+      let s ← row[1]!.getStr?.mapError fun _ => "invalid_nat_lit_str"
+      let n ← parseNatStrict s
+      exprs := exprs.push (.lit (.natVal n))
+      exprDepths := exprDepths.push 1
+    | "ls" =>
+      if row.size != 2 then throw "invalid_expr_str_lit"
+      let s ← row[1]!.getStr?.mapError fun _ => "invalid_str_lit"
+      if s.utf8ByteSize > maxStrLitBytes then throw "str_lit_too_large"
+      exprs := exprs.push (.lit (.strVal s))
+      exprDepths := exprDepths.push 1
+    | "pr" =>
+      if row.size != 4 then throw "invalid_expr_proj"
+      let si ← row[1]!.getNat?.mapError fun _ => "invalid_name_ref"
+      let fieldIdx ← row[2]!.getNat?.mapError fun _ => "invalid_proj_idx"
+      let xi ← row[3]!.getNat?.mapError fun _ => "invalid_expr_ref"
+      if si >= names.size then throw "oob_name_ref"
+      if xi >= i then throw "cyclic_or_oob_expr_ref"
+      let d := exprDepths[xi]! + 1
+      if d > maxDepth then throw "expr_depth_exceeded"
+      exprs := exprs.push (.proj names[si]! fieldIdx exprs[xi]!)
+      exprDepths := exprDepths.push d
+    | "md" =>
+      if row.size != 2 then throw "invalid_expr_mdata"
+      let ii ← row[1]!.getNat?.mapError fun _ => "invalid_expr_ref"
+      if ii >= i then throw "cyclic_or_oob_expr_ref"
+      let d := exprDepths[ii]! + 1
+      if d > maxDepth then throw "expr_depth_exceeded"
+      exprs := exprs.push exprs[ii]!
+      exprDepths := exprDepths.push d
+    | _ => throw s!"unknown_expr_tag:{tag}"
+
+  return { names, levels, exprs }
+
+private def decodeNameIdx (t : DecodedTables) (idx : Nat) : Except String Name :=
+  if h : idx < t.names.size then pure t.names[idx] else throw "oob_name_ref"
+
+private def decodeExprIdx (t : DecodedTables) (idx : Nat) : Except String Expr :=
+  if h : idx < t.exprs.size then pure t.exprs[idx] else throw "oob_expr_ref"
+
+private def decodeNameList (t : DecodedTables) (arr : Array Json) (maxLen : Nat := maxDecls) :
+    Except String (List Name) := do
+  if arr.size > maxLen then throw "name_list_too_large"
+  let mut out : List Name := []
+  for el in arr do
+    let ni ← el.getNat?.mapError fun _ => "invalid_name_ref"
+    out := (← decodeNameIdx t ni) :: out
+  return out.reverse
+
+private def validateClosedExpr (e : Expr) (allowedLParams : Std.HashSet Name) : Except String Unit := do
+  if e.hasFVar then throw "expr_has_fvar"
+  if e.hasMVar then throw "expr_has_mvar"
+  if e.looseBVarRange != 0 then throw "expr_has_loose_bvar"
+  let lpState := collectLevelParams {} e
+  for p in lpState.params do
+    if !allowedLParams.contains p then
+      throw s!"undeclared_level_param:{p}"
+
+private def decodeConstantInfo (t : DecodedTables) (dj : Json) : Except String (Name × ConstantInfo) := do
+  let key ← decodeNameIdx t (← getNatField dj "key")
+  let name ← decodeNameIdx t (← getNatField dj "name")
+  if key != name then throw "decl_key_name_mismatch"
+  if name.isAnonymous then throw "anonymous_decl_name"
+  let kind ← getStrField dj "kind"
+  let lpRaw ← getArrField dj "lparams"
+  let lparams ← decodeNameList t lpRaw maxLevelParams
+  let mut lpSet : Std.HashSet Name := {}
+  for lp in lparams do
+    if lp.isAnonymous then throw "anonymous_level_param"
+    if lpSet.contains lp then throw s!"duplicate_level_param:{lp}"
+    lpSet := lpSet.insert lp
+  let ty ← decodeExprIdx t (← getNatField dj "type")
+  validateClosedExpr ty lpSet
+  let cval : ConstantVal := { name, levelParams := lparams, type := ty }
+  let ci ← match kind with
+    | "thm" =>
+      let val ← decodeExprIdx t (← getNatField dj "value")
+      validateClosedExpr val lpSet
+      let all ← decodeNameList t (← getArrField dj "all")
+      pure <| ConstantInfo.thmInfo { cval with value := val, all }
+    | "defn" =>
+      let val ← decodeExprIdx t (← getNatField dj "value")
+      validateClosedExpr val lpSet
+      let hints ← jsonToHints (← getField dj "hints")
+      let safety ← strToSafety (← getStrField dj "safety")
+      let all ← decodeNameList t (← getArrField dj "all")
+      pure <| ConstantInfo.defnInfo { cval with value := val, hints, safety, all }
+    | "axiom" =>
+      let isUnsafe ← getBoolField dj "is_unsafe"
+      pure <| ConstantInfo.axiomInfo { cval with isUnsafe }
+    | "opaque" =>
+      let val ← decodeExprIdx t (← getNatField dj "value")
+      validateClosedExpr val lpSet
+      let isUnsafe ← getBoolField dj "is_unsafe"
+      let all ← decodeNameList t (← getArrField dj "all")
+      pure <| ConstantInfo.opaqueInfo { cval with value := val, isUnsafe, all }
+    | "quot" =>
+      let qk ← strToQuotKind (← getStrField dj "qkind")
+      pure <| ConstantInfo.quotInfo { cval with kind := qk }
+    | "induct" =>
+      let numParams ← getNatField dj "num_params"
+      let numIndices ← getNatField dj "num_indices"
+      let all ← decodeNameList t (← getArrField dj "all")
+      let ctors ← decodeNameList t (← getArrField dj "ctors")
+      let numNested ← getNatField dj "num_nested"
+      let isRec ← getBoolField dj "is_rec"
+      let isUnsafe ← getBoolField dj "is_unsafe"
+      let isReflexive ← getBoolField dj "is_reflexive"
+      pure <| ConstantInfo.inductInfo {
+        cval with numParams, numIndices, all, ctors, numNested, isRec, isUnsafe, isReflexive
+      }
+    | "ctor" =>
+      let induct ← decodeNameIdx t (← getNatField dj "induct")
+      let cidx ← getNatField dj "cidx"
+      let numParams ← getNatField dj "num_params"
+      let numFields ← getNatField dj "num_fields"
+      let isUnsafe ← getBoolField dj "is_unsafe"
+      pure <| ConstantInfo.ctorInfo { cval with induct, cidx, numParams, numFields, isUnsafe }
+    | "rec" =>
+      let all ← decodeNameList t (← getArrField dj "all")
+      let numParams ← getNatField dj "num_params"
+      let numIndices ← getNatField dj "num_indices"
+      let numMotives ← getNatField dj "num_motives"
+      let numMinors ← getNatField dj "num_minors"
+      let rulesRaw ← getArrField dj "rules"
+      if rulesRaw.size > maxDecls then throw "too_many_rec_rules"
+      let mut rules : List RecursorRule := []
+      for rj in rulesRaw do
+        let ctor ← decodeNameIdx t (← getNatField rj "ctor")
+        let nfields ← getNatField rj "nfields"
+        let rhs ← decodeExprIdx t (← getNatField rj "rhs")
+        validateClosedExpr rhs lpSet
+        rules := { ctor, nfields, rhs } :: rules
+      let k ← getBoolField dj "k"
+      let isUnsafe ← getBoolField dj "is_unsafe"
+      pure <| ConstantInfo.recInfo {
+        toConstantVal := cval
+        all, numParams, numIndices, numMotives, numMinors
+        rules := rules.reverse, k, isUnsafe
+      }
+    | _ => throw s!"unknown_decl_kind:{kind}"
+  return (key, ci)
+
+def decodeDeltaExport (j : Json) : Except String DecodedDelta := do
+  let proto ← getStrField j "protocol"
+  if proto != protocolVersion then
+    throw s!"unsupported_protocol:{proto}"
+  let tables ← decodeTables j
+  let declsRaw ← getArrField j "decls"
+  if declsRaw.size > maxDecls then
+    throw "max_decls_exceeded"
+  let mut decls : Array (Name × ConstantInfo) := Array.mkEmpty declsRaw.size
+  for dj in declsRaw do
+    decls := decls.push (← decodeConstantInfo tables dj)
+  let mut forbiddenAttrs : Array ForbiddenAttr := #[]
+  match j.getObjVal? "forbidden_attrs" with
+  | .ok (.arr arr) =>
+    if arr.size > maxDecls then throw "too_many_forbidden_attrs"
+    for aj in arr do
+      let n ← getStrField aj "name"
+      let a ← getStrField aj "attr"
+      forbiddenAttrs := forbiddenAttrs.push { name := n, attr := a }
+  | .ok .null | .error _ => pure ()
+  | .ok _ => throw "invalid_forbidden_attrs"
+  return { decls, forbiddenAttrs, exprCount := tables.exprs.size }
+
+def decodeTargetSpec (j : Json) : Except String RegisteredTarget := do
+  let proto ← getStrField j "protocol"
+  if proto != protocolVersion then
+    throw s!"unsupported_protocol:{proto}"
+  let problemId ← getStrField j "problem_id"
+  if problemId.isEmpty then throw "empty_problem_id"
+  let specDigest ← match j.getObjVal? "spec_digest" with
+    | .ok (.str s) => pure s
+    | _ => pure ""
+  let tables ← decodeTables j
+  let targetsRaw ← getArrField j "targets"
+  if targetsRaw.isEmpty then throw "empty_targets"
+  if targetsRaw.size > 256 then throw "too_many_targets"
+  let mut targets : Array TargetDeclSpec := Array.mkEmpty targetsRaw.size
+  for tj in targetsRaw do
+    let name ← decodeNameIdx tables (← getNatField tj "name")
+    if name.isAnonymous then throw "anonymous_target_name"
+    let kind ← normalizeKindString (← getStrField tj "kind")
+    let lparams ← decodeNameList tables (← getArrField tj "lparams") maxLevelParams
+    let mut lpSet : Std.HashSet Name := {}
+    for lp in lparams do
+      if lpSet.contains lp then throw s!"duplicate_level_param:{lp}"
+      lpSet := lpSet.insert lp
+    let ty ← decodeExprIdx tables (← getNatField tj "type")
+    validateClosedExpr ty lpSet
+    let allowNeg ← match tj.getObjVal? "allow_negation" with
+      | .ok (.bool b) => pure b
+      | _ => pure false
+    targets := targets.push { name, kind, levelParams := lparams, type := ty, allowNegation := allowNeg }
+
+  let mut lockedDefs : Array ConstantInfo := #[]
+  match j.getObjVal? "locked_defs" with
+  | .ok (.arr arr) =>
+    if arr.size > maxDecls then throw "too_many_locked_defs"
+    for lj in arr do
+      let (_, ci) ← decodeConstantInfo tables lj
+      lockedDefs := lockedDefs.push ci
+  | .ok .null | .error _ => pure ()
+  | .ok _ => throw "invalid_locked_defs"
+
+  let allowedAxioms ← match j.getObjVal? "allowed_axioms" with
+    | .ok (.arr arr) =>
+      if arr.size > 64 then throw "too_many_allowed_axioms"
+      let mut out : Array Name := Array.mkEmpty arr.size
+      for aj in arr do
+        let s ← aj.getStr?.mapError fun _ => "invalid_allowed_axiom"
+        out := out.push (parseNameString s)
+      pure out
+    | .ok .null | .error _ => pure defaultAllowedAxioms
+    | .ok _ => throw "invalid_allowed_axioms"
+
+  let allowOpaque ← match j.getObjVal? "allow_opaque" with
+    | .ok (.bool b) => pure b
+    | _ => pure false
+
+  return { problemId, specDigest, targets, lockedDefs, allowedAxioms, allowOpaque }
+
+def parseImportsCsv (csv : String) : Array Import :=
+  let parts := csv.splitOn "," |>.map (fun s => s.trimAscii.toString) |>.filter (!·.isEmpty)
+  let mods := if parts.isEmpty then ["Init"] else parts
+  mods.toArray.map fun m => { module := parseNameString m }
+
+def getFlagValue (args : List String) (flag : String) : Option String :=
+  match args with
+  | [] => none
+  | a :: b :: rest => if a == flag then some b else getFlagValue (b :: rest) flag
+  | [_] => none
+
+def applyOptionsJson (baseOpts : Options) (optsJson? : Option Json) : Options :=
+  match optsJson? with
+  | some (.obj kvs) =>
+    kvs.foldl (init := baseOpts) fun opts k v =>
+      let nm := parseNameString k
+      match v with
+      | .bool b => opts.setBool nm b
+      | .num n =>
+        if n.exponent == 0 && n.mantissa >= 0 then
+          opts.set nm n.mantissa.toNat
+        else opts
+      | .str s => opts.set nm s
+      | _ => opts
+  | _ => baseOpts
+
+end LeanRL
