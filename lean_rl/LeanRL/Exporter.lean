@@ -109,16 +109,25 @@ def extractDeltaConstants (baseKEnv candKEnv : Kernel.Environment) : Array (Name
           if dv.safety == .safe then
             safeUnsafeRecs := safeUnsafeRecs.insert n
 
-  let mut referencedByNonShim : Std.HashSet Name := {}
-  for (n, ci) in rawMap.toList do
+  let mut keepSet : Std.HashSet Name := {}
+  let mut work : Array Name := #[]
+  for (n, _) in rawMap.toList do
     if !safeUnsafeRecs.contains n then
+      keepSet := keepSet.insert n
+      work := work.push n
+
+  while !work.isEmpty do
+    let c := work.back!
+    work := work.pop
+    if let some ci := rawMap[c]? then
       for used in collectConstantUsedNames ci do
-        referencedByNonShim := referencedByNonShim.insert used
+        if !keepSet.contains used && rawMap.contains used then
+          keepSet := keepSet.insert used
+          work := work.push used
 
   let mut kept : Array (Name × ConstantInfo) := #[]
   for (n, ci) in rawMap.toList do
-    let dropShim := safeUnsafeRecs.contains n && !referencedByNonShim.contains n
-    if !dropShim then
+    if keepSet.contains n then
       kept := kept.push (n, ci)
 
   return kept.qsort fun a b => Name.quickLt a.1 b.1

@@ -944,21 +944,28 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 finally:
                     app.state.rl_admin_key = None
 
-                # 10. DELETE propagates unregister_target to live Tier-2 daemon (P1-6)
-                t2_w = await svc._acquire_tier2(timeout=5.0)
-                try:
-                    p_before = await t2_w.request({"op": "ping"}, timeout=5.0, expected_op="ping")
-                finally:
-                    await svc._t2_idle.put(t2_w)
-                self.assertGreaterEqual(p_before["registered_targets"], 1)
+                # 10. DELETE propagates unregister_target to live Tier-2 daemons (P1-6)
+                async def _total_t2_registered() -> int:
+                    ws = []
+                    total = 0
+                    for _ in range(svc._t2_idle.qsize()):
+                        w = svc._t2_idle.get_nowait()
+                        ws.append(w)
+                    try:
+                        for w in ws:
+                            pong = await w.request({"op": "ping"}, timeout=5.0, expected_op="ping")
+                            total += int(pong["registered_targets"])
+                    finally:
+                        for w in ws:
+                            await svc._t2_idle.put(w)
+                    return total
+
+                before_cnt = await _total_t2_registered()
+                self.assertGreaterEqual(before_cnt, 1)
                 r_del_g = await client.delete("/rl/targets/p_gen")
                 self.assertEqual(r_del_g.status_code, 200)
-                t2_w2 = await svc._acquire_tier2(timeout=5.0)
-                try:
-                    p_after = await t2_w2.request({"op": "ping"}, timeout=5.0, expected_op="ping")
-                finally:
-                    await svc._t2_idle.put(t2_w2)
-                self.assertLess(p_after["registered_targets"], p_before["registered_targets"])
+                after_cnt = await _total_t2_registered()
+                self.assertLess(after_cnt, before_cnt)
 
                 # 11. Prometheus & JSON expose tier2_respawns_total (Opus H3)
                 r_mj = await client.get("/metrics")
@@ -1033,6 +1040,379 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(by_id["heavy_2_queued"]["stage"], "broker", by_id["heavy_2_queued"])
         finally:
             os.environ.pop("LEAN_RL_QUEUE_TIMEOUT_S", None)
+
+    async def test_round3_closure_cancellation_completeness_and_protocol(self) -> None:
+        import asyncio
+
+        app = self._make_app()
+        async with app.router.lifespan_context(app):
+            svc: RLCheckerService = app.state.rl_service
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                # 1. Precompiled spec missing closure dependency -> 422 (P0-1 / RL-14i)
+                r_uncon = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_unconstrained_spec",
+                        "spec": {
+                            "protocol": "lean_rl_delta/1",
+                            "problem_id": "p_unconstrained_spec",
+                            "names": [["a"], ["s", 0, "goal_u"], ["s", 0, "GateProp"]],
+                            "levels": [],
+                            "exprs": [["co", 2, []]],
+                            "targets": [
+                                {"name": 1, "kind": "thm", "lparams": [], "type": 0, "allow_negation": False}
+                            ],
+                            "locked_defs": [],
+                            "allowed_axioms": ["propext"],
+                        },
+                    },
+                )
+                self.assertEqual(r_uncon.status_code, 422, r_uncon.text)
+                self.assertIn("unconstrained_spec_dependency", r_uncon.text)
+
+                # 2. String allow_opaque ("false") -> 422 (P0-1 / Astra P0-3)
+                r_str_ao = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_str_ao",
+                        "spec": {
+                            "protocol": "lean_rl_delta/1",
+                            "problem_id": "p_str_ao",
+                            "names": [["a"], ["s", 0, "goal_ao"], ["s", 0, "True"]],
+                            "levels": [],
+                            "exprs": [["co", 2, []]],
+                            "targets": [
+                                {"name": 1, "kind": "thm", "lparams": [], "type": 0, "allow_negation": False}
+                            ],
+                            "locked_defs": [],
+                            "allowed_axioms": [],
+                            "allow_opaque": "false",
+                        },
+                    },
+                )
+                self.assertEqual(r_str_ao.status_code, 422, r_str_ao.text)
+
+                # 3. Empty allowed_axioms=[] preserved (not replaced by defaults) (Astra P2)
+                r_empty_ax = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_empty_ax",
+                        "spec": {
+                            "protocol": "lean_rl_delta/1",
+                            "problem_id": "p_empty_ax",
+                            "names": [["a"], ["s", 0, "goal_e"], ["s", 0, "True"]],
+                            "levels": [],
+                            "exprs": [["co", 2, []]],
+                            "targets": [
+                                {"name": 1, "kind": "thm", "lparams": [], "type": 0, "allow_negation": False}
+                            ],
+                            "locked_defs": [],
+                            "allowed_axioms": [],
+                            "allow_opaque": False,
+                        },
+                    },
+                )
+                self.assertEqual(r_empty_ax.status_code, 200, r_empty_ax.text)
+                self.assertEqual(r_empty_ax.json()["allowed_axioms"], [])
+
+                # 4. Precompiled spec with open_holes rejected when allow_def_holes=False (Fable P1-3)
+                r_hole_src = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_hole_src",
+                        "challenge_code": (
+                            "def h0 : Nat := sorry\n"
+                            "def w0 : Nat := h0\n"
+                            "theorem t_h0 : w0 = 1 := by sorry\n"
+                        ),
+                        "target_name": "t_h0",
+                        "allow_def_holes": True,
+                    },
+                )
+                self.assertEqual(r_hole_src.status_code, 200, r_hole_src.text)
+                hole_spec = svc.registry.get("p_hole_src").spec_json  # type: ignore[union-attr]
+                r_hole_pre_deny = await client.post(
+                    "/rl/register",
+                    json={"problem_id": "p_hole_copy_deny", "spec": hole_spec, "allow_def_holes": False},
+                )
+                self.assertEqual(r_hole_pre_deny.status_code, 422, r_hole_pre_deny.text)
+
+                # 5. Explicit target/lock overlap & unsolvable preamble axiom/opaque & allow_negation+holes -> 422
+                r_overlap = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_overlap",
+                        "challenge_code": "def answer : Nat := 7\n",
+                        "targets": [{"name": "answer", "kind": "def"}],
+                        "locked_defs": ["answer"],
+                    },
+                )
+                self.assertEqual(r_overlap.status_code, 422, r_overlap.text)
+                self.assertIn("locked_def_overlaps_target", r_overlap.text)
+
+                r_ax_pre = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_ax_pre",
+                        "challenge_code": "axiom preA : Prop\ntheorem t_preA : preA := by sorry\n",
+                        "target_name": "t_preA",
+                    },
+                )
+                self.assertEqual(r_ax_pre.status_code, 422, r_ax_pre.text)
+
+                r_op_deny = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_op_deny",
+                        "challenge_code": "opaque opS : Nat := 0\ntheorem t_opS : opS = 0 := by sorry\n",
+                        "target_name": "t_opS",
+                    },
+                )
+                self.assertEqual(r_op_deny.status_code, 422, r_op_deny.text)
+
+                r_op_ok = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_op_ok",
+                        "challenge_code": "opaque opS : Nat := 0\ntheorem t_opS : opS = opS := by sorry\n",
+                        "target_name": "t_opS",
+                        "allow_opaque": True,
+                    },
+                )
+                self.assertEqual(r_op_ok.status_code, 200, r_op_ok.text)
+                r_op_chk = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_op_ok",
+                        "candidates": [
+                            {
+                                "id": "op_honest",
+                                "code": "opaque opS : Nat := 0\ntheorem t_opS : opS = opS := rfl\n",
+                            },
+                            {
+                                "id": "op_tamper",
+                                "code": "def opS : Nat := 0\ntheorem t_opS : opS = opS := rfl\n",
+                            },
+                        ],
+                    },
+                )
+                op_res = {x["id"]: x for x in r_op_chk.json()["results"]}
+                self.assertEqual(op_res["op_honest"]["status"], "accepted", op_res["op_honest"])
+                self.assertEqual(op_res["op_tamper"]["status"], "rejected", op_res["op_tamper"])
+
+                r_neg_hole = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_neg_hole",
+                        "challenge_code": "def hw : Bool := sorry\ntheorem t_hw : hw = true := by sorry\n",
+                        "target_name": "t_hw",
+                        "allow_negation": True,
+                        "allow_def_holes": True,
+                    },
+                )
+                self.assertEqual(r_neg_hole.status_code, 422, r_neg_hole.text)
+
+                # 6. Lossless «#a.b» & structured array target name (P1-2)
+                r_hash = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_hash_arr",
+                        "challenge_code": "theorem «#a.b» : 1 + 1 = 2 := by sorry\n",
+                        "targets": [{"name": ["#a.b"], "kind": "thm"}],
+                    },
+                )
+                self.assertEqual(r_hash.status_code, 200, r_hash.text)
+                self.assertEqual(r_hash.json()["targets"][0]["name"], "«#a.b»")
+                self.assertEqual(r_hash.json()["targets"][0]["name_parts"], ["#a.b"])
+                r_hash_chk = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_hash_arr",
+                        "candidates": [{"id": "h_ok", "code": "theorem «#a.b» : 1 + 1 = 2 := rfl\n"}],
+                    },
+                )
+                self.assertEqual(r_hash_chk.json()["results"][0]["status"], "accepted")
+
+                # 7. Opus #182 Note #1 completeness: @[simp] def match, struct default fields, deriving Repr/BEq/Hashable
+                r_opus = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_opus_comp",
+                        "challenge_code": (
+                            "@[simp] def bump : Nat → Nat | 0 => 1 | n + 1 => n + 2\n"
+                            "structure Box where\n"
+                            "  val : Nat := 0\n"
+                            "deriving Repr, BEq, Hashable\n"
+                            "theorem box_ok (b : Box) : (b == b) = true ∧ bump 0 = 1 := by sorry\n"
+                        ),
+                        "target_name": "box_ok",
+                    },
+                )
+                self.assertEqual(r_opus.status_code, 200, r_opus.text)
+                r_opus_chk = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_opus_comp",
+                        "candidates": [
+                            {
+                                "id": "opus_ok",
+                                "code": (
+                                    "def bump : Nat → Nat | 0 => 1 | n + 1 => n + 2\n"
+                                    "structure Box where\n"
+                                    "  val : Nat := 0\n"
+                                    "deriving Repr, BEq, Hashable\n"
+                                    "theorem box_ok (b : Box) : (b == b) = true ∧ bump 0 = 1 := by\n"
+                                    "  cases b with | mk v => exact ⟨by simp [BEq.beq, instBEqBox.beq], rfl⟩\n"
+                                ),
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(r_opus_chk.json()["results"][0]["status"], "accepted", r_opus_chk.text)
+
+                # 8. Dual-payload XOR (code + raw_export) -> 422 (Astra P0-7)
+                r_xor = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_empty_ax",
+                        "candidates": [
+                            {"id": "both", "code": "theorem goal_e : True := trivial\n", "raw_export": {}}
+                        ],
+                    },
+                )
+                self.assertEqual(r_xor.status_code, 422, r_xor.text)
+
+                # 9. Reverse inductive delta check: Flag without Flag.rec -> invalid_export (Astra P0-5)
+                r_norec = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_empty_ax",
+                        "candidates": [
+                            {
+                                "id": "flag_missing_rec",
+                                "raw_export": {
+                                    "protocol": "lean_rl_delta/1",
+                                    "names": [
+                                        ["a"],
+                                        ["s", 0, "Flag"],
+                                        ["s", 1, "on"],
+                                        ["s", 0, "goal_e"],
+                                        ["s", 0, "True"],
+                                        ["s", 4, "intro"],
+                                    ],
+                                    "levels": [["z"], ["s", 0]],
+                                    "exprs": [
+                                        ["so", 1],
+                                        ["co", 1, []],
+                                        ["co", 4, []],
+                                        ["co", 5, []],
+                                    ],
+                                    "decls": [
+                                        {
+                                            "key": 1,
+                                            "name": 1,
+                                            "kind": "induct",
+                                            "lparams": [],
+                                            "type": 0,
+                                            "num_params": 0,
+                                            "num_indices": 0,
+                                            "all": [1],
+                                            "ctors": [2],
+                                            "num_nested": 0,
+                                            "is_rec": False,
+                                            "is_unsafe": False,
+                                            "is_reflexive": False,
+                                        },
+                                        {
+                                            "key": 2,
+                                            "name": 2,
+                                            "kind": "ctor",
+                                            "lparams": [],
+                                            "type": 1,
+                                            "induct": 1,
+                                            "cidx": 0,
+                                            "num_params": 0,
+                                            "num_fields": 0,
+                                            "is_unsafe": False,
+                                        },
+                                        {
+                                            "key": 3,
+                                            "name": 3,
+                                            "kind": "thm",
+                                            "lparams": [],
+                                            "type": 2,
+                                            "value": 3,
+                                            "all": [3],
+                                        },
+                                    ],
+                                },
+                            }
+                        ],
+                    },
+                )
+                nr = r_norec.json()["results"][0]
+                self.assertEqual(nr["status"], "invalid_export", nr)
+                self.assertIn("missing_delta_recursor:Flag.rec", nr["reasons"][0], nr)
+
+                # 10. Multi-worker idempotent re-register after overwrite (no spurious 409) (P0-2)
+                r_mw1 = await client.post(
+                    "/rl/register",
+                    json={"problem_id": "p_mw", "challenge_code": "theorem tmw : 0 = 1 := by sorry\n"},
+                )
+                self.assertEqual(r_mw1.status_code, 200)
+                # Populate both Tier-2 workers with spec A
+                await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_mw",
+                        "candidates": [
+                            {"id": "a1", "code": "theorem tmw : True := trivial\n"},
+                            {"id": "a2", "code": "theorem tmw : True := trivial\n"},
+                        ],
+                    },
+                )
+                r_mw2 = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_mw",
+                        "challenge_code": "theorem tmw : True := by sorry\n",
+                        "overwrite": True,
+                    },
+                )
+                self.assertEqual(r_mw2.status_code, 200)
+                # Idempotent re-register with overwrite=False must succeed across all workers
+                for _ in range(4):
+                    r_mw_idem = await client.post(
+                        "/rl/register",
+                        json={"problem_id": "p_mw", "challenge_code": "theorem tmw : True := by sorry\n"},
+                    )
+                    self.assertEqual(r_mw_idem.status_code, 200, r_mw_idem.text)
+
+                # 11. Cancellation during delete_problem must NOT strand Tier-2 pool (P0-2 / Astra P0-6)
+                orig_flush = svc._flush_worker_unregisters
+
+                async def _cancel_once(w: Any, timeout: float) -> None:
+                    raise asyncio.CancelledError()
+
+                svc._flush_worker_unregisters = _cancel_once  # type: ignore[method-assign]
+                try:
+                    with self.assertRaises(asyncio.CancelledError):
+                        await svc.delete_problem("p_mw")
+                finally:
+                    svc._flush_worker_unregisters = orig_flush  # type: ignore[method-assign]
+
+                # Untouched idle worker remains immediately borrowable and pool is completely healthy!
+                w_after = await svc._acquire_tier2(timeout=5.0)
+                await svc._t2_idle.put(w_after)
+                r_alive = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_empty_ax",
+                        "candidates": [{"id": "alive", "code": "theorem goal_e : True := trivial\n"}],
+                    },
+                )
+                self.assertEqual(r_alive.json()["results"][0]["status"], "accepted", r_alive.text)
 
 
 if __name__ == "__main__":

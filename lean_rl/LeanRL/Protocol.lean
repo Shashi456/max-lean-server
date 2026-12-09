@@ -8,7 +8,7 @@ open Lean
 def protocolVersion : String := "lean_rl_delta/1"
 
 def maxExportBytes : Nat := 16 * 1024 * 1024
-def maxFrameBytes : Nat := maxExportBytes + 131072
+def maxFrameBytes : Nat := maxExportBytes + 1048576
 def maxExprNodes : Nat := 250000
 def maxDecls : Nat := 4096
 def maxDepth : Nat := 512
@@ -150,6 +150,50 @@ private def parseDigitsNat? (s : String) : Option Nat := Id.run do
       return none
   return some acc
 
+private def parseNatStrict (s : String) : Except String Nat := do
+  if s.isEmpty || s.length > maxNatLitDigits then
+    throw "invalid_nat_literal"
+  let mut acc : Nat := 0
+  for c in s.toList do
+    if '0' ≤ c && c ≤ '9' then
+      acc := acc * 10 + (c.toNat - '0'.toNat)
+    else
+      throw "invalid_nat_literal_char"
+  return acc
+
+private def namePartsList : Name → List (Sum String Nat)
+  | .anonymous => []
+  | .str p s => namePartsList p ++ [.inl s]
+  | .num p n => namePartsList p ++ [.inr n]
+
+private def segNeedsGuillemets (s : String) : Bool :=
+  s.isEmpty || (parseDigitsNat? s).isSome ||
+  s.toList.any fun c => c == '.' || c == '«' || c == '»' || c == '#' || c.isWhitespace
+
+def formatNameStrict (n : Name) : String :=
+  if n.isAnonymous then "[anonymous]"
+  else
+    let parts := (namePartsList n).map fun
+      | .inr k => toString k
+      | .inl s => if segNeedsGuillemets s then s!"«{s}»" else s
+    String.intercalate "." parts
+
+def isSimpleRoundTripName (n : Name) : Bool :=
+  (namePartsList n).all fun
+    | .inl s => !s.toList.contains '»'
+    | .inr k => (toString k).length ≤ 20
+
+def nameToJsonParts (n : Name) : Json :=
+  Json.arr <| (namePartsList n).toArray.map fun
+    | .inl s => Json.str s
+    | .inr k =>
+      if k < 9007199254740992 then Json.num k
+      else Json.mkObj [("num", Json.str (toString k))]
+
+def nameToLosslessJson (n : Name) : Json :=
+  if isSimpleRoundTripName n then Json.str (formatNameStrict n)
+  else nameToJsonParts n
+
 def parseNameStringStrict (s : String) : Except String Name := do
   if s.isEmpty || s == "[anonymous]" then
     return .anonymous
@@ -231,6 +275,10 @@ def parseNameJson (j : Json) : Except String Name :=
           acc := .num acc n.mantissa.toNat
         else
           throw "invalid_name_num_component"
+      | .obj _ =>
+        match el.getObjValAs? String "num" with
+        | .ok ds => acc := .num acc (← parseNatStrict ds)
+        | .error _ => throw "invalid_name_component"
       | _ => throw "invalid_name_component"
     return acc
   | _ => throw "invalid_name_json"
@@ -676,21 +724,10 @@ def encodeTargetSpec (spec : RegisteredTarget) : Except String Json := do
     ("targets", Json.arr targetsJson),
     ("locked_defs", Json.arr lockedJson),
     ("open_holes", Json.arr holesJson),
-    ("allowed_axioms", Json.arr (spec.allowedAxioms.map (Json.str ·.toString))),
+    ("allowed_axioms", Json.arr (spec.allowedAxioms.map nameToLosslessJson)),
     ("allow_opaque", Json.bool spec.allowOpaque),
     ("has_def_holes", Json.bool (spec.hasDefHoles || !spec.openHoles.isEmpty))
   ]
-
-private def parseNatStrict (s : String) : Except String Nat := do
-  if s.isEmpty || s.length > maxNatLitDigits then
-    throw "invalid_nat_literal"
-  let mut acc : Nat := 0
-  for c in s.toList do
-    if '0' ≤ c && c ≤ '9' then
-      acc := acc * 10 + (c.toNat - '0'.toNat)
-    else
-      throw "invalid_nat_literal_char"
-  return acc
 
 private def getField (j : Json) (k : String) : Except String Json :=
   match j.getObjVal? k with
@@ -1098,8 +1135,8 @@ def decodeTargetSpec (j : Json) : Except String RegisteredTarget := do
       if arr.size > 64 then throw "too_many_allowed_axioms"
       let mut out : Array Name := Array.mkEmpty arr.size
       for aj in arr do
-        let s ← aj.getStr?.mapError fun _ => "invalid_allowed_axiom"
-        let nm ← parseNameStringStrict s
+        let nm ← parseNameJson aj
+        if nm.isAnonymous then throw "anonymous_allowed_axiom"
         if isNeverAllowedAxiom nm then
           throw s!"forbidden_allowed_axiom:{nm}"
         out := out.push nm
@@ -1109,11 +1146,20 @@ def decodeTargetSpec (j : Json) : Except String RegisteredTarget := do
 
   let allowOpaque ← match j.getObjVal? "allow_opaque" with
     | .ok (.bool b) => pure b
-    | _ => pure false
+    | .ok .null | .error _ => pure false
+    | .ok _ => throw "invalid_allow_opaque"
 
-  let hasDefHoles := !openHoles.isEmpty || match j.getObjVal? "has_def_holes" with
-    | .ok (.bool b) => b
-    | _ => false
+  let hasDefHoles ← match j.getObjVal? "has_def_holes" with
+    | .ok (.bool b) =>
+      if b && openHoles.isEmpty then throw "inconsistent_has_def_holes"
+      pure (!openHoles.isEmpty)
+    | .ok .null | .error _ => pure (!openHoles.isEmpty)
+    | .ok _ => throw "invalid_has_def_holes"
+
+  if !openHoles.isEmpty then
+    for t in targets do
+      if t.allowNegation then
+        throw s!"allow_negation_forbidden_with_open_holes:{t.name}"
 
   return { problemId, specDigest, targets, lockedDefs, openHoles, allowedAxioms, allowOpaque, hasDefHoles }
 

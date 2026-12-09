@@ -27,8 +27,8 @@ class RegisteredProblem:
     registered_at: float = field(default_factory=time.time)
 
     @property
-    def target_names(self) -> list[str]:
-        return [str(t["name"]) for t in self.targets]
+    def target_names(self) -> list[Any]:
+        return [t.get("name_parts") or str(t["name"]) for t in self.targets]
 
     def to_summary(self) -> dict[str, Any]:
         return {
@@ -49,6 +49,15 @@ def compute_spec_digest(
     base_imports: list[str] | tuple[str, ...],
     spec_json: dict[str, Any],
 ) -> str:
+    raw_allow_opaque = spec_json.get("allow_opaque")
+    if raw_allow_opaque is not None and not isinstance(raw_allow_opaque, bool):
+        raise ValueError("invalid_allow_opaque")
+    raw_has_holes = spec_json.get("has_def_holes")
+    if raw_has_holes is not None and not isinstance(raw_has_holes, bool):
+        raise ValueError("invalid_has_def_holes")
+    open_holes = spec_json.get("open_holes") or []
+    if raw_has_holes is True and not open_holes:
+        raise ValueError("inconsistent_has_def_holes")
     canonical = {
         "protocol": str(spec_json.get("protocol", "")),
         "base_imports": list(base_imports),
@@ -57,9 +66,10 @@ def compute_spec_digest(
         "exprs": spec_json.get("exprs", []),
         "targets": spec_json.get("targets", []),
         "locked_defs": spec_json.get("locked_defs", []),
-        "open_holes": spec_json.get("open_holes", []),
+        "open_holes": open_holes,
+        "has_def_holes": bool(open_holes),
         "allowed_axioms": spec_json.get("allowed_axioms", list(DEFAULT_ALLOWED_AXIOMS)),
-        "allow_opaque": bool(spec_json.get("allow_opaque", False)),
+        "allow_opaque": bool(raw_allow_opaque) if raw_allow_opaque is not None else False,
     }
     raw = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return "b2b128:" + hashlib.blake2b(raw, digest_size=16).hexdigest()
@@ -71,7 +81,11 @@ class TargetRegistry:
 
     def put(self, problem: RegisteredProblem, *, overwrite: bool = False) -> RegisteredProblem:
         existing = self._items.get(problem.problem_id)
-        if existing is not None and not overwrite and existing.spec_digest != problem.spec_digest:
+        if (
+            existing is not None
+            and not overwrite
+            and (existing.spec_digest != problem.spec_digest or existing.options != problem.options)
+        ):
             raise KeyError(f"Problem already registered with different spec: {problem.problem_id}")
         self._items[problem.problem_id] = problem
         return problem

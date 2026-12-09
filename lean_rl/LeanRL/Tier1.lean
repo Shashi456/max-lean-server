@@ -34,27 +34,29 @@ private def severityToStr : MessageSeverity → String
 
 private def truncateUtf8 (s : String) (maxBytes : Nat) : String :=
   if s.utf8ByteSize ≤ maxBytes then s
+  else if maxBytes < 3 then ""
   else
+    let lim := maxBytes - 3
     let rec go (cs : List Char) (acc : String) (used : Nat) : String :=
       match cs with
       | [] => acc
       | c :: rest =>
         let sz := c.utf8Size
-        if used + sz > maxBytes then acc ++ "…"
+        if used + sz > lim then acc ++ "…"
         else go rest (acc.push c) (used + sz)
     go s.toList "" 0
 
-private def messageToJson (m : Message) : IO Json := do
-  let rawData ← m.data.toString
-  let data := truncateUtf8 rawData maxMessageDataBytes
-  let mut fields : List (String × Json) := [
+private def messageToJson (m : Message) (rendered : String) : Json :=
+  let data := truncateUtf8 rendered maxMessageDataBytes
+  let baseFields : List (String × Json) := [
     ("severity", Json.str (severityToStr m.severity)),
     ("pos", Json.mkObj [("line", Json.num m.pos.line), ("column", Json.num m.pos.column)]),
     ("data", Json.str data)
   ]
-  if let some ep := m.endPos then
-    fields := fields ++ [("endPos", Json.mkObj [("line", Json.num ep.line), ("column", Json.num ep.column)])]
-  return Json.mkObj fields
+  let fields := match m.endPos with
+    | some ep => baseFields ++ [("endPos", Json.mkObj [("line", Json.num ep.line), ("column", Json.num ep.column)])]
+    | none => baseFields
+  Json.mkObj fields
 
 private def hasSubstr (haystack needle : String) : Bool :=
   (haystack.splitOn needle).length > 1
@@ -176,7 +178,7 @@ private def runElabExport (baseEnv : Environment) (j : Json) (rid? : Option Stri
       if m.severity == .warning && hasSubstr txt "uses 'sorry'" then
         hasSorryWarning := true
       if msgJsons.size < maxMessagesPerReply then
-        msgJsons := msgJsons.push (← messageToJson m)
+        msgJsons := msgJsons.push (messageToJson m txt)
 
     let baseKEnv := baseEnv.checked.get
     let candKEnv := finalCmdState.env.checked.get

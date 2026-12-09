@@ -21,6 +21,37 @@ private def isDirectSorryHole (ci : ConstantInfo) : Bool :=
   | .defnInfo dv => dv.safety == .safe && dv.value.getUsedConstantsAsSet.contains ``sorryAx
   | _ => false
 
+private def hasAncestorIn (n : Name) (roots : Std.HashSet Name) : Bool :=
+  match n with
+  | .anonymous => false
+  | .str p _ | .num p _ =>
+    if roots.contains p then true
+    else hasAncestorIn p roots
+
+private def isAuxHelperName (n : Name) : Bool :=
+  if n.isInternalDetail || n == `_example then true
+  else
+    match n with
+    | .str _ s =>
+      s == "_example" || s.startsWith "_aux" || s.startsWith "match_" ||
+      s.startsWith "eq_" || s.startsWith "_sunfold" || s.startsWith "_proof_" ||
+      s.startsWith "_default" || s == "below" || s == "brecOn" || s == "binductionOn" ||
+      s == "noConfusion" || s == "noConfusionType" || s == "ctorIdx" || s == "ctorElim" ||
+      s == "ctorElimType" || s == "casesOn" || s == "recOn" || s == "sizeOf_spec"
+    | _ => false
+
+private def validateLockedDeltaDecl (allowOpaque : Bool) (c : Name) (ci : ConstantInfo) : Except String Unit := do
+  if ci.isUnsafe then throw s!"locked_decl_unsafe:{c}"
+  if ci.isPartial then throw s!"locked_decl_partial:{c}"
+  match ci with
+  | .axiomInfo _ => throw s!"locked_decl_axiom_forbidden:{c}"
+  | .quotInfo _ => throw s!"locked_decl_quot_forbidden:{c}"
+  | .opaqueInfo _ =>
+    if !allowOpaque then throw s!"locked_decl_opaque_forbidden:{c}"
+  | _ => pure ()
+  if (collectConstantUsedNames ci).contains ``sorryAx then
+    throw s!"locked_decl_uses_sorry:{c}"
+
 private def parseRequestedTargets (j : Json) : Except String (Array (Name × String × Bool)) := do
   match j.getObjVal? "targets" with
   | .error _ | .ok .null => return #[]
@@ -128,11 +159,16 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
     | some (.axiomInfo _) => pure ()
     | _ => return mkErr s!"unknown_allowed_axiom:{ax}" rid?
 
+  let mut thmNames : Std.HashSet Name := {}
+  for (n, ci) in deltaArr do
+    if let .thmInfo _ := ci then
+      thmNames := thmNames.insert n
+
   let mut targetSpecs : Array TargetDeclSpec := #[]
   let mut targetNameSet : Std.HashSet Name := {}
   if reqTargets.isEmpty then
     for (n, ci) in deltaArr do
-      if !n.isInternalDetail then
+      if !isAuxHelperName n && !hasAncestorIn n thmNames then
         if let .thmInfo tv := ci then
           targetSpecs := targetSpecs.push {
             name := n, kind := "thm", levelParams := tv.levelParams, type := tv.type, allowNegation := false
@@ -146,6 +182,8 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
         | return mkErr s!"target_not_found_in_challenge:{tn}" rid?
       if constKindTag ci != kind then
         return mkErr s!"target_kind_mismatch:{tn}:expected={kind}:got={constKindTag ci}" rid?
+      if kind == "defn" && isDirectSorryHole ci && !allowDefHoles then
+        return mkErr s!"def_holes_not_allowed:{tn}" rid?
       targetSpecs := targetSpecs.push {
         name := tn, kind, levelParams := ci.levelParams, type := ci.type, allowNegation := allowNeg
       }
@@ -162,6 +200,15 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
         let prev := recsByInduct[indName]?.getD #[]
         recsByInduct := recsByInduct.insert indName (prev.push n)
 
+  let mut topHoleRoots : Std.HashSet Name := {}
+  for (n, ci) in deltaArr do
+    if !targetNameSet.contains n && !isAuxHelperName n && !hasAncestorIn n targetNameSet && isDirectSorryHole ci then
+      topHoleRoots := topHoleRoots.insert n
+
+  let mut excludedRoots : Std.HashSet Name := targetNameSet
+  for h in topHoleRoots.toList do
+    excludedRoots := excludedRoots.insert h
+
   let mut worklist : Array Name := #[]
   for t in targetSpecs do
     for dep in t.type.getUsedConstants do
@@ -170,12 +217,17 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
   match reqLocked? with
   | some names =>
     for ln in names do
+      if targetNameSet.contains ln then
+        return mkErr s!"locked_def_overlaps_target:{ln}" rid?
       if (deltaMap[ln]?).isNone && (baseKEnv.find? ln).isNone then
         return mkErr s!"locked_def_not_found:{ln}" rid?
       worklist := worklist.push ln
   | none =>
+    for h in topHoleRoots.toList do
+      worklist := worklist.push h
     for (n, _) in deltaArr do
-      if !targetNameSet.contains n then
+      if !targetNameSet.contains n && !topHoleRoots.contains n
+          && !isAuxHelperName n && !hasAncestorIn n excludedRoots then
         worklist := worklist.push n
 
   let mut visited : Std.HashSet Name := {}
@@ -203,6 +255,8 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
           if !visited.contains dep then
             worklist := worklist.push dep
       else
+        if let .error err := validateLockedDeltaDecl allowOpaque c ci then
+          return mkErr err rid?
         lockedDefs := lockedDefs.push ci
         for dep in collectConstantUsedNames ci do
           if !visited.contains dep then
@@ -215,10 +269,14 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
           for rn in recsByInduct[c]?.getD #[] do
             if !visited.contains rn then worklist := worklist.push rn
     else if let some baseCi := baseKEnv.find? c then
-      -- Base constants are immutable in baseKEnv; lock only if explicitly requested.
       if let some reqNames := reqLocked? then
         if reqNames.contains c then
           lockedDefs := lockedDefs.push baseCi
+
+  if !openHoles.isEmpty then
+    for t in targetSpecs do
+      if t.allowNegation then
+        return mkErr s!"allow_negation_forbidden_with_open_holes:{t.name}" rid?
 
   lockedDefs := lockedDefs.qsort fun a b => Name.quickLt a.name b.name
   openHoles := openHoles.qsort fun a b => Name.quickLt a.name b.name
@@ -238,13 +296,14 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
   | .ok specJson =>
     let targetSummaries := targetSpecs.map fun t =>
       Json.mkObj [
-        ("name", Json.str t.name.toString),
+        ("name", Json.str (formatNameStrict t.name)),
+        ("name_parts", nameToJsonParts t.name),
         ("kind", Json.str t.kind),
         ("level_params", Json.arr (t.levelParams.toArray.map (Json.str ·.toString))),
         ("allow_negation", Json.bool t.allowNegation)
       ]
-    let lockedNames := lockedDefs.map fun ld => Json.str ld.name.toString
-    let holeNames := openHoles.map fun h => Json.str h.name.toString
+    let lockedNames := lockedDefs.map fun ld => Json.str (formatNameStrict ld.name)
+    let holeNames := openHoles.map fun h => Json.str (formatNameStrict h.name)
     return Json.mkObj ([
       ("ok", Json.bool true),
       ("op", Json.str "compile_target"),
@@ -253,7 +312,7 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
       ("locked_defs", Json.arr lockedNames),
       ("open_holes", Json.arr holeNames),
       ("has_def_holes", Json.bool (!openHoles.isEmpty)),
-      ("allowed_axioms", Json.arr (allowedAxioms.map (Json.str ·.toString))),
+      ("allowed_axioms", Json.arr (allowedAxioms.map (Json.str ∘ formatNameStrict))),
       ("allow_opaque", Json.bool allowOpaque),
       ("spec", specJson)
     ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])

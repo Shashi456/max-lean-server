@@ -22,8 +22,11 @@ DEFAULT_ALLOWED_AXIOMS: tuple[str, ...] = (
 )
 
 
+NameInput = str | list[str | int | dict[str, str]]
+
+
 class RLTargetSpecIn(BaseModel):
-    name: str
+    name: NameInput
     kind: str = "theorem"
     allow_negation: bool = False
 
@@ -33,11 +36,11 @@ class RLRegisterRequest(BaseModel):
     challenge_code: str | None = None
     code: str | None = None
     targets: list[RLTargetSpecIn] | None = None
-    target_name: str | None = None
+    target_name: NameInput | None = None
     target_kind: str = "theorem"
     allow_negation: bool = False
-    locked_defs: list[str] | None = None
-    allowed_axioms: list[str] | None = None
+    locked_defs: list[NameInput] | None = None
+    allowed_axioms: list[NameInput] | None = None
     base_imports: list[str] | None = None
     options: dict[str, bool | int | str] | None = None
     allow_opaque: bool = False
@@ -56,6 +59,7 @@ class RLRegisterRequest(BaseModel):
 
 class RLTargetSummary(BaseModel):
     name: str
+    name_parts: list[Any] | None = None
     kind: str
     level_params: list[str] = Field(default_factory=list)
     allow_negation: bool = False
@@ -85,8 +89,8 @@ class RLCandidateIn(BaseModel):
     def _validate_payload(self) -> "RLCandidateIn":
         if self.synthetic_tier1_pass:
             self.simulate_tier1_pass = True
-        if self.code is None and self.raw_export is None:
-            raise ValueError("Candidate must include either code or raw_export")
+        if (self.code is None) == (self.raw_export is None):
+            raise ValueError("Candidate must include exactly one of code or raw_export")
         return self
 
 

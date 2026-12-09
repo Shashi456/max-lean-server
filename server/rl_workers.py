@@ -30,7 +30,7 @@ from .rl_models import (
 from .rl_registry import RegisteredProblem, TargetRegistry, compute_spec_digest
 
 MAX_EXPORT_BYTES = 16 * 1024 * 1024
-MAX_FRAME_BYTES = MAX_EXPORT_BYTES + 64 * 1024
+MAX_FRAME_BYTES = MAX_EXPORT_BYTES + 1024 * 1024
 
 _NEVER_ALLOWED_AXIOMS = frozenset({
     "sorryAx",
@@ -40,13 +40,14 @@ _NEVER_ALLOWED_AXIOMS = frozenset({
 })
 
 _TAINT_RE = re.compile(
-    r"\b(?:run_elab|run_cmd|run_tac|run_meta|elab|elab_rules|macro|macro_rules|syntax|"
-    r"initialize|builtin_initialize|unsafe|extern|implemented_by|csimp|modifyEnv|"
-    r"setEnv|addDecl|IO|System)\b|#eval\b|debug\.skipKernelTC|/dev/|/proc/|@\[\s*(?:builtin_)?init\b"
+    r"\b(?:run_elab|run_cmd|run_tac|run_meta|by_elab|term_elab|command_elab|tactic|simproc|"
+    r"elab|elab_rules|macro|macro_rules|syntax|initialize|builtin_initialize|unsafe|extern|"
+    r"implemented_by|csimp|modifyEnv|setEnv|addDecl|IO|BaseIO|System)\b|"
+    r"#eval\b|debug\.skipKernelTC|/dev/|/proc/|@\[\s*(?:builtin_)?init\b"
 )
 
 _HEAVY_RE = re.compile(
-    r"\bmaxHeartbeats\s+0\b|\bwhile\s+true\b|\bIO\.sleep\b|\bpartial\s+def\b|"
+    r"\bmaxHeartbeats\b|\bwhile\b|\bIO\.sleep\b|\bpartial\s+def\b|"
     r"\brepeat\s*\(|\bByteArray\b|\bArray\.(?:mkArray|replicate)\b|\bList\.replicate\b|"
     r"#eval\b|\brun_elab\b|\bIO\.Process\b"
 )
@@ -90,10 +91,27 @@ def _is_tainted_candidate(code: str) -> bool:
 
 
 def _is_heavy_candidate(code: str, options: dict[str, Any] | None = None) -> bool:
-    if len(code) > 8192 or _HEAVY_RE.search(code) is not None:
+    if len(code) > 8192 or _HEAVY_RE.search(code) is not None or _TAINT_RE.search(code) is not None:
         return True
     if options is not None and options.get("maxHeartbeats") == 0:
         return True
+    return False
+
+
+def _json_depth_exceeds(obj: Any, max_depth: int = 64) -> bool:
+    stack: list[tuple[Any, int]] = [(obj, 1)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            return True
+        if isinstance(cur, dict):
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+        elif isinstance(cur, list):
+            for v in cur:
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
     return False
 
 
@@ -401,8 +419,6 @@ class RLSubprocessWorker:
             self.protocol_violation = True
             raise RLProtocolError(f"{self.role} response exceeded frame limit") from exc
         except asyncio.IncompleteReadError as exc:
-            if exc.partial.strip():
-                return exc.partial.strip()
             rc = self.proc.returncode if self.proc else None
             err = self.recent_stderr()
             raise RLWorkerError(f"{self.role} EOF (rc={rc}){f': {err}' if err else ''}") from exc
@@ -492,11 +508,15 @@ class RLSubprocessWorker:
             raise RLProtocolError(
                 f"{self.role} rid mismatch: expected={rid} got={resp.get('rid') if isinstance(resp, dict) else None}"
             )
-        if expected_op is not None and resp.get("op") is not None and resp.get("op") != expected_op:
-            self.protocol_violation = True
-            raise RLProtocolError(
-                f"{self.role} op mismatch: expected={expected_op} got={resp.get('op')}"
-            )
+        if expected_op is not None:
+            got_op = resp.get("op")
+            if (resp.get("ok") is True and got_op != expected_op) or (
+                got_op is not None and got_op != expected_op
+            ):
+                self.protocol_violation = True
+                raise RLProtocolError(
+                    f"{self.role} op mismatch: expected={expected_op} got={got_op}"
+                )
         return resp
 
     async def close(self) -> None:
@@ -686,13 +706,21 @@ class RLCheckerService:
 
         async def _boot_t1() -> None:
             w = self._new_worker("tier1")
-            await w.start(startup_timeout=self.startup_timeout)
+            try:
+                await w.start(startup_timeout=self.startup_timeout)
+            except BaseException:
+                await w.close()
+                raise
             self._t1_all.add(w)
             await self._t1_idle.put(w)
 
         async def _boot_t2() -> None:
             w = self._new_worker("tier2")
-            await w.start(startup_timeout=self.startup_timeout)
+            try:
+                await w.start(startup_timeout=self.startup_timeout)
+            except BaseException:
+                await w.close()
+                raise
             self._t2_all.add(w)
             await self._t2_idle.put(w)
 
@@ -700,7 +728,11 @@ class RLCheckerService:
             async with self._reg_lock:
                 if self._reg_worker is None or not self._reg_worker.is_alive:
                     w = self._new_worker("register")
-                    await w.start(startup_timeout=self.startup_timeout)
+                    try:
+                        await w.start(startup_timeout=self.startup_timeout)
+                    except BaseException:
+                        await w.close()
+                        raise
                     self._reg_worker = w
 
         coros = (
@@ -984,7 +1016,9 @@ class RLCheckerService:
             req.allowed_axioms if req.allowed_axioms is not None else DEFAULT_ALLOWED_AXIOMS
         )
         for ax in allowed_axioms:
-            if ax in _NEVER_ALLOWED_AXIOMS:
+            if isinstance(ax, str) and ax in _NEVER_ALLOWED_AXIOMS:
+                raise ValueError(f"forbidden_allowed_axiom:{ax}")
+            if isinstance(ax, list) and ".".join(str(p) for p in ax) in _NEVER_ALLOWED_AXIOMS:
                 raise ValueError(f"forbidden_allowed_axiom:{ax}")
 
         if req.spec is not None:
@@ -992,6 +1026,30 @@ class RLCheckerService:
                 raise ValueError("invalid_spec_protocol")
             spec_json = dict(req.spec)
             spec_json["problem_id"] = req.problem_id
+            raw_ao = spec_json.get("allow_opaque")
+            if raw_ao is not None and not isinstance(raw_ao, bool):
+                raise ValueError("invalid_allow_opaque")
+            if raw_ao is True and not req.allow_opaque:
+                raise ValueError("spec_allow_opaque_disallowed")
+            raw_hh = spec_json.get("has_def_holes")
+            if raw_hh is not None and not isinstance(raw_hh, bool):
+                raise ValueError("invalid_has_def_holes")
+            spec_holes = spec_json.get("open_holes") or []
+            if raw_hh is True and not spec_holes:
+                raise ValueError("inconsistent_has_def_holes")
+            if not req.allow_def_holes and spec_holes:
+                raise ValueError("def_holes_not_allowed")
+            if spec_holes and any(
+                isinstance(t, dict) and t.get("allow_negation") is True
+                for t in (spec_json.get("targets") or [])
+            ):
+                raise ValueError("allow_negation_forbidden_with_open_holes")
+            if (
+                req.allowed_axioms is not None
+                and "allowed_axioms" in spec_json
+                and spec_json["allowed_axioms"] != list(req.allowed_axioms)
+            ):
+                raise ValueError("spec_allowed_axioms_mismatch")
             spec_digest = compute_spec_digest(base_imports=base_imports, spec_json=spec_json)
             spec_json["spec_digest"] = spec_digest
         else:
@@ -1048,7 +1106,12 @@ class RLCheckerService:
             spec_json["spec_digest"] = spec_digest
 
         existing = self.registry.get(req.problem_id)
-        if existing is not None and not req.overwrite and existing.spec_digest != spec_digest:
+        req_opts = dict(req.options or {})
+        if (
+            existing is not None
+            and not req.overwrite
+            and (existing.spec_digest != spec_digest or existing.options != req_opts)
+        ):
             raise RLConflictError(f"Problem already registered with different spec: {req.problem_id}")
 
         probe = RegisteredProblem(
@@ -1059,17 +1122,17 @@ class RLCheckerService:
             locked_defs=(),
             open_holes=(),
             has_def_holes=False,
-            allowed_axioms=tuple(allowed_axioms),
+            allowed_axioms=tuple(str(x) for x in allowed_axioms),
             allow_opaque=req.allow_opaque,
             spec_json=spec_json,
-            options=dict(req.options or {}),
+            options=req_opts,
         )
 
         t2_w = await self._acquire_tier2(timeout=30.0)
         t2_resp: dict[str, Any] | None = None
         try:
             t2_resp = await self._sync_target_on_tier2(
-                t2_w, probe, timeout=30.0, replace=req.overwrite, force=True
+                t2_w, probe, timeout=30.0, replace=True, force=True
             )
         except (RLTargetRejectedError, RLConflictError):
             w_rel, t2_w = t2_w, None
@@ -1087,6 +1150,7 @@ class RLCheckerService:
             await self._t2_idle.put(w_rel)
 
         assert t2_resp is not None
+        raw_t2_axioms = t2_resp["allowed_axioms"] if "allowed_axioms" in t2_resp else allowed_axioms
         prob = RegisteredProblem(
             problem_id=req.problem_id,
             spec_digest=spec_digest,
@@ -1095,10 +1159,10 @@ class RLCheckerService:
             locked_defs=tuple(str(x) for x in (t2_resp.get("locked_defs") or ())),
             open_holes=tuple(str(x) for x in (t2_resp.get("open_holes") or ())),
             has_def_holes=bool(t2_resp.get("has_def_holes", False)),
-            allowed_axioms=tuple(str(x) for x in (t2_resp.get("allowed_axioms") or allowed_axioms)),
+            allowed_axioms=tuple(str(x) for x in raw_t2_axioms),
             allow_opaque=bool(t2_resp.get("allow_opaque", req.allow_opaque)),
             spec_json=spec_json,
-            options=dict(req.options or {}),
+            options=req_opts,
         )
         try:
             self.registry.put(prob, overwrite=req.overwrite)
@@ -1246,28 +1310,62 @@ class RLCheckerService:
                     tier2_ms=0.0,
                     total_ms=(time.perf_counter() - t0) * 1000.0,
                 )
+            use_export_obj: dict[str, Any] | None = None
+            use_raw_str: str | None = None
             if isinstance(cand.raw_export, str):
                 raw_str = cand.raw_export
                 raw_bytes = raw_str.encode("utf-8")
+                if len(raw_bytes) > MAX_EXPORT_BYTES or len(dumps_bytes(raw_str)) > MAX_FRAME_BYTES - 4096:
+                    if cand.simulate_tier1_pass:
+                        self.metrics.tier1_accepted_tier2_rejected_total += 1
+                    return self._finish_item(
+                        cand_id=cand.id,
+                        status="invalid_export",
+                        stage="tier2",
+                        reasons=["export_too_large"],
+                        axioms=[],
+                        tier1_ms=0.0,
+                        tier2_ms=0.0,
+                        total_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
+                use_raw_str = raw_str
             else:
                 raw_bytes = dumps_bytes(cand.raw_export)
+                if len(raw_bytes) > MAX_EXPORT_BYTES:
+                    if cand.simulate_tier1_pass:
+                        self.metrics.tier1_accepted_tier2_rejected_total += 1
+                    return self._finish_item(
+                        cand_id=cand.id,
+                        status="invalid_export",
+                        stage="tier2",
+                        reasons=["export_too_large"],
+                        axioms=[],
+                        tier1_ms=0.0,
+                        tier2_ms=0.0,
+                        total_ms=(time.perf_counter() - t0) * 1000.0,
+                    )
                 raw_str = raw_bytes.decode("utf-8")
-            if len(raw_bytes) > MAX_EXPORT_BYTES or len(dumps_bytes(raw_str)) > MAX_FRAME_BYTES - 4096:
-                if cand.simulate_tier1_pass:
-                    self.metrics.tier1_accepted_tier2_rejected_total += 1
-                return self._finish_item(
-                    cand_id=cand.id,
-                    status="invalid_export",
-                    stage="tier2",
-                    reasons=["export_too_large"],
-                    axioms=[],
-                    tier1_ms=0.0,
-                    tier2_ms=0.0,
-                    total_ms=(time.perf_counter() - t0) * 1000.0,
-                )
+                if len(dumps_bytes(raw_str)) <= MAX_FRAME_BYTES - 4096:
+                    use_raw_str = raw_str
+                else:
+                    if _json_depth_exceeds(cand.raw_export, 64):
+                        if cand.simulate_tier1_pass:
+                            self.metrics.tier1_accepted_tier2_rejected_total += 1
+                        return self._finish_item(
+                            cand_id=cand.id,
+                            status="invalid_export",
+                            stage="tier2",
+                            reasons=["json_nesting_too_deep"],
+                            axioms=[],
+                            tier1_ms=0.0,
+                            tier2_ms=0.0,
+                            total_ms=(time.perf_counter() - t0) * 1000.0,
+                        )
+                    use_export_obj = cand.raw_export
             status, reasons, axioms, t2_ms = await self._run_tier2_with_retry(
                 prob=prob,
-                raw_export_str=raw_str,
+                export_obj=use_export_obj,
+                raw_export_str=use_raw_str,
                 timeout=req.tier2_timeout,
                 max_heartbeats=req.tier2_max_heartbeats,
                 max_rec_depth=req.tier2_max_rec_depth,
@@ -1325,20 +1423,23 @@ class RLCheckerService:
             )
 
         tainted = _is_tainted_candidate(cand.code)
-        heavy = _is_heavy_candidate(cand.code, cand.options)
+        heavy = _is_heavy_candidate(cand.code, cand.options) or tainted
         w1: RLSubprocessWorker | None = None
         acquired_heavy = False
+        acq_deadline = time.monotonic() + self.queue_timeout
 
         try:
             if heavy:
                 try:
-                    await asyncio.wait_for(
-                        self._t1_heavy_sem.acquire(), timeout=self.queue_timeout
-                    )
+                    rem_h = max(0.05, acq_deadline - time.monotonic())
+                    await asyncio.wait_for(self._t1_heavy_sem.acquire(), timeout=rem_h)
                     acquired_heavy = True
                 except asyncio.TimeoutError as exc:
                     raise RLQueueTimeoutError("tier1_heavy_queue_timeout") from exc
-            w1 = await self._acquire_tier1(timeout=self.queue_timeout, allow_burst=not heavy)
+            rem_w = acq_deadline - time.monotonic()
+            if rem_w <= 0:
+                raise RLQueueTimeoutError("tier1_queue_timeout")
+            w1 = await self._acquire_tier1(timeout=rem_w, allow_burst=not heavy)
         except RLQueueTimeoutError as exc:
             if acquired_heavy:
                 self._t1_heavy_sem.release()
@@ -1595,9 +1696,15 @@ class RLCheckerService:
                 i,
             ),
         )
+        batch_sem = asyncio.Semaphore(max(2, self.tier1_max * 2))
+
+        async def _run_item(c: RLCandidateIn) -> RLCheckItemResult:
+            async with batch_sem:
+                return await self.check_candidate(prob, c, req)
+
         tasks: list[asyncio.Task[RLCheckItemResult] | None] = [None] * n
         for idx in order:
-            tasks[idx] = asyncio.create_task(self.check_candidate(prob, req.candidates[idx], req))
+            tasks[idx] = asyncio.create_task(_run_item(req.candidates[idx]))
 
         try:
             raw = await asyncio.gather(*(t for t in tasks if t is not None), return_exceptions=True)
@@ -1640,19 +1747,23 @@ class RLCheckerService:
             w.synced_targets.pop(problem_id, None)
             w.pending_unregisters.add(problem_id)
 
-        idle_workers: list[RLSubprocessWorker] = []
-        while not self._t2_idle.empty():
-            idle_workers.append(self._t2_idle.get_nowait())
-        for w in idle_workers:
+        for _ in range(self._t2_idle.qsize()):
+            try:
+                w = self._t2_idle.get_nowait()
+            except asyncio.QueueEmpty:
+                break
             if not w.is_alive:
                 self._t2_all.discard(w)
                 await w.close()
                 continue
             try:
                 await self._flush_worker_unregisters(w, timeout=5.0)
-                await self._t2_idle.put(w)
-            except Exception:
+            except BaseException as exc:
                 await self._retire_tier2(w)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+            else:
+                await self._t2_idle.put(w)
         return True
 
     def stats_snapshot(self) -> dict[str, Any]:

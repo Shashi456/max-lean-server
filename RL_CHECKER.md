@@ -6,9 +6,9 @@ Isolated warm two-tier RL verification service for `max-lean-server`, inspired b
 
 1. **`TargetRegistry` (`server/rl_registry.py` + `leancheck_register`)**
    - Compiles trusted challenge specs once via `leancheck_register` against pinned base imports (`autoImplicit = false`, `Elab.async = false`).
-   - Locks the full transitive closure of challenge preamble declarations (including `def`, `private def`, `opaque`, `inductive`, constructors, recursors, `.match_*`, and helper theorems), computing a `b2b128` `spec_digest`.
-   - Direct `def := sorry` holes are rejected by default (`422 def_holes_not_allowed`); opt-in `allow_def_holes=true` tracks only direct `sorry`-bodied definitions in `open_holes` while keeping fixed verifier predicates strictly body-locked.
-   - Stored strictly outside Tier-2's replay `Kernel.Environment`; rejects base-name collisions and never-allowed axioms (`sorryAx`, `Lean.ofReduceBool`, `Lean.ofReduceNat`, `Lean.trustCompiler`) at registration, and rejects conflicting overwrites (`409`) unless `overwrite=true`.
+   - Locks the full transitive closure of user-facing challenge declarations and target-type dependencies (including `private def`, `inductive`, constructors, recursors, and statement-referenced `.match_*`), without over-locking internal proof-sketch or open-hole auxiliaries. Both `leancheck_register` and `leancheck_tier2` validate spec dependency closure and reject unsatisfiable locked declarations (`axiom`, `unsafe`, `partial`, `sorryAx`, disallowed `opaque`), target/lock overlaps, and `allow_negation` with `open_holes`.
+   - Direct `def := sorry` holes are rejected by default (`422 def_holes_not_allowed`, including on precompiled `spec`); opt-in `allow_def_holes=true` tracks only direct `sorry`-bodied definitions in `open_holes` while keeping fixed verifier predicates strictly body-locked (comparing `ReducibilityHints` class so legitimate hole fills do not trip `.regular` height drift).
+   - Stored strictly outside Tier-2's replay `Kernel.Environment`; carries lossless structured `name_parts` alongside `formatNameStrict` display names (supporting `«#a.b»` and large numeric `Name.num`), rejects base-name collisions and never-allowed axioms (`sorryAx`, `Lean.ofReduceBool`, `Lean.ofReduceNat`, `Lean.trustCompiler`), and rejects conflicting overwrites (`409`) unless `overwrite=true`.
 
 2. **Tier-1 Warm Delta Exporter (`lean_rl/LeanRL/Tier1.lean`, `leancheck_tier1`)**
    - Persistent NDJSON process loading base imports once (`--leak-env`), elaborating candidates ephemerally (`Elab.async = false`) inside `IO.FS.withIsolatedStreams`.
@@ -18,7 +18,8 @@ Isolated warm two-tier RL verification service for `max-lean-server`, inspired b
    - On pass, exports only new constants (`env.checked.get.constants.map₂ \ base`) as a bounded, pointer-free, topologically-ordered DAG JSON AST (`lean_rl_delta/1`) keyed on `Lean.ExprStructEq` (preserving `BinderInfo` and `letE` `nonDep`).
    - Hard limits: `16 MiB` export, `250k` `Expr` nodes, `4,096` declarations, depth `512`, `65,536` `Level` nodes.
    - Compiler attribute scans (`implemented_by`, `extern`, `csimp`, `init`/`builtin_init`) in Tier-1 are defense-in-depth; Tier-2 kernel replay + complete closure + identity axiom allowlist is the authoritative soundness boundary.
-   - Tainted candidates retire their Tier-1 worker immediately; heavy/bomb candidates are isolated behind a bounded heavy semaphore away from reserved fast-lane workers and guarded by separate queue timeout (`infra_error`) vs execution timeout / RSS watchdog (`resource_limit`).
+   - Tainted candidates retire their Tier-1 worker immediately and are scheduled through the bounded heavy semaphore; heavy/bomb candidates are isolated away from reserved fast-lane workers and guarded by separate queue timeout (`infra_error`) vs execution timeout / RSS watchdog (`resource_limit`).
+   - **Deployment Isolation**: Untrusted multi-tenant Tier-1 deployments MUST enable `LEAN_SERVER_USE_BWRAP=1` (read-only toolchain, `.olean`s, and checker binaries; no network) or run Tier-1 under a dedicated unprivileged OS user/container so candidate `#eval`/`run_cmd` code cannot modify host files or Tier-2 binaries.
 
 3. **Tier-2 Trusted Warm Kernel Replay Daemon (`lean_rl/LeanRL/Tier2.lean`, `leancheck_tier2`)**
    - Built with `supportInterpreter = false`; never calls `enableInitializersExecution`; loads pinned base imports once with `loadExts := false`, `plugins := #[]`, `trustLevel := 0`.

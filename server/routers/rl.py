@@ -16,7 +16,7 @@ from ..rl_models import (
     RLRegisterRequest,
     RLRegisterResponse,
 )
-from ..rl_workers import RLCheckerService, RLConflictError
+from ..rl_workers import RLCheckerService, RLConflictError, RLWorkerError
 
 router = APIRouter()
 
@@ -40,7 +40,7 @@ async def rl_register(
         raise HTTPException(409, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    except RuntimeError as exc:
+    except (RuntimeError, RLWorkerError, asyncio.TimeoutError) as exc:
         raise HTTPException(503, str(exc)) from exc
     return fast_json_response(prob.to_summary())
 

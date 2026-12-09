@@ -222,18 +222,26 @@ private def replayDeltaStrict (baseKEnv : Kernel.Environment)
           throw (.rejected s!"invalid_recursor:{rn}")
       | _, _ =>
         throw (.rejected s!"missing_replayed_recursor:{rn}")
-    -- Two-way completeness: verify every replayed inductive has its generated ctors & recursor.
+    -- Two-way completeness: verify every replayed inductive matches delta and includes its ctors & recursor.
     for n in orderedNames do
       if let some (.inductInfo iv) := dm[n]? then
         match st.env.find? n with
         | some (.inductInfo genIv) =>
-          if genIv.ctors != iv.ctors || genIv.numParams != iv.numParams || genIv.numIndices != iv.numIndices then
+          if genIv.levelParams != iv.levelParams || !exprStructEq genIv.type iv.type
+              || genIv.ctors != iv.ctors || genIv.all != iv.all
+              || genIv.numParams != iv.numParams || genIv.numIndices != iv.numIndices
+              || genIv.numNested != iv.numNested || genIv.isRec != iv.isRec
+              || genIv.isUnsafe != iv.isUnsafe || genIv.isReflexive != iv.isReflexive then
             throw (.rejected s!"replayed_inductive_mismatch:{n}")
         | _ => throw (.rejected s!"missing_replayed_inductive:{n}")
         for cn in iv.ctors do
+          if (dm[cn]?).isNone then
+            throw (.invalidExport s!"missing_delta_constructor:{cn}")
           if (st.env.find? cn).isNone then
             throw (.rejected s!"missing_replayed_constructor:{cn}")
         let recName := mkRecName n
+        if (dm[recName]?).isNone then
+          throw (.invalidExport s!"missing_delta_recursor:{recName}")
         if (st.env.find? recName).isNone then
           throw (.rejected s!"missing_replayed_recursor:{recName}")
     return st.env
@@ -244,6 +252,12 @@ private def recRulesStructEq (a b : List RecursorRule) : Bool :=
   a.length == b.length &&
   (a.zip b).all fun (r1, r2) =>
     r1.ctor == r2.ctor && r1.nfields == r2.nfields && exprStructEq r1.rhs r2.rhs
+
+private def reducibilityClassEq : ReducibilityHints → ReducibilityHints → Bool
+  | .opaque, .opaque => true
+  | .abbrev, .abbrev => true
+  | .regular _, .regular _ => true
+  | _, _ => false
 
 private def checkTargetsAndLockedDefs (baseKEnv replayedKEnv : Kernel.Environment)
     (deltaMap : Std.HashMap Name ConstantInfo)
@@ -282,7 +296,7 @@ private def checkTargetsAndLockedDefs (baseKEnv replayedKEnv : Kernel.Environmen
     | .defnInfo exp, .defnInfo cand =>
       if cand.safety != .safe then throw s!"locked_def_unsafe:{n}"
       if cand.levelParams != exp.levelParams then throw s!"locked_def_lparams_mismatch:{n}"
-      if cand.hints != exp.hints then throw s!"locked_def_hints_mismatch:{n}"
+      if !reducibilityClassEq cand.hints exp.hints then throw s!"locked_def_hints_mismatch:{n}"
       if !exprStructEq cand.type exp.type then throw s!"locked_def_type_mismatch:{n}"
       if !exprStructEq cand.value exp.value then throw s!"locked_def_body_mismatch:{n}"
     | .opaqueInfo exp, .opaqueInfo cand =>
@@ -365,44 +379,84 @@ private def verifyCompleteClosure (baseKEnv replayedKEnv : Kernel.Environment)
       | some _ =>
         baseRoots := baseRoots.push c
 
-  -- Single shared base traversal across all base roots referenced by this check, with persistent memo cache.
+  -- Cycle-safe iterative Tarjan SCC traversal memoizing every visited base constant.
   let mut cache ← baseCacheRef.get
-  let mut baseVisited : Std.HashSet Name := {}
+  let mut indexMap : Std.HashMap Name Nat := {}
+  let mut lowlink : Std.HashMap Name Nat := {}
+  let mut onStack : Std.HashSet Name := {}
+  let mut tarjanStack : Array Name := #[]
+  let mut nextIdx : Nat := 0
+
   for root in baseRoots do
     if let some cachedAxs := cache[root]? then
       for ax in cachedAxs do
         foundAxioms := foundAxioms.insert ax
       continue
-    if baseVisited.contains root then
-      continue
-    let mut bStack : Array Name := #[root]
-    let mut localSeen : Std.HashSet Name := {}
-    let mut rootAxioms : Std.HashSet Name := {}
-    while !bStack.isEmpty do
-      let bc := bStack.back!
-      bStack := bStack.pop
-      if localSeen.contains bc then
-        continue
-      localSeen := localSeen.insert bc
-      if let some cachedAxs := cache[bc]? then
-        for ax in cachedAxs do
-          rootAxioms := rootAxioms.insert ax
-          foundAxioms := foundAxioms.insert ax
-        continue
-      match baseKEnv.find? bc with
-      | none =>
-        return .error ("invalid_export", s!"unresolved_base_constant:{bc}")
-      | some bci =>
-        if let .axiomInfo _ := bci then
-          rootAxioms := rootAxioms.insert bc
-          foundAxioms := foundAxioms.insert bc
-        for dep in collectConstantUsedNames bci do
-          if !localSeen.contains dep then
-            bStack := bStack.push dep
-    let sortedRootAxs := rootAxioms.toArray.qsort Name.lt
-    cache := cache.insert root sortedRootAxs
-    baseVisited := baseVisited.insert root
-  baseCacheRef.set cache
+
+    let some rootCi := baseKEnv.find? root
+      | return .error ("invalid_export", s!"unresolved_base_constant:{root}")
+    indexMap := indexMap.insert root nextIdx
+    lowlink := lowlink.insert root nextIdx
+    nextIdx := nextIdx + 1
+    tarjanStack := tarjanStack.push root
+    onStack := onStack.insert root
+    let mut callStack : Array (Name × Array Name × Nat) := #[(root, collectConstantUsedNames rootCi, 0)]
+
+    while !callStack.isEmpty do
+      let (v, deps, idx) := callStack.back!
+      if idx < deps.size then
+        callStack := callStack.pop.push (v, deps, idx + 1)
+        let w := deps[idx]!
+        if cache.contains w then
+          continue
+        else if !indexMap.contains w then
+          let some wci := baseKEnv.find? w
+            | return .error ("invalid_export", s!"unresolved_base_constant:{w}")
+          indexMap := indexMap.insert w nextIdx
+          lowlink := lowlink.insert w nextIdx
+          nextIdx := nextIdx + 1
+          tarjanStack := tarjanStack.push w
+          onStack := onStack.insert w
+          callStack := callStack.push (w, collectConstantUsedNames wci, 0)
+        else if onStack.contains w then
+          let lv := lowlink[v]?.getD 0
+          let iw := indexMap[w]?.getD 0
+          lowlink := lowlink.insert v (Nat.min lv iw)
+      else
+        callStack := callStack.pop
+        let lv := lowlink[v]?.getD 0
+        let iv := indexMap[v]?.getD 0
+        if lv == iv then
+          let mut scc : Array Name := #[]
+          let mut donePop := false
+          while !donePop && !tarjanStack.isEmpty do
+            let u := tarjanStack.back!
+            tarjanStack := tarjanStack.pop
+            onStack := onStack.erase u
+            scc := scc.push u
+            if u == v then
+              donePop := true
+          let mut sccAxs : Std.HashSet Name := {}
+          for u in scc do
+            if let some uci := baseKEnv.find? u then
+              if let .axiomInfo _ := uci then
+                sccAxs := sccAxs.insert u
+              for d in collectConstantUsedNames uci do
+                if let some dAxs := cache[d]? then
+                  for ax in dAxs do
+                    sccAxs := sccAxs.insert ax
+          let sortedScc := sccAxs.toArray.qsort Name.lt
+          for u in scc do
+            cache := cache.insert u sortedScc
+        if !callStack.isEmpty then
+          let (p, _, _) := callStack.back!
+          let lp := lowlink[p]?.getD 0
+          lowlink := lowlink.insert p (Nat.min lp lv)
+
+    if let some rootAxs := cache[root]? then
+      for ax in rootAxs do
+        foundAxioms := foundAxioms.insert ax
+    baseCacheRef.set cache
 
   for ax in foundAxioms.toList do
     if isNeverAllowedAxiom ax || !allowedSet.contains ax then
@@ -416,6 +470,70 @@ private def verifyCompleteClosure (baseKEnv replayedKEnv : Kernel.Environment)
 
   return .ok (foundAxioms.toArray.qsort Name.lt)
 
+private def validateSpecClosure (baseKEnv : Kernel.Environment) (spec : RegisteredTarget) : Except String Unit := do
+  let mut targetSet : Std.HashSet Name := {}
+  let mut lockedSet : Std.HashSet Name := {}
+  let mut openHoleSet : Std.HashSet Name := {}
+
+  for t in spec.targets do
+    if (baseKEnv.find? t.name).isSome then
+      throw s!"target_collides_with_base:{t.name}"
+    if targetSet.contains t.name then
+      throw s!"duplicate_target:{t.name}"
+    targetSet := targetSet.insert t.name
+
+  for oh in spec.openHoles do
+    if (baseKEnv.find? oh.name).isSome then
+      throw s!"open_hole_collides_with_base:{oh.name}"
+    if targetSet.contains oh.name || openHoleSet.contains oh.name then
+      throw s!"duplicate_open_hole:{oh.name}"
+    openHoleSet := openHoleSet.insert oh.name
+
+  for ld in spec.lockedDefs do
+    if targetSet.contains ld.name then
+      throw s!"locked_def_overlaps_target:{ld.name}"
+    if openHoleSet.contains ld.name then
+      throw s!"locked_def_overlaps_open_hole:{ld.name}"
+    if lockedSet.contains ld.name then
+      throw s!"duplicate_locked_def:{ld.name}"
+    lockedSet := lockedSet.insert ld.name
+    if (baseKEnv.find? ld.name).isNone then
+      if ld.isUnsafe then throw s!"locked_decl_unsafe:{ld.name}"
+      if ld.isPartial then throw s!"locked_decl_partial:{ld.name}"
+      match ld with
+      | .axiomInfo _ => throw s!"locked_decl_axiom_forbidden:{ld.name}"
+      | .quotInfo _ => throw s!"locked_decl_quot_forbidden:{ld.name}"
+      | .opaqueInfo _ =>
+        if !spec.allowOpaque then throw s!"locked_decl_opaque_forbidden:{ld.name}"
+      | _ => pure ()
+      if (collectConstantUsedNames ld).contains ``sorryAx then
+        throw s!"locked_decl_uses_sorry:{ld.name}"
+
+  let isCovered (c : Name) : Bool :=
+    (baseKEnv.find? c).isSome || targetSet.contains c || lockedSet.contains c || openHoleSet.contains c
+
+  for t in spec.targets do
+    for dep in t.type.getUsedConstants do
+      if !isCovered dep then
+        throw s!"unconstrained_spec_dependency:{dep}"
+
+  for oh in spec.openHoles do
+    for dep in oh.type.getUsedConstants do
+      if !isCovered dep then
+        throw s!"unconstrained_spec_dependency:{dep}"
+
+  for ld in spec.lockedDefs do
+    for dep in collectConstantUsedNames ld do
+      if !isCovered dep then
+        throw s!"unconstrained_spec_dependency:{dep}"
+    if let .inductInfo iv := ld then
+      for a in iv.all do
+        if !isCovered a then throw s!"unconstrained_inductive_family:{a}"
+      for cn in iv.ctors do
+        if !isCovered cn then throw s!"unconstrained_inductive_family:{cn}"
+      let recName := mkRecName ld.name
+      if !isCovered recName then throw s!"unconstrained_inductive_family:{recName}"
+
 private def handleRegisterTarget (baseKEnv : Kernel.Environment)
     (targetsRef : IO.Ref (Std.HashMap String RegisteredTarget))
     (j : Json) (rid? : Option String) : IO Json := do
@@ -428,11 +546,14 @@ private def handleRegisterTarget (baseKEnv : Kernel.Environment)
   let replace := (j.getObjValAs? Bool "replace").toOption.getD false
   let existing := (← targetsRef.get)[spec.problemId]?
   if let some prev := existing then
-    if !replace && !prev.specDigest.isEmpty && prev.specDigest != spec.specDigest then
+    let samePolicy :=
+      prev.allowOpaque == spec.allowOpaque && prev.hasDefHoles == spec.hasDefHoles &&
+      prev.targets.size == spec.targets.size && prev.lockedDefs.size == spec.lockedDefs.size &&
+      prev.openHoles.size == spec.openHoles.size
+    if !replace && (prev.specDigest.isEmpty || prev.specDigest != spec.specDigest || !samePolicy) then
       return mkErrorResp "rejected" s!"target_already_registered:{spec.problemId}" rid? (some spec.problemId) (some prev.specDigest) 0 (some "register_target")
-  for t in spec.targets do
-    if (baseKEnv.find? t.name).isSome then
-      return mkErrorResp "rejected" s!"target_collides_with_base:{t.name}" rid? (some spec.problemId) none 0 (some "register_target")
+  if let .error cerr := validateSpecClosure baseKEnv spec then
+    return mkErrorResp "rejected" cerr rid? (some spec.problemId) none 0 (some "register_target")
   for ax in spec.allowedAxioms do
     if isNeverAllowedAxiom ax then
       return mkErrorResp "rejected" s!"forbidden_allowed_axiom:{ax}" rid? (some spec.problemId) none 0 (some "register_target")
@@ -444,13 +565,14 @@ private def handleRegisterTarget (baseKEnv : Kernel.Environment)
 
   let targetSummaries := spec.targets.map fun t =>
     Json.mkObj [
-      ("name", Json.str t.name.toString),
+      ("name", Json.str (formatNameStrict t.name)),
+      ("name_parts", nameToJsonParts t.name),
       ("kind", Json.str t.kind),
       ("level_params", Json.arr (t.levelParams.toArray.map (Json.str ·.toString))),
       ("allow_negation", Json.bool t.allowNegation)
     ]
-  let lockedNames := spec.lockedDefs.map fun ld => Json.str ld.name.toString
-  let holeNames := spec.openHoles.map fun h => Json.str h.name.toString
+  let lockedNames := spec.lockedDefs.map fun ld => Json.str (formatNameStrict ld.name)
+  let holeNames := spec.openHoles.map fun h => Json.str (formatNameStrict h.name)
   let mut fields : List (String × Json) := [
     ("ok", Json.bool true),
     ("op", Json.str "register_target"),
@@ -460,7 +582,7 @@ private def handleRegisterTarget (baseKEnv : Kernel.Environment)
     ("locked_defs", Json.arr lockedNames),
     ("open_holes", Json.arr holeNames),
     ("has_def_holes", Json.bool spec.hasDefHoles),
-    ("allowed_axioms", Json.arr (spec.allowedAxioms.map (Json.str ·.toString))),
+    ("allowed_axioms", Json.arr (spec.allowedAxioms.map (Json.str ∘ formatNameStrict))),
     ("allow_opaque", Json.bool spec.allowOpaque)
   ]
   if let some r := rid? then
