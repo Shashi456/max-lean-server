@@ -1039,17 +1039,22 @@ class RLCheckerService:
                 raise ValueError("inconsistent_has_def_holes")
             if not req.allow_def_holes and spec_holes:
                 raise ValueError("def_holes_not_allowed")
-            if spec_holes and any(
+            spec_targets = spec_json.get("targets") or []
+            has_defn_target = any(
+                isinstance(t, dict) and t.get("kind") in ("def", "defn", "definition")
+                for t in spec_targets
+            )
+            if (spec_holes or has_defn_target) and any(
                 isinstance(t, dict) and t.get("allow_negation") is True
-                for t in (spec_json.get("targets") or [])
+                for t in spec_targets
             ):
-                raise ValueError("allow_negation_forbidden_with_open_holes")
-            if (
-                req.allowed_axioms is not None
-                and "allowed_axioms" in spec_json
-                and spec_json["allowed_axioms"] != list(req.allowed_axioms)
-            ):
-                raise ValueError("spec_allowed_axioms_mismatch")
+                raise ValueError("allow_negation_forbidden_with_holes_or_def_target")
+            if req.allowed_axioms is not None:
+                if spec_json.get("allowed_axioms") is not None:
+                    if spec_json["allowed_axioms"] != list(req.allowed_axioms):
+                        raise ValueError("spec_allowed_axioms_mismatch")
+                else:
+                    spec_json["allowed_axioms"] = list(req.allowed_axioms)
             spec_digest = compute_spec_digest(base_imports=base_imports, spec_json=spec_json)
             spec_json["spec_digest"] = spec_digest
         else:
@@ -1760,7 +1765,7 @@ class RLCheckerService:
                 await self._flush_worker_unregisters(w, timeout=5.0)
             except BaseException as exc:
                 await self._retire_tier2(w)
-                if isinstance(exc, asyncio.CancelledError):
+                if not isinstance(exc, Exception):
                     raise
             else:
                 await self._t2_idle.put(w)

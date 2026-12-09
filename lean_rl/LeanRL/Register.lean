@@ -28,16 +28,25 @@ private def hasAncestorIn (n : Name) (roots : Std.HashSet Name) : Bool :=
     if roots.contains p then true
     else hasAncestorIn p roots
 
-private def isAuxHelperName (n : Name) : Bool :=
+private def isAllDigits (cs : List Char) : Bool :=
+  !cs.isEmpty && cs.all fun c => '0' ≤ c && c ≤ '9'
+
+private def isAuxHelperName (deltaNames : Std.HashSet Name) (n : Name) : Bool :=
   if n.isInternalDetail || n == `_example then true
   else
     match n with
     | .str _ s =>
-      s == "_example" || s.startsWith "_aux" || s.startsWith "match_" ||
-      s.startsWith "eq_" || s.startsWith "_sunfold" || s.startsWith "_proof_" ||
-      s.startsWith "_default" || s == "below" || s == "brecOn" || s == "binductionOn" ||
-      s == "noConfusion" || s == "noConfusionType" || s == "ctorIdx" || s == "ctorElim" ||
-      s == "ctorElimType" || s == "casesOn" || s == "recOn" || s == "sizeOf_spec"
+      if s == "_example" || s.startsWith "_aux" then true
+      else if !hasAncestorIn n deltaNames then false
+      else
+        s == "eq_def" || s == "eq_unfold" ||
+        (s.startsWith "eq_" && isAllDigits (s.toList.drop 3)) ||
+        (s.startsWith "match_" && isAllDigits (s.toList.drop 6)) ||
+        (s.startsWith "_proof_" && isAllDigits (s.toList.drop 7)) ||
+        s.startsWith "_sunfold" || s.startsWith "_default" ||
+        s == "below" || s == "brecOn" || s == "binductionOn" ||
+        s == "noConfusion" || s == "noConfusionType" || s == "ctorIdx" || s == "ctorElim" ||
+        s == "ctorElimType" || s == "casesOn" || s == "recOn" || s == "sizeOf_spec"
     | _ => false
 
 private def validateLockedDeltaDecl (allowOpaque : Bool) (c : Name) (ci : ConstantInfo) : Except String Unit := do
@@ -159,8 +168,10 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
     | some (.axiomInfo _) => pure ()
     | _ => return mkErr s!"unknown_allowed_axiom:{ax}" rid?
 
+  let mut deltaNames : Std.HashSet Name := {}
   let mut thmNames : Std.HashSet Name := {}
   for (n, ci) in deltaArr do
+    deltaNames := deltaNames.insert n
     if let .thmInfo _ := ci then
       thmNames := thmNames.insert n
 
@@ -168,8 +179,10 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
   let mut targetNameSet : Std.HashSet Name := {}
   if reqTargets.isEmpty then
     for (n, ci) in deltaArr do
-      if !isAuxHelperName n && !hasAncestorIn n thmNames then
-        if let .thmInfo tv := ci then
+      if let .thmInfo tv := ci then
+        let thmUsesSorry := tv.value.getUsedConstantsAsSet.contains ``sorryAx
+        let subordinateHelper := !thmUsesSorry && hasAncestorIn n thmNames
+        if !isAuxHelperName deltaNames n && !subordinateHelper then
           targetSpecs := targetSpecs.push {
             name := n, kind := "thm", levelParams := tv.levelParams, type := tv.type, allowNegation := false
           }
@@ -202,7 +215,7 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
 
   let mut topHoleRoots : Std.HashSet Name := {}
   for (n, ci) in deltaArr do
-    if !targetNameSet.contains n && !isAuxHelperName n && !hasAncestorIn n targetNameSet && isDirectSorryHole ci then
+    if !targetNameSet.contains n && !isAuxHelperName deltaNames n && !hasAncestorIn n targetNameSet && isDirectSorryHole ci then
       topHoleRoots := topHoleRoots.insert n
 
   let mut excludedRoots : Std.HashSet Name := targetNameSet
@@ -214,6 +227,7 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
     for dep in t.type.getUsedConstants do
       worklist := worklist.push dep
 
+  let mut explicitLockedSet : Std.HashSet Name := {}
   match reqLocked? with
   | some names =>
     for ln in names do
@@ -221,13 +235,14 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
         return mkErr s!"locked_def_overlaps_target:{ln}" rid?
       if (deltaMap[ln]?).isNone && (baseKEnv.find? ln).isNone then
         return mkErr s!"locked_def_not_found:{ln}" rid?
+      explicitLockedSet := explicitLockedSet.insert ln
       worklist := worklist.push ln
   | none =>
     for h in topHoleRoots.toList do
       worklist := worklist.push h
     for (n, _) in deltaArr do
       if !targetNameSet.contains n && !topHoleRoots.contains n
-          && !isAuxHelperName n && !hasAncestorIn n excludedRoots then
+          && !isAuxHelperName deltaNames n && !hasAncestorIn n excludedRoots then
         worklist := worklist.push n
 
   let mut visited : Std.HashSet Name := {}
@@ -241,7 +256,7 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
       continue
     visited := visited.insert c
     if let some ci := deltaMap[c]? then
-      if isDirectSorryHole ci then
+      if isDirectSorryHole ci && !explicitLockedSet.contains c then
         if !allowDefHoles then
           return mkErr s!"def_holes_not_allowed:{c}" rid?
         openHoles := openHoles.push {
@@ -273,10 +288,11 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
         if reqNames.contains c then
           lockedDefs := lockedDefs.push baseCi
 
-  if !openHoles.isEmpty then
+  let hasDefnTarget := targetSpecs.any fun t => t.kind == "defn"
+  if !openHoles.isEmpty || hasDefnTarget then
     for t in targetSpecs do
       if t.allowNegation then
-        return mkErr s!"allow_negation_forbidden_with_open_holes:{t.name}" rid?
+        return mkErr s!"allow_negation_forbidden_with_holes_or_def_target:{t.name}" rid?
 
   lockedDefs := lockedDefs.qsort fun a b => Name.quickLt a.name b.name
   openHoles := openHoles.qsort fun a b => Name.quickLt a.name b.name

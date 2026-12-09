@@ -167,7 +167,7 @@ private def namePartsList : Name → List (Sum String Nat)
   | .num p n => namePartsList p ++ [.inr n]
 
 private def segNeedsGuillemets (s : String) : Bool :=
-  s.isEmpty || (parseDigitsNat? s).isSome ||
+  s.isEmpty || s == "[anonymous]" || (parseDigitsNat? s).isSome ||
   s.toList.any fun c => c == '.' || c == '«' || c == '»' || c == '#' || c.isWhitespace
 
 def formatNameStrict (n : Name) : String :=
@@ -180,7 +180,7 @@ def formatNameStrict (n : Name) : String :=
 
 def isSimpleRoundTripName (n : Name) : Bool :=
   (namePartsList n).all fun
-    | .inl s => !s.toList.contains '»'
+    | .inl s => s != "[anonymous]" && !s.toList.contains '»'
     | .inr k => (toString k).length ≤ 20
 
 def nameToJsonParts (n : Name) : Json :=
@@ -1156,10 +1156,11 @@ def decodeTargetSpec (j : Json) : Except String RegisteredTarget := do
     | .ok .null | .error _ => pure (!openHoles.isEmpty)
     | .ok _ => throw "invalid_has_def_holes"
 
-  if !openHoles.isEmpty then
+  let hasDefnTarget := targets.any fun t => t.kind == "defn"
+  if !openHoles.isEmpty || hasDefnTarget then
     for t in targets do
       if t.allowNegation then
-        throw s!"allow_negation_forbidden_with_open_holes:{t.name}"
+        throw s!"allow_negation_forbidden_with_holes_or_def_target:{t.name}"
 
   return { problemId, specDigest, targets, lockedDefs, openHoles, allowedAxioms, allowOpaque, hasDefHoles }
 

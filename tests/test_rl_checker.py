@@ -528,13 +528,13 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 r_404 = await client.get("/rl/targets/p_poly")
                 self.assertEqual(r_404.status_code, 404)
 
-    async def test_round2_hardening_regressions_and_generated_decls(self) -> None:
+    async def test_hardening_regressions_and_generated_decls(self) -> None:
         app = self._make_app()
         async with app.router.lifespan_context(app):
             svc: RLCheckerService = app.state.rl_service
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-                # 1. BinderInfo DAG collision (P0-3 / Opus M2) + explicit helper for implicit target (Fable P1-1)
+                # 1. BinderInfo DAG collision & explicit helper for implicit target
                 r_bdag = await client.post(
                     "/rl/register",
                     json={
@@ -572,7 +572,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(bdag_res["bdag_swap"]["status"], "rejected", bdag_res["bdag_swap"])
                 self.assertEqual(bdag_res["bdag_valid"]["status"], "accepted", bdag_res["bdag_valid"])
 
-                # 2. Private def locking: valid proof accepted, tampered rejected (P0-1)
+                # 2. Private def locking: valid proof accepted, tampered rejected
                 r_priv = await client.post(
                     "/rl/register",
                     json={
@@ -613,7 +613,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(priv_res["priv_ok"]["status"], "accepted", priv_res["priv_ok"])
                 self.assertEqual(priv_res["priv_tamper"]["status"], "rejected", priv_res["priv_tamper"])
 
-                # 3. Direct def-hole gating: default allow_def_holes=False -> 422; True locks pred & tracks hole (Opus M1)
+                # 3. Direct def-hole gating: default allow_def_holes=False -> 422; True locks pred & tracks hole
                 hole_code = (
                     "def holeW : Nat := sorry\n"
                     "def checkPred : Prop := holeW = 42\n"
@@ -668,7 +668,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(hole_res["hole_tamper_pred"]["status"], "rejected", hole_res["hole_tamper_pred"])
                 self.assertEqual(hole_res["hole_valid_fill"]["status"], "accepted", hole_res["hole_valid_fill"])
 
-                # 4. Registration security: never-allowed axioms, base_imports mismatch, overwrite 409, digest 409 (P0-4 / Opus H2)
+                # 4. Registration security: never-allowed axioms, base_imports mismatch, overwrite 409, digest 409
                 for bad_ax in ("sorryAx", "Lean.ofReduceBool", "Lean.ofReduceNat", "Lean.trustCompiler"):
                     r_bad_ax = await client.post(
                         "/rl/register",
@@ -741,7 +741,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r_fresh.status_code, 200)
                 self.assertEqual(r_fresh.json()["results"][0]["status"], "accepted")
 
-                # 5. Quoted guillemet target name + precompiled spec summary decode (P1-4)
+                # 5. Quoted guillemet target name + precompiled spec summary decode
                 r_guil = await client.post(
                     "/rl/register",
                     json={
@@ -768,7 +768,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r_pre.status_code, 200, r_pre.text)
                 self.assertEqual(r_pre.json()["targets"][0]["name"], "«spoof.dot»")
 
-                # 6. Raw-export RPC smuggle blocked (P0-2)
+                # 6. Raw-export RPC smuggle blocked
                 r_imp = await client.post(
                     "/rl/register",
                     json={"problem_id": "p_imp", "challenge_code": "theorem zero_one : 0 = 1 := by sorry\n"},
@@ -798,7 +798,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(r_after_smug.json()["results"][0]["status"], "rejected")
 
-                # 7. Candidate option sanitization (P1-1)
+                # 7. Candidate option sanitization
                 r_opt = await client.post(
                     "/rl/check",
                     json={
@@ -827,7 +827,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(opt_res["opt_debug"]["status"], "rejected", opt_res["opt_debug"])
                 self.assertEqual(opt_res["opt_safe"]["status"], "accepted", opt_res["opt_safe"])
 
-                # 8. Valid proofs with generated auxiliary decls (Opus M4 + Fable P2 + Astra P1-2) & @[init] ban
+                # 8. Valid proofs with generated auxiliary decls & @[init] ban
                 r_gen = await client.post(
                     "/rl/register",
                     json={"problem_id": "p_gen", "challenge_code": "theorem gen_t : True := by sorry\n"},
@@ -920,7 +920,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(gen_res[ok_id]["status"], "accepted", gen_res[ok_id])
                 self.assertEqual(gen_res["ban_init_attr"]["status"], "rejected", gen_res["ban_init_attr"])
 
-                # 9. Admin key enforcement on register & delete (P0-4)
+                # 9. Admin key enforcement on register & delete
                 app.state.rl_admin_key = "secret-admin-tok"
                 try:
                     r_no_auth = await client.post(
@@ -944,7 +944,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 finally:
                     app.state.rl_admin_key = None
 
-                # 10. DELETE propagates unregister_target to live Tier-2 daemons (P1-6)
+                # 10. DELETE propagates unregister_target to live Tier-2 daemons
                 async def _total_t2_registered() -> int:
                     ws = []
                     total = 0
@@ -967,7 +967,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 after_cnt = await _total_t2_registered()
                 self.assertLess(after_cnt, before_cnt)
 
-                # 11. Prometheus & JSON expose tier2_respawns_total (Opus H3)
+                # 11. Prometheus & JSON expose tier2_respawns_total
                 r_mj = await client.get("/metrics")
                 self.assertIn("tier2_respawns_total", r_mj.json()["rl"])
                 r_mp = await client.get("/metrics?format=prometheus")
@@ -1041,7 +1041,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
         finally:
             os.environ.pop("LEAN_RL_QUEUE_TIMEOUT_S", None)
 
-    async def test_round3_closure_cancellation_completeness_and_protocol(self) -> None:
+    async def test_spec_closure_cancellation_completeness_and_protocol(self) -> None:
         import asyncio
 
         app = self._make_app()
@@ -1049,7 +1049,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
             svc: RLCheckerService = app.state.rl_service
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-                # 1. Precompiled spec missing closure dependency -> 422 (P0-1 / RL-14i)
+                # 1. Precompiled spec missing closure dependency -> 422
                 r_uncon = await client.post(
                     "/rl/register",
                     json={
@@ -1071,7 +1071,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r_uncon.status_code, 422, r_uncon.text)
                 self.assertIn("unconstrained_spec_dependency", r_uncon.text)
 
-                # 2. String allow_opaque ("false") -> 422 (P0-1 / Astra P0-3)
+                # 2. String allow_opaque ("false") -> 422
                 r_str_ao = await client.post(
                     "/rl/register",
                     json={
@@ -1093,7 +1093,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(r_str_ao.status_code, 422, r_str_ao.text)
 
-                # 3. Empty allowed_axioms=[] preserved (not replaced by defaults) (Astra P2)
+                # 3. Empty allowed_axioms=[] preserved (not replaced by defaults)
                 r_empty_ax = await client.post(
                     "/rl/register",
                     json={
@@ -1116,7 +1116,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r_empty_ax.status_code, 200, r_empty_ax.text)
                 self.assertEqual(r_empty_ax.json()["allowed_axioms"], [])
 
-                # 4. Precompiled spec with open_holes rejected when allow_def_holes=False (Fable P1-3)
+                # 4. Precompiled spec with open_holes rejected when allow_def_holes=False
                 r_hole_src = await client.post(
                     "/rl/register",
                     json={
@@ -1213,7 +1213,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(r_neg_hole.status_code, 422, r_neg_hole.text)
 
-                # 6. Lossless «#a.b» & structured array target name (P1-2)
+                # 6. Lossless «#a.b» & structured array target name
                 r_hash = await client.post(
                     "/rl/register",
                     json={
@@ -1234,7 +1234,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(r_hash_chk.json()["results"][0]["status"], "accepted")
 
-                # 7. Opus #182 Note #1 completeness: @[simp] def match, struct default fields, deriving Repr/BEq/Hashable
+                # 7. Completeness: @[simp] def match, struct default fields, deriving Repr/BEq/Hashable
                 r_opus = await client.post(
                     "/rl/register",
                     json={
@@ -1271,7 +1271,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(r_opus_chk.json()["results"][0]["status"], "accepted", r_opus_chk.text)
 
-                # 8. Dual-payload XOR (code + raw_export) -> 422 (Astra P0-7)
+                # 8. Dual-payload XOR (code + raw_export) -> 422
                 r_xor = await client.post(
                     "/rl/check",
                     json={
@@ -1283,7 +1283,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(r_xor.status_code, 422, r_xor.text)
 
-                # 9. Reverse inductive delta check: Flag without Flag.rec -> invalid_export (Astra P0-5)
+                # 9. Reverse inductive delta check: Flag without Flag.rec -> invalid_export
                 r_norec = await client.post(
                     "/rl/check",
                     json={
@@ -1355,7 +1355,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(nr["status"], "invalid_export", nr)
                 self.assertIn("missing_delta_recursor:Flag.rec", nr["reasons"][0], nr)
 
-                # 10. Multi-worker idempotent re-register after overwrite (no spurious 409) (P0-2)
+                # 10. Multi-worker idempotent re-register after overwrite (no spurious 409)
                 r_mw1 = await client.post(
                     "/rl/register",
                     json={"problem_id": "p_mw", "challenge_code": "theorem tmw : 0 = 1 := by sorry\n"},
@@ -1389,7 +1389,7 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(r_mw_idem.status_code, 200, r_mw_idem.text)
 
-                # 11. Cancellation during delete_problem must NOT strand Tier-2 pool (P0-2 / Astra P0-6)
+                # 11. Cancellation during delete_problem must not strand Tier-2 pool
                 orig_flush = svc._flush_worker_unregisters
 
                 async def _cancel_once(w: Any, timeout: float) -> None:
@@ -1413,6 +1413,116 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                     },
                 )
                 self.assertEqual(r_alive.json()["results"][0]["status"], "accepted", r_alive.text)
+
+                # 12. User eq_* / match_* auto-targets preserved; multi-target omission rejected
+                r_eq_auto = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_eq_auto",
+                        "challenge_code": "theorem eq_add_zero : 0 + 0 = 0 := by sorry\n",
+                    },
+                )
+                self.assertEqual(r_eq_auto.status_code, 200, r_eq_auto.text)
+                self.assertEqual([t["name"] for t in r_eq_auto.json()["targets"]], ["eq_add_zero"])
+                r_eq_ok = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_eq_auto",
+                        "candidates": [{"id": "ok", "code": "theorem eq_add_zero : 0 + 0 = 0 := rfl\n"}],
+                    },
+                )
+                self.assertEqual(r_eq_ok.json()["results"][0]["status"], "accepted")
+
+                r_multi_eq = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_multi_eq",
+                        "challenge_code": (
+                            "theorem helper_ok : True := by sorry\n"
+                            "theorem eq_hard : 0 = 1 := by sorry\n"
+                        ),
+                    },
+                )
+                self.assertEqual(r_multi_eq.status_code, 200, r_multi_eq.text)
+                self.assertEqual(
+                    sorted(t["name"] for t in r_multi_eq.json()["targets"]),
+                    ["eq_hard", "helper_ok"],
+                )
+                r_omit = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_multi_eq",
+                        "candidates": [{"id": "omit", "code": "theorem helper_ok : True := trivial\n"}],
+                    },
+                )
+                self.assertEqual(r_omit.json()["results"][0]["status"], "rejected")
+
+                # 13. Precompiled spec omitting allowed_axioms respects explicit req.allowed_axioms=[]
+                r_omit_ax = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_omit_ax",
+                        "allowed_axioms": [],
+                        "spec": {
+                            "protocol": "lean_rl_delta/1",
+                            "problem_id": "p_omit_ax",
+                            "names": [["a"], ["s", 0, "goal_oa"], ["s", 0, "True"]],
+                            "levels": [],
+                            "exprs": [["co", 2, []]],
+                            "targets": [
+                                {"name": 1, "kind": "thm", "lparams": [], "type": 0, "allow_negation": False}
+                            ],
+                            "locked_defs": [],
+                        },
+                    },
+                )
+                self.assertEqual(r_omit_ax.status_code, 200, r_omit_ax.text)
+                self.assertEqual(r_omit_ax.json()["allowed_axioms"], [])
+
+                # 14. Explicit locked_defs on sorry-bodied def under allow_def_holes=True -> 422
+                r_lock_sorry = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_lock_sorry",
+                        "challenge_code": "def holeD : Nat := sorry\ntheorem t_hd : holeD = 0 := by sorry\n",
+                        "target_name": "t_hd",
+                        "locked_defs": ["holeD"],
+                        "allow_def_holes": True,
+                    },
+                )
+                self.assertEqual(r_lock_sorry.status_code, 422, r_lock_sorry.text)
+                self.assertIn("locked_decl_uses_sorry", r_lock_sorry.text)
+
+                # 15. allow_negation=True with def target -> 422
+                r_neg_def = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_neg_def",
+                        "challenge_code": "def dtarget : Nat := 1\n",
+                        "targets": [{"name": "dtarget", "kind": "def", "allow_negation": True}],
+                    },
+                )
+                self.assertEqual(r_neg_def.status_code, 422, r_neg_def.text)
+
+                # 16. Quoted «[anonymous]» target round-trips without colliding with Name.anonymous
+                r_anon = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_anon_lit",
+                        "challenge_code": "theorem «[anonymous]» : True := by sorry\n",
+                        "target_name": "«[anonymous]»",
+                    },
+                )
+                self.assertEqual(r_anon.status_code, 200, r_anon.text)
+                self.assertEqual(r_anon.json()["targets"][0]["name"], "«[anonymous]»")
+                r_anon_chk = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_anon_lit",
+                        "candidates": [{"id": "a_ok", "code": "theorem «[anonymous]» : True := trivial\n"}],
+                    },
+                )
+                self.assertEqual(r_anon_chk.json()["results"][0]["status"], "accepted", r_anon_chk.text)
 
 
 if __name__ == "__main__":
