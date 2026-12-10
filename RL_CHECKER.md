@@ -1,62 +1,172 @@
 # Warm Two-Tier RL Checker (`rl-checker`)
 
-Isolated warm two-tier RL verification service for `max-lean-server`, inspired by `LeanstralSafeVerify` and Lean `v4.35` `lake comparator`.
+Isolated, warm two-tier Lean 4 proof verification service for RL training on `max-lean-server`, inspired by [LeanstralSafeVerify](https://github.com/mistralai/LeanstralSafeVerify) and Lean `v4.35` `lake comparator`.
 
-## Architecture
+Candidate proof code is elaborated in sandboxed **Tier-1** workers and exported as a compact kernel-constant delta (`lean_rl_delta/1`). Only a separate **Tier-2** stock Lean kernel daemon—running without an interpreter, without environment extensions, and without candidate metaprogramming—can issue `accepted` (`reward = 1.0`).
 
-1. **`TargetRegistry` (`server/rl_registry.py` + `leancheck_register`)**
-   - Compiles trusted challenge specs once via stock `leancheck_register` against pinned base imports (`autoImplicit = false`, `Elab.async = false`) and persists effective problem `options` (including `autoImplicit = false`) into `RegisteredProblem` and `compute_spec_digest` (alongside `problem_id`).
-   - Locks the full transitive closure of user-facing challenge declarations and target-type dependencies (including `private def`, `inductive`, constructors, recursors + nested auxiliary recursors like `Rose.rec_1`, and statement-referenced `.match_*`), without dropping top-level user `_aux*` or proved sub-theorems. Both `leancheck_register` and `leancheck_tier2` validate spec dependency closure and reject unsatisfiable locked declarations (`axiom`, `unsafe`, `partial`, `sorryAx`, disallowed `opaque`), target/lock overlaps, and `allow_negation` with `open_holes`.
-   - Direct `def := sorry` holes (outer lambdas/mdata wrapping direct `sorryAx` only; composite `def := Nat.succ (by sorry)` is rejected!) are rejected by default (`422 def_holes_not_allowed`, including on precompiled `spec`); opt-in `allow_def_holes=true` tracks only direct `sorry`-bodied definitions in `open_holes` while keeping fixed verifier predicates strictly body-locked.
-   - Stored strictly outside Tier-2's replay `Kernel.Environment`; encodes `Name.num` losslessly as decimal strings (eliminating `orjson` `>2^53` float corruption), rejects base-name collisions and never-allowed axioms (`sorryAx`, `Lean.ofReduceBool`, `Lean.ofReduceNat`, `Lean.trustCompiler`), and rejects conflicting overwrites (`409`) unless `overwrite=true`.
+---
 
-2. **Tier-1 Warm Turbo Delta Exporter (`lean_rl/LeanRL/Tier1.lean`, `leancheck_tier1`)**
-   - Persistent NDJSON process loading base imports once (`--leak-env`), running synchronous main-thread elaboration (`processCommandsTier1Sync`, `Elab.async = false`, `infoState.enabled := false` unless `linter.*` set, draining `snapshotTasks` if candidate enables `Elab.async`), with local ST `deferredDropRef` RC teardown after `out.flush`.
-   - Supports Step 11–13 turbo acceleration strictly on sandboxed Tier-1: `--load-dynlib` native Mathlib tactics `.so`, sound `stx.eqWithInfo` command-level prefix reuse (`--prefix-cache-docs`, NO 2-cmd blind lookahead; `exportDeltaJsonString` & `detectForbiddenAttrs` ALWAYS diff against the original immutable `baseEnv`/`baseKEnv`!), optional Step 12 `flat_hash` + Step 12b `fast_rc_del` + `llvm-bolt-19` (`-icf=safe`) via `lean_rl/build_turbo_rl.sh`, and `spec_digest`-sticky Tier-1 HRW worker affinity + 4-band Bounded-LPT batch ordering.
-   - Writes single-pass framed responses on a private pipe (`--result-fd`, FD-4) with 128-bit cryptographic `rid` nonces and NDJSON newline injection guard, plus distinct cooperative cancel pipe (`--cancel-fd`, FD-3); child stdout/stderr are drained and discarded.
-   - Broker sanitizes candidate options via allowlist, rejects malformed/tabbed/unsupported headers (`malformed_or_unsupported_header`), applies expanded `_TAINT_RE` plus Tier-1 AST syntax-taint retirement, and enforces fail-closed `bwrap` (`unshare_pid=True`) with private-anonymous child-tree RSS watchdog.
+## Architecture & Strict TCB Split
 
-3. **Tier-2 Trusted Stock Warm Kernel Replay Daemon (`lean_rl/LeanRL/Tier2.lean`, `leancheck_tier2`)**
-   - **Strict TCB Split**: Built **exclusively from 100% unmodified stock upstream Lean `v4.34.0-rc1` C++** (`supportInterpreter = false`, NO Step 12/12b patches, NO BOLT, NO `-rdynamic`, stripped `LD_PRELOAD`/`LD_LIBRARY_PATH`; Linux 2 MiB ELF page alignment `-Wl,-z,max-page-size=0x200000` only).
-   - Never calls `enableInitializersExecution`; loads pinned base imports once with `loadExts := false`, `plugins := #[]`, `trustLevel := 0`; reads stdin via O(1)-attack-memory `readLineBounded` and rejects JSON scientific-notation/float bombs before `Json.parse`.
-   - Enforces strict check sequence on every candidate delta:
-     - **(a)** Require non-empty matching `spec_digest`; reject base-name collisions, duplicate declarations, and key/name mismatches before map construction.
-     - **(b)** Enforce declaration bans (`axiom`, `quot`, `unsafe`, `partial`, `opaque`, `forbidden_attrs`), pre-replay screening of `Lean.reduceBool`/`Lean.reduceNat`/`Lean.ofReduceBool`/`Lean.ofReduceNat`/`Lean.trustCompiler`/`sorryAx` (direct & base-transitive, BEFORE `addDeclCore` can enter `ir::run_boxed_kernel`), and inductive family prevalidation.
-     - **(c)** Reset C++ kernel thread-local heartbeat counter (`lean::reset_heartbeat()` via `c/kernel_hb_reset.c` + `c/kernel_hb_reset_cpp.cpp`) and replay onto a fresh branch of immutable `baseKEnv` via `Kernel.Environment.addDeclCore`, enforcing exact two-way set equality on ALL kernel-generated constants (including nested auxiliary recursors like `Rose.rec_1`) with `exprStructEq`-based `ctorValStructEq` / `recValStructEq` / `inductValStructEq`.
-     - **(d)** Match target qualified name, kind, `levelParams`, and exact structural `Expr` equality (`exprStructEq`) plus locked declarations (including `isRec`/`isReflexive` and `axiomValStructEq`) and `open_holes` against `TargetRegistry`.
-     - **(e)** Independently traverse full reachable type+value closure verifying every constant resolves in `base ∪ delta` (RC=1 linear `baseCacheRef` Tarjan SCC memoization) and every terminal axiom matches the pinned base identity in `{propext, Quot.sound, Classical.choice}`.
+```text
+Admin ──▶ POST /rl/register ──▶ leancheck_register (100% stock Lean)
+                                        │ compiles spec once (autoImplicit=false)
+                                        ▼
+                                 TargetRegistry  (stored strictly outside Tier-2 baseKEnv)
+                                        │ syncs spec_digest + locked_defs + targets
+                                        ▼
+RL    ──▶ POST /rl/check ──▶ Broker (server/rl_workers.py: spec_digest-sticky + 4-band Bounded-LPT)
+                                  │
+                    ┌─────────────┴─────────────┐
+                    ▼                           ▼
+         Tier-1: leancheck_tier1      Tier-2: leancheck_tier2
+         (UNTRUSTED, sandboxed)       (TRUSTED TCB: 100% stock Lean C++)
+         • fail-closed bwrap          • supportInterpreter=false, loadExts=false
+         • FD-4 result / FD-3 cancel  • trustLevel=0, initializers OFF
+         • prefix reuse + native .so  • no C++ runtime patches, no BOLT
+         • optional C++ overlay/BOLT  • replays delta onto immutable baseKEnv
+                    │                           │
+                    └─── lean_rl_delta/1 ──────▶│──▶ accepted (1.0) | rejected (0.0)
+```
 
-## HTTP API & Auth
+### 1. Target Registry (`server/rl_registry.py` + `leancheck_register`)
+- Compiles each trusted challenge once against pinned base imports (`autoImplicit = false`, `Elab.async = false`) and binds effective problem options and `problem_id` into a canonical `spec_digest` (`b2b128:...`).
+- Locks the full transitive closure of challenge declarations and target-type dependencies (`private def`, `inductive`, constructors, recursors including nested auxiliary recursors, and statement-referenced `.match_*`).
+- Rejects unsatisfiable locked declarations (`axiom`, `unsafe`, `partial`, `sorryAx`, disallowed `opaque`), base-name collisions, never-allowed axioms (`sorryAx`, `Lean.ofReduceBool`, `Lean.ofReduceNat`, `Lean.trustCompiler`), and conflicting overwrites (`409`) unless `overwrite=true`.
+- Rejects `def := sorry` holes by default (`422 def_holes_not_allowed`); opt-in `allow_def_holes=true` tracks only direct `sorry`-bodied definitions in `open_holes` while keeping fixed verifier predicates strictly body-locked.
 
-- `POST /rl/register` — Register problem spec from `challenge_code` (or pre-compiled `spec`). Protected by `LEAN_RL_ADMIN_KEY` (`X-RL-Admin-Key` or `Authorization: Bearer ...`, falling back to `LEAN_SERVER_API_KEY`). Defaults to `overwrite=false` (`409` on differing spec) and `allow_def_holes=false`.
-- `GET /rl/targets`, `GET /rl/targets/{problem_id}`, `DELETE /rl/targets/{problem_id}` — Inspect or remove registered problems (`DELETE` requires `LEAN_RL_ADMIN_KEY` and propagates `unregister_target` to Tier-2 workers).
-- `POST /rl/check` — Evaluate candidate `code` (or crafted `raw_export` only when explicitly opted in via `LEAN_RL_ALLOW_RAW_EXPORT=1`; defaults to OFF) batch with per-item fault isolation. Optional `expected_spec_digest` (enforced globally when `LEAN_RL_REQUIRE_SPEC_DIGEST=1`) returns `409` on mismatch.
+### 2. Tier 1 — Sandboxed Warm Elaborator (`lean_rl/LeanRL/Tier1.lean`, `leancheck_tier1`)
+- Warm NDJSON worker that loads base imports once (`--leak-env`), runs synchronous elaboration with deferred single-threaded RC teardown after response flush, and communicates over a dedicated result pipe (`--result-fd`, FD-4) with 128-bit cryptographic `rid` nonces plus a separate cooperative cancel pipe (`--cancel-fd`, FD-3).
+- Isolated inside fail-closed Linux `bwrap` (`--unshare-net --unshare-pid`), pinned to dedicated worker CPUs off CPU 0, and guarded by a private-anonymous child-tree RSS watchdog.
+- Supports Tier-1-only throughput accelerations: native tactics dynlibs (`--load-dynlib`), sound `stx.eqWithInfo` command-level prefix reuse (always exporting the delta against the original immutable `baseEnv`), optional custom Lean C++ runtime overlay (`flat_hash` + `fast_rc`) and `llvm-bolt` (`-icf=0`, `-split-eh`), plus `spec_digest`-sticky worker affinity and 4-band Bounded-LPT batch scheduling.
+- Any candidate matching regex or AST taint patterns (metaprogramming, IO, compiler attributes, environment mutation) retires its Tier-1 worker immediately after completion.
 
-### Per-Item Outcome Taxonomy (`status`)
+### 3. Tier 2 — Trusted Stock Kernel Replay Daemon (`lean_rl/LeanRL/Tier2.lean`, `leancheck_tier2`)
+- **Strict TCB Split**: Built **exclusively from 100% unmodified stock upstream Lean C++** (`supportInterpreter = false`, zero C++ runtime patches, zero BOLT, no `-rdynamic`, stripped `LD_PRELOAD`/`LD_LIBRARY_PATH`, Linux 2 MiB ELF alignment only).
+- Never calls `enableInitializersExecution`; loads pinned base imports once with `loadExts := false`, `plugins := #[]`, `trustLevel := 0`; reads stdin via O(1)-memory `readLineBounded` and prechecks JSON size, nesting depth, and numeric literals before parsing.
+- Enforces five checks in sequence on every candidate delta:
+  1. **Structural prevalidation (fail-fast)**: Validate JSON/DAG bounds, reject key mismatches, duplicate declarations, base-name collisions, malformed inductive families, and non-inductive dependency cycles before target lookup.
+  2. **Policy & pre-replay screening**: Verify matching `spec_digest`; reject forbidden compiler attributes (`implemented_by`, `extern`, `csimp`, `init`, `builtin_init`, `export`), `axiom`, `quot`, `unsafe`, `partial`, disallowed `opaque`, and direct or base-transitive references to `Lean.reduceBool`, `Lean.reduceNat`, `Lean.ofReduceBool`, `Lean.ofReduceNat`, `Lean.trustCompiler`, or `sorryAx` before `addDeclCore` executes.
+  3. **Kernel replay**: Reset the C++ kernel thread-local heartbeat counter (`lean::reset_heartbeat()`) and replay all delta declarations onto a fresh branch of immutable `baseKEnv` via `Kernel.Environment.addDeclCore`, verifying exact two-way set and structural equality on every kernel-generated constant (including nested auxiliary recursors).
+  4. **Specification matching**: Check exact name, kind, `levelParams`, and structural `Expr` equality (`exprStructEq`) for all targets, `open_holes`, and locked declarations against `TargetRegistry`.
+  5. **Complete closure & axiom allowlist**: Traverse the full reachable type + value dependency graph (with an in-place Tarjan SCC cache for base constants) and confirm every terminal axiom matches its pinned base identity in the allowlist (default: `{propext, Quot.sound, Classical.choice}`).
 
-| `status` | `verified` | `reward` | Meaning |
-|---|---:|---:|---|
-| `accepted` | `true` | `1.0` | Passed Tier-2 kernel replay, target/locked-def match, complete closure, and identity axiom allowlist |
-| `rejected` | `false` | `0.0` | Mathematical or policy rejection (elab error, `sorry`, mismatch, disallowed axiom/decl/attr/import/option) |
-| `invalid_export` | `false` | `0.0` | Malformed, oversized, deep, cyclic, truncated, duplicate, base-colliding, or unresolved AST export / frame violation |
-| `resource_limit` | `false` | `0.0` | Execution timeout, heartbeat limit, recursion limit, or RSS/OOM cap |
-| `cancelled` | `false` | `0.0` | Request cancelled or client disconnected |
-| `infra_error` | `false` | `0.0` | Queue timeout, worker spawn failure, or Tier-2 unavailable after bounded retry (fail-closed) |
+---
 
-### Metrics
+## Quickstart
 
-Exposed on `GET /metrics` (JSON & Prometheus):
-- `tier1_accepted_tier2_rejected_total`: reward-hacking alarm counter incremented whenever a Tier-1 pass is rejected by Tier-2.
-- `kimina_rl_checks_total{status="..."}`, `kimina_rl_tier1_fast_rejects_total`, `kimina_rl_tier2_checks_total`, `kimina_rl_tier2_respawns_total`, `kimina_rl_protocol_violations_total`, `kimina_rl_registered_targets`, `kimina_rl_tier1_ready`, `kimina_rl_tier2_ready`.
+### Build the RL Binaries
 
-## Building `lean_rl`
+Local build (macOS or Linux):
 
 ```bash
 ./lean_rl/build.sh
 ```
 
-On Linux production hosts with strict TCB split + optional Step 12/12b overlay and BOLT for Tier-1 ONLY:
+Linux production build with strict TCB split (100% stock Tier 2 & Register, optional custom C++ overlay and BOLT on Tier 1 only, gated by stock-vs-turbo export byte parity):
 
 ```bash
-./lean_rl/build_turbo_rl.sh --stock-sysroot <stock-v4.34.0-rc1> [--step12-overlay <zen5-sysroot>] [--bolt]
+./lean_rl/build_turbo_rl.sh \
+  --stock-sysroot <stock-lean-sysroot> \
+  [--tier1-sysroot <overlay-sysroot>] \
+  [--bolt] [--mathlib-dir <path/to/mathlib4>] [--dynlib-so <path/to/tactics.so>]
+```
+
+### Register a Problem & Check Candidates
+
+```bash
+# 1. Start the server (set LEAN_RL_ADMIN_KEY in production)
+LEAN_RL_ADMIN_KEY=secret-admin-key LEAN_RL_BASE_IMPORTS=Init \
+  python3 -m server
+
+# 2. Register a challenge problem
+curl -sS -X POST http://127.0.0.1:8000/rl/register \
+  -H 'Content-Type: application/json' \
+  -H 'X-RL-Admin-Key: secret-admin-key' \
+  -d '{
+    "problem_id": "add_comm_demo",
+    "challenge_code": "theorem add_comm_demo (a b : Nat) : a + b = b + a := by sorry"
+  }'
+
+# 3. Check candidate proofs
+curl -sS -X POST http://127.0.0.1:8000/rl/check \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "problem_id": "add_comm_demo",
+    "candidates": [
+      {"id": "c1", "code": "theorem add_comm_demo (a b : Nat) : a + b = b + a := Nat.add_comm a b"},
+      {"id": "c2", "code": "theorem add_comm_demo (a b : Nat) : a + b = b + a := by sorry"}
+    ]
+  }'
+```
+
+---
+
+## HTTP API & Outcomes
+
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `POST /rl/register` | `LEAN_RL_ADMIN_KEY` | Compile and register a problem from `challenge_code` or precompiled `spec` (`overwrite=false`, `allow_def_holes=false` by default). |
+| `GET /rl/targets` | `LEAN_SERVER_API_KEY` | List summaries of registered problems. |
+| `GET /rl/targets/{problem_id}` | `LEAN_SERVER_API_KEY` | Fetch summary and `spec_digest` for one problem. |
+| `DELETE /rl/targets/{problem_id}` | `LEAN_RL_ADMIN_KEY` | Delete a problem and propagate `unregister_target` to Tier-2 workers. |
+| `POST /rl/check` | `LEAN_SERVER_API_KEY` | Evaluate a batch of candidates (`1..512`) with per-item fault isolation. Optional `expected_spec_digest` returns `409` on mismatch. |
+
+`LEAN_RL_ADMIN_KEY` is accepted via `X-RL-Admin-Key` or `Authorization: Bearer ...` and falls back to `LEAN_SERVER_API_KEY` if unset.
+
+### Per-Item Outcome Taxonomy (`status`)
+
+| `status` | `verified` | `reward` | Meaning |
+|---|---:|---:|---|
+| `accepted` | `true` | `1.0` | Passed Tier-2 kernel replay, target/locked-def match, complete closure, and identity axiom allowlist. |
+| `rejected` | `false` | `0.0` | Mathematical or policy rejection (elaboration error, `sorry`, type/body mismatch, disallowed axiom/decl/attr/import/option). |
+| `invalid_export` | `false` | `0.0` | Malformed, oversized, deep, cyclic, truncated, duplicate, base-colliding, or unresolved export / wire-frame violation. |
+| `resource_limit` | `false` | `0.0` | Timeout, heartbeat limit, recursion-depth limit, or RSS/OOM cap. |
+| `cancelled` | `false` | `0.0` | Request cancelled or client disconnected. |
+| `infra_error` | `false` | `0.0` | Queue timeout, worker spawn failure, or Tier-2 unavailable after bounded retry (fail-closed). |
+
+---
+
+## Deployment Flags & Metrics
+
+### Key Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `LEAN_RL_ENABLED` | `1` | Enable or disable `/rl/*` endpoints and worker pools (`0` disables). |
+| `LEAN_RL_ADMIN_KEY` | unset | Admin key protecting `POST /rl/register` and `DELETE /rl/targets/{id}` (falls back to `LEAN_SERVER_API_KEY`). |
+| `LEAN_RL_BASE_IMPORTS` | `Mathlib` if present else `Init` | Comma-separated pinned base imports loaded once by all RL workers. |
+| `LEAN_RL_BWRAP` | auto (`1` on Linux if `bwrap` installed) | Fail-closed `bwrap` sandbox for Tier 1 (`1` requires `bwrap`, `0` disables). Also honors `LEAN_RL_REQUIRE_BWRAP=1`. |
+| `LEAN_RL_ALLOW_RAW_EXPORT` | `0` | Allow direct `raw_export` submissions to Tier 2 (keep `0` in production; enable only for testing/auditing). |
+| `LEAN_RL_REQUIRE_SPEC_DIGEST` | `0` | When `1`, every `POST /rl/check` must supply a matching `expected_spec_digest`. |
+| `LEAN_RL_TIER1_WORKERS` / `LEAN_RL_TIER2_WORKERS` | `4..8` / `2..4` | Maximum warm worker counts per tier (prewarm controlled by `LEAN_RL_PREWARM_TIER1` / `LEAN_RL_PREWARM_TIER2`, default `2`). |
+| `LEAN_RL_TIER1_ONE_SHOT` | `0` | Retire every Tier-1 worker after a single check when `1`. |
+| `LEAN_RL_TIER1_MAX_RSS_MB` | `4096` (Mathlib) / `1536` (Init) | Per-worker private-anonymous RSS cap (MiB) enforced by the Tier-1 watchdog. |
+| `LEAN_RL_QUEUE_TIMEOUT_S` / `LEAN_RL_STARTUP_TIMEOUT_S` | `20.0` / `90` | Pool queue wait timeout and worker startup timeout (seconds). |
+| `LEAN_RL_STOCK_SYSROOT` | pinned stock toolchain | Stock Lean sysroot used for Tier 2 and Register (and mounted read-only inside `bwrap`). |
+| `LEAN_RL_TIER1_SYSROOT` / `LEAN_RL_TIER1_LD_PRELOAD` | unset | Optional isolated Lean C++ overlay sysroot / `LD_PRELOAD` applied to Tier 1 only. |
+| `LEAN_RL_PRECOMPILED_SO` | unset | Colon-separated native tactics `.so` paths loaded into Tier 1 via `--load-dynlib`. |
+| `LEAN_RL_PREFIX_CACHE_DOCS` / `LEAN_RL_PREFIX_CACHE_RSS_MB` | `8` / `1400` | Tier-1 sound prefix-cache capacity and RSS trim threshold (`LEAN_RL_PROFILE=strict` forces `0`). |
+| `LEAN_RL_USE_HUGETEXT` / `LEAN_RL_HUGETEXT_DIR` | `1` / `/opt/leanhuge` | Auto-discover verified staged binaries (`leancheck_*` + `.src_b2b`); override individually via `LEAN_RL_{TIER1,TIER2,REGISTER}_BIN`. |
+
+### Observability (`GET /metrics`)
+
+Exposed in both JSON and Prometheus formats:
+- `tier1_accepted_tier2_rejected_total` — **reward-hacking alarm** incremented whenever a Tier-1 pass is rejected by Tier 2.
+- `kimina_rl_checks_total{status="..."}`, `kimina_rl_tier1_fast_rejects_total`, `kimina_rl_tier2_checks_total`, `kimina_rl_tier2_respawns_total`, `kimina_rl_protocol_violations_total`, `kimina_rl_registered_targets`, `kimina_rl_tier1_ready`, `kimina_rl_tier2_ready`.
+
+---
+
+## Verification
+
+Run unit tests and the 28-case adversarial exploit suite locally (`LEAN_RL_ALLOW_RAW_EXPORT=1` lets the suite's crafted raw-export attacks exercise Tier 2 directly; keep `0` in production):
+
+```bash
+PYTHONPATH=tests:. python3 -m unittest tests/test_rl_checker.py tests/test_header_parser.py -v
+
+LEAN_RL_ALLOW_RAW_EXPORT=1 LEAN_RL_BWRAP=0 LEAN_RL_BASE_IMPORTS=Init \
+  python3 verify/rl_exploit_suite.py \
+  --asgi server.main:app \
+  --repo-dir . \
+  --header-mode init
 ```

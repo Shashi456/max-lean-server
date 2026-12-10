@@ -979,8 +979,7 @@ unsafe def runMain (args : List String) : IO Unit := do
     IO.Process.exit 0
 
   let resultFd? := getFlagValue args "--result-fd"
-  let cancelFd? := (getFlagValue args "--cancel-fd").orElse fun _ => none
-  let cancelFd? ← match cancelFd? with
+  let cancelFd? ← match getFlagValue args "--cancel-fd" with
     | some s => pure (some s)
     | none => IO.getEnv "LEAN_RL_CANCEL_FD"
 
@@ -1001,7 +1000,7 @@ unsafe def runMain (args : List String) : IO Unit := do
     throw <| IO.userError s!"base_import_failed:\n{errs}"
 
   -- Keep both refs local to `runMain` (never `initialize` globals) so objects stay ST
-  -- and take Step 12b's fast single-threaded teardown path.
+  -- and take the fast single-threaded RC teardown path.
   let deferredDropRef ← IO.mkRef (none : Option Command.State)
   let prefixCacheRef ← IO.mkRef ({} : PrefixCacheState)
   let activeCancelRef? ← cancelFd?.bindM (watchCancelFd · resultFd?)

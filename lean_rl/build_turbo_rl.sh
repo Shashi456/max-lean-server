@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Strict TCB-split Linux builder for RL-Checker:
 #   - `leancheck_tier2` & `leancheck_register`: 100% unmodified STOCK upstream Lean v4.34.0-rc1 C++
-#     (2 MiB ELF alignment `-Wl,-z,max-page-size=0x200000` only; ZERO Step 12/12b patches, ZERO BOLT).
-#   - `leancheck_tier1`: isolated build with optional Step 12 `flat_hash` + Step 12b `fast_rc` overlay
-#     and optional `llvm-bolt-19` (`-icf=safe`), gated by stock-vs-turbo export byte parity + Tier-2 acceptance.
+#     (2 MiB ELF alignment `-Wl,-z,max-page-size=0x200000` only; zero C++ runtime patches, zero BOLT).
+#   - `leancheck_tier1`: isolated build with optional custom Lean C++ overlay (`flat_hash` + `fast_rc`)
+#     and optional `llvm-bolt` (`-icf=0`, `-split-eh`), gated by stock-vs-turbo export byte parity + Tier-2 acceptance.
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,7 +23,7 @@ usage() {
   cat <<'EOF'
 Usage: build_turbo_rl.sh [options]
   --stock-sysroot <dir>   Pinned stock upstream Lean v4.34.0-rc1 sysroot (Tier 2 & Register)
-  --step12-overlay <dir>  Optional Step 12/12b turbo Lean sysroot (Tier 1 ONLY)
+  --tier1-sysroot <dir>   Optional custom Lean C++ overlay sysroot for Tier 1 ONLY (alias: --step12-overlay)
   --stage-dir <dir>       HugeText output dir (default: /opt/leanhuge)
   --bolt                  Run llvm-bolt PGO on leancheck_tier1 ONLY (instrumentation, -icf=0)
   --mathlib-dir <dir>     Optional Mathlib project dir for Mathlib-representative BOLT training
@@ -35,7 +35,7 @@ EOF
 while [ $# -gt 0 ]; do
   case "$1" in
     --stock-sysroot) STOCK_SYS="$2"; shift 2 ;;
-    --step12-overlay) TIER1_SYS="$2"; shift 2 ;;
+    --tier1-sysroot|--step12-overlay) TIER1_SYS="$2"; shift 2 ;;
     --stage-dir) STAGE_DIR="$2"; shift 2 ;;
     --bolt) USE_BOLT=1; shift ;;
     --mathlib-dir) MATHLIB_DIR="$2"; shift 2 ;;

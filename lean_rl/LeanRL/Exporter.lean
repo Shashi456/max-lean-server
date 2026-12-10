@@ -141,8 +141,8 @@ def extractDeltaConstants (baseKEnv candKEnv : Kernel.Environment) : Array (Name
 
   return kept.qsort fun a b => Name.quickLt a.1 b.1
 
-def exportDeltaJsonString (baseEnv candEnv : Environment) :
-    Except String (String × Nat × Nat × Array ForbiddenAttr) := do
+private def exportDeltaCore (baseEnv candEnv : Environment) :
+    Except String (Json × String × Nat × Nat × Array ForbiddenAttr) := do
   let baseKEnv := baseEnv.checked.get
   let candKEnv := candEnv.checked.get
   let decls := extractDeltaConstants baseKEnv candKEnv
@@ -154,21 +154,16 @@ def exportDeltaJsonString (baseEnv candEnv : Environment) :
   let serialized := Json.compress exportJson
   if serialized.utf8ByteSize > maxExportBytes then
     throw "export_too_large"
-  return (serialized, decls.size, exprCount, forbidden)
+  return (exportJson, serialized, decls.size, exprCount, forbidden)
+
+def exportDeltaJsonString (baseEnv candEnv : Environment) :
+    Except String (String × Nat × Nat × Array ForbiddenAttr) := do
+  let (_, serialized, declCount, exprCount, forbidden) ← exportDeltaCore baseEnv candEnv
+  return (serialized, declCount, exprCount, forbidden)
 
 def exportDeltaJson (baseEnv candEnv : Environment) :
     Except String (Json × Nat × Nat × Array ForbiddenAttr) := do
-  let baseKEnv := baseEnv.checked.get
-  let candKEnv := candEnv.checked.get
-  let decls := extractDeltaConstants baseKEnv candKEnv
-  let mut deltaNames : Std.HashSet Name := {}
-  for (n, _) in decls do
-    deltaNames := deltaNames.insert n
-  let forbidden := detectForbiddenAttrs baseEnv candEnv deltaNames
-  let (exportJson, exprCount) ← encodeDeltaExport decls forbidden
-  let serialized := Json.compress exportJson
-  if serialized.utf8ByteSize > maxExportBytes then
-    throw "export_too_large"
-  return (exportJson, decls.size, exprCount, forbidden)
+  let (exportJson, _, declCount, exprCount, forbidden) ← exportDeltaCore baseEnv candEnv
+  return (exportJson, declCount, exprCount, forbidden)
 
 end LeanRL

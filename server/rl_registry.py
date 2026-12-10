@@ -32,52 +32,36 @@ class RegisteredProblem:
 
     def to_summary(self) -> dict[str, Any]:
         return {
-            "problem_id": self.problem_id,
-            "spec_digest": self.spec_digest,
-            "base_imports": list(self.base_imports),
-            "targets": list(self.targets),
-            "locked_defs": list(self.locked_defs),
-            "open_holes": list(self.open_holes),
-            "has_def_holes": self.has_def_holes,
-            "allowed_axioms": list(self.allowed_axioms),
-            "allow_opaque": self.allow_opaque,
-            "options": dict(self.options),
+            "problem_id": self.problem_id, "spec_digest": self.spec_digest,
+            "base_imports": list(self.base_imports), "targets": list(self.targets),
+            "locked_defs": list(self.locked_defs), "open_holes": list(self.open_holes),
+            "has_def_holes": self.has_def_holes, "allowed_axioms": list(self.allowed_axioms),
+            "allow_opaque": self.allow_opaque, "options": dict(self.options),
         }
 
 
 def compute_spec_digest(
-    *,
-    base_imports: list[str] | tuple[str, ...],
-    spec_json: dict[str, Any],
-    problem_id: str | None = None,
-    options: Mapping[str, Any] | None = None,
+    *, base_imports: list[str] | tuple[str, ...], spec_json: dict[str, Any], problem_id: str | None = None, options: Mapping[str, Any] | None = None
 ) -> str:
-    raw_allow_opaque = spec_json.get("allow_opaque")
-    if raw_allow_opaque is not None and not isinstance(raw_allow_opaque, bool):
+    raw_ao, raw_hh = spec_json.get("allow_opaque"), spec_json.get("has_def_holes")
+    if raw_ao is not None and not isinstance(raw_ao, bool):
         raise ValueError("invalid_allow_opaque")
-    raw_has_holes = spec_json.get("has_def_holes")
-    if raw_has_holes is not None and not isinstance(raw_has_holes, bool):
+    if raw_hh is not None and not isinstance(raw_hh, bool):
         raise ValueError("invalid_has_def_holes")
     open_holes = spec_json.get("open_holes") or []
-    if raw_has_holes is True and not open_holes:
+    if raw_hh is True and not open_holes:
         raise ValueError("inconsistent_has_def_holes")
-    eff_problem_id = problem_id if problem_id is not None else spec_json.get("problem_id", "")
     raw_opts = options if options is not None else spec_json.get("options")
-    eff_options = dict(raw_opts) if isinstance(raw_opts, Mapping) else {}
     canonical = {
         "protocol": str(spec_json.get("protocol", "")),
-        "problem_id": str(eff_problem_id or ""),
+        "problem_id": str((problem_id if problem_id is not None else spec_json.get("problem_id", "")) or ""),
         "base_imports": list(base_imports),
-        "options": eff_options,
-        "names": spec_json.get("names", []),
-        "levels": spec_json.get("levels", []),
-        "exprs": spec_json.get("exprs", []),
-        "targets": spec_json.get("targets", []),
-        "locked_defs": spec_json.get("locked_defs", []),
-        "open_holes": open_holes,
-        "has_def_holes": bool(open_holes),
+        "options": dict(raw_opts) if isinstance(raw_opts, Mapping) else {},
+        "names": spec_json.get("names", []), "levels": spec_json.get("levels", []), "exprs": spec_json.get("exprs", []),
+        "targets": spec_json.get("targets", []), "locked_defs": spec_json.get("locked_defs", []),
+        "open_holes": open_holes, "has_def_holes": bool(open_holes),
         "allowed_axioms": spec_json.get("allowed_axioms", list(DEFAULT_ALLOWED_AXIOMS)),
-        "allow_opaque": bool(raw_allow_opaque) if raw_allow_opaque is not None else False,
+        "allow_opaque": bool(raw_ao) if raw_ao is not None else False,
     }
     raw = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return "b2b128:" + hashlib.blake2b(raw, digest_size=16).hexdigest()
@@ -89,11 +73,7 @@ class TargetRegistry:
 
     def put(self, problem: RegisteredProblem, *, overwrite: bool = False) -> RegisteredProblem:
         existing = self._items.get(problem.problem_id)
-        if (
-            existing is not None
-            and not overwrite
-            and (existing.spec_digest != problem.spec_digest or existing.options != problem.options)
-        ):
+        if existing is not None and not overwrite and (existing.spec_digest != problem.spec_digest or existing.options != problem.options):
             raise KeyError(f"Problem already registered with different spec: {problem.problem_id}")
         self._items[problem.problem_id] = problem
         return problem
