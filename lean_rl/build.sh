@@ -24,8 +24,12 @@ mkdir -p .lake/build/lib/lean/LeanRL .lake/build/ir/LeanRL .lake/build/obj .lake
 
 LEAN="$SYS/bin/lean"
 CC="$SYS/bin/clang"
+CXX="$SYS/bin/clang++"
 if [ ! -x "$CC" ]; then
   CC="clang"
+fi
+if [ ! -x "$CXX" ]; then
+  CXX="clang++"
 fi
 
 export LEAN_PATH="$DIR/.lake/build/lib/lean:${LEAN_PATH:-}"
@@ -43,38 +47,89 @@ CFLAGS=(
   -DNDEBUG
   -Wno-unused-command-line-argument
 )
-LDFLAGS=(
+CXXFLAGS=(
+  -I "$SYS/include"
+  -O2
+  -DNDEBUG
+  -Wno-unused-command-line-argument
+)
+LDFLAGS_COMMON=(
   -L "$SYS/lib/lean"
   -L "$SYS/lib"
   -lleanshared
   -lInit_shared
   "-Wl,-rpath,$SYS/lib/lean"
 )
+LDFLAGS_INTERP=()
+LDFLAGS_TIER1=()
+LDFLAGS_STOCK_ONLY=()
 
+HOST_CC="$CC"
+C_HOST_FLAGS=(
+  -I "$SYS/include"
+  -O2
+  -DNDEBUG
+  -Wno-unused-command-line-argument
+)
 if [ "$(uname -s)" = "Darwin" ]; then
   SDK="$(xcrun --show-sdk-path 2>/dev/null || echo "")"
   CFLAGS+=(--sysroot "$SYS" -nostdinc -isystem "$SYS/include/clang")
-  if [ -n "$SDK" ]; then
-    LDFLAGS+=(-fuse-ld=lld -L "$SDK/usr/lib" -lSystem -Wl,-export_dynamic)
-  else
-    LDFLAGS+=(-fuse-ld=lld --sysroot "$SYS" -L "$SYS/lib/libc" -lSystem -Wl,-export_dynamic)
+  if [ -x /usr/bin/clang ]; then
+    HOST_CC="/usr/bin/clang"
   fi
+  if [ -n "$SDK" ]; then
+    LDFLAGS_COMMON+=(-fuse-ld=lld -L "$SDK/usr/lib" -lSystem)
+    CXXFLAGS+=(-isysroot "$SDK")
+    C_HOST_FLAGS+=(-isysroot "$SDK")
+  else
+    LDFLAGS_COMMON+=(-fuse-ld=lld --sysroot "$SYS" -L "$SYS/lib/libc" -lSystem)
+    C_HOST_FLAGS+=(-isystem "$SYS/include/clang")
+  fi
+  LDFLAGS_INTERP+=(-Wl,-export_dynamic)
 else
-  LDFLAGS+=(-lm -ldl -lpthread -rdynamic)
+  LDFLAGS_COMMON+=(-lm -ldl -lpthread)
+  LDFLAGS_INTERP+=(-rdynamic)
+  LDFLAGS_TIER1+=(-Wl,--emit-relocs -Wl,-z,max-page-size=0x200000)
+  LDFLAGS_STOCK_ONLY+=(-Wl,-z,max-page-size=0x200000)
 fi
 
 for mod in Protocol Exporter Tier1 Tier2 Register; do
   "$CC" "${CFLAGS[@]}" -c ".lake/build/ir/LeanRL/${mod}.c" -o ".lake/build/obj/${mod}.o"
 done
 
-for entry in "leancheck_tier1:Tier1" "leancheck_tier2:Tier2" "leancheck_register:Register"; do
-  bin="${entry%%:*}"
-  mod="${entry##*:}"
-  "$CC" -o ".lake/build/bin/${bin}" \
-    .lake/build/obj/Protocol.o \
-    .lake/build/obj/Exporter.o \
-    ".lake/build/obj/${mod}.o" \
-    "${LDFLAGS[@]}"
-done
+"$HOST_CC" "${C_HOST_FLAGS[@]}" -c "c/kernel_hb_reset.c" -o ".lake/build/obj/kernel_hb_reset.o"
+"$CXX" -O2 -DNDEBUG -Wno-unused-command-line-argument -c "c/kernel_hb_reset_cpp.cpp" -o ".lake/build/obj/kernel_hb_reset_cpp.o"
+
+# Tier 1: interpreter + dynlib + emit-relocs (for optional BOLT on Linux)
+"$CC" -o ".lake/build/bin/leancheck_tier1" \
+  .lake/build/obj/Protocol.o \
+  .lake/build/obj/Exporter.o \
+  .lake/build/obj/Tier1.o \
+  .lake/build/obj/kernel_hb_reset.o \
+  .lake/build/obj/kernel_hb_reset_cpp.o \
+  "${LDFLAGS_COMMON[@]}" \
+  ${LDFLAGS_INTERP[@]+"${LDFLAGS_INTERP[@]}"} \
+  ${LDFLAGS_TIER1[@]+"${LDFLAGS_TIER1[@]}"}
+
+# Tier 2: NO export-dynamic / NO interpreter / NO BOLT relocs; links stock kernel heartbeat reset shim
+"$CC" -o ".lake/build/bin/leancheck_tier2" \
+  .lake/build/obj/Protocol.o \
+  .lake/build/obj/Exporter.o \
+  .lake/build/obj/Tier2.o \
+  .lake/build/obj/kernel_hb_reset.o \
+  .lake/build/obj/kernel_hb_reset_cpp.o \
+  "${LDFLAGS_COMMON[@]}" \
+  ${LDFLAGS_STOCK_ONLY[@]+"${LDFLAGS_STOCK_ONLY[@]}"}
+
+# Register: stock trusted elaborator (NO BOLT relocs)
+"$CC" -o ".lake/build/bin/leancheck_register" \
+  .lake/build/obj/Protocol.o \
+  .lake/build/obj/Exporter.o \
+  .lake/build/obj/Register.o \
+  .lake/build/obj/kernel_hb_reset.o \
+  .lake/build/obj/kernel_hb_reset_cpp.o \
+  "${LDFLAGS_COMMON[@]}" \
+  ${LDFLAGS_INTERP[@]+"${LDFLAGS_INTERP[@]}"} \
+  ${LDFLAGS_STOCK_ONLY[@]+"${LDFLAGS_STOCK_ONLY[@]}"}
 
 ls -lh .lake/build/bin/leancheck_tier1 .lake/build/bin/leancheck_tier2 .lake/build/bin/leancheck_register

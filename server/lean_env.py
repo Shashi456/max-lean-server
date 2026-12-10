@@ -578,6 +578,7 @@ def build_bwrap_prefix(
     lean_path: str = "",
     *,
     ld_library_path: str = "",
+    extra_ro_paths: tuple[str, ...] = (),
     unshare_pid: bool = True,
     bwrap_bin: str | None = None,
 ) -> list[str] | None:
@@ -610,7 +611,7 @@ def build_bwrap_prefix(
 
     # Read-only Lean toolchain, REPL binary parent, project_dir, LEAN_PATH, and LD_LIBRARY_PATH roots
     ro_paths: list[str] = []
-    for raw in (lean_sysroot, os.path.dirname(os.path.realpath(repl_bin)), project_dir):
+    for raw in (lean_sysroot, os.path.dirname(os.path.realpath(repl_bin)), project_dir, *extra_ro_paths):
         if raw and os.path.exists(raw):
             ro_paths.append(os.path.realpath(raw))
     for path_var in (lean_path, ld_library_path):

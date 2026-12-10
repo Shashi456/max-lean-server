@@ -166,9 +166,14 @@ def _skip_trivia(code: str, pos: int, n: int) -> int:
     """
     while pos < n:
         ch = code[pos]
-        if ch in (" ", "\r", "\n"):
+        if ch in (" ", "\n"):
             pos += 1
             continue
+        if ch == "\r":
+            if pos + 1 < n and code[pos + 1] == "\n":
+                pos += 2
+                continue
+            raise ValueError("Lone carriage return is not valid Lean 4 header whitespace")
         if ch == "\t":
             raise ValueError("Tab character is not valid Lean 4 whitespace")
         if ch == "-" and pos + 1 < n and code[pos + 1] == "-":
@@ -616,17 +621,19 @@ def inject_options_into_whole_file(
         sep = "" if hdr.endswith("\n") else "\n"
         return f"{hdr}{sep}{cmd_str}\n{rest}", True
 
-    # `WHOLE_FILE_FRESH`: scan lines to insert right after the last header/import line
-    lines = code.splitlines(keepends=True)
+    # `WHOLE_FILE_FRESH`: scan `\n`-delimited lines (never Unicode splitlines) to insert right after imports
+    parts = code.split("\n")
+    lines = [p + "\n" for p in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
     insert_after = 0
     in_block_comment = 0
     for idx, ln in enumerate(lines):
         s = ln.strip()
+        was_in_block = in_block_comment > 0
         if "/*" not in s and "/-" in s:
-            in_block_comment += s.count("/-") - s.count("-/")
+            in_block_comment = max(0, in_block_comment + s.count("/-") - s.count("-/"))
         elif "-/" in s and in_block_comment > 0:
             in_block_comment = max(0, in_block_comment - s.count("-/"))
-        if in_block_comment > 0 or not s or s.startswith("--"):
+        if was_in_block or in_block_comment > 0 or not s or s.startswith("--") or (s.startswith("/-") and s.endswith("-/")):
             continue
         if _HEADER_LINE_PREFIX_RE.match(s):
             insert_after = idx + 1

@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
+import hashlib
 import os
 from pathlib import Path
 import re
 import shutil
 import signal
+import sys
 import time
 from typing import Any
 
@@ -39,17 +41,34 @@ _NEVER_ALLOWED_AXIOMS = frozenset({
     "Lean.trustCompiler",
 })
 
+DEFAULT_RL_MIMALLOC_ENV: dict[str, str] = {
+    "MIMALLOC_ALLOW_THP": "1",
+    "MIMALLOC_ALLOW_LARGE_OS_PAGES": "1",
+    "MIMALLOC_EAGER_COMMIT": "1",
+    "MIMALLOC_ARENA_EAGER_COMMIT": "1",
+    "MIMALLOC_PURGE_DELAY": "-1",
+    "MIMALLOC_PURGE_DECOMMITS": "0",
+}
+
 _TAINT_RE = re.compile(
-    r"\b(?:run_elab|run_cmd|run_tac|run_meta|by_elab|term_elab|command_elab|tactic|simproc|"
+    r"\b(?:run_elab|run_cmd|run_tac|run_meta|by_elab|term_elab|command_elab|tactic|"
+    r"simproc|simproc_decl|dsimproc|dsimproc_decl|declare_aesop_rule_sets|"
+    r"register_simp_attr|register_label_attr|register_option|inheritedTraceOptions|lintersRef|"
     r"elab|elab_rules|macro|macro_rules|syntax|initialize|builtin_initialize|unsafe|extern|"
     r"implemented_by|csimp|modifyEnv|setEnv|addDecl|IO|BaseIO|System)\b|"
-    r"#eval\b|debug\.skipKernelTC|/dev/|/proc/|@\[\s*(?:builtin_)?init\b"
+    r"#eval\b|debug\.skipKernelTC|/dev/|/proc/|"
+    r"@\[[^\]]*\b(?:(?:builtin_)?init|delab|norm_num|export)\b|"
+    r"\battribute\s*\[[^\]]*\b(?:builtin_)?init\b"
 )
 
 _HEAVY_RE = re.compile(
     r"\bmaxHeartbeats\b|\bwhile\b|\bIO\.sleep\b|\bpartial\s+def\b|"
     r"\brepeat\s*\(|\bByteArray\b|\bArray\.(?:mkArray|replicate)\b|\bList\.replicate\b|"
     r"#eval\b|\brun_elab\b|\bIO\.Process\b"
+)
+
+_COSTLY_TACTIC_RE = re.compile(
+    r"\b(?:omega|linarith|nlinarith|ring|ring_nf|aesop|decide|norm_num|simp|field_simp|positivity|polyrith|grind)\b"
 )
 
 _SAFE_OPT_EXACT = frozenset({
@@ -98,6 +117,44 @@ def _is_heavy_candidate(code: str, options: dict[str, Any] | None = None) -> boo
     return False
 
 
+def _splitmix64(x: int) -> int:
+    z = (x + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+
+def _hrw_score(scope_key: str, worker_id: int) -> int:
+    anchor = int.from_bytes(
+        hashlib.blake2b(scope_key.encode("utf-8"), digest_size=8).digest(), "little"
+    )
+    return _splitmix64(anchor ^ ((worker_id + 1) * 0x9E3779B97F4A7C15))
+
+
+def _predict_candidate_cost(code: str, options: dict[str, Any] | None = None) -> int:
+    base = len(code) + 40 * code.count("\n")
+    tactic_hits = len(_COSTLY_TACTIC_RE.findall(code))
+    cost = base + tactic_hits * 800
+    if options and isinstance(options.get("maxHeartbeats"), int) and options["maxHeartbeats"] > 400000:
+        cost += 4000
+    return cost
+
+
+def _bounded_lpt_band_key(cand: RLCandidateIn, idx: int) -> tuple[int, int, int]:
+    """4-band Bounded-LPT batch order: fast raw exports & light proofs first (LPT within band),
+    isolating heavy/tainted candidates behind light work so fast-lane reserve stays responsive."""
+    if cand.raw_export is not None:
+        raw_sz = len(cand.raw_export) if isinstance(cand.raw_export, str) else 4096
+        return (0, -raw_sz, idx)
+    code = cand.code or ""
+    if _is_tainted_candidate(code) or _is_heavy_candidate(code, cand.options):
+        return (3, -_predict_candidate_cost(code, cand.options), idx)
+    cost = _predict_candidate_cost(code, cand.options)
+    if cost >= 2400:
+        return (1, -cost, idx)
+    return (2, -cost, idx)
+
+
 def _json_depth_exceeds(obj: Any, max_depth: int = 64) -> bool:
     stack: list[tuple[Any, int]] = [(obj, 1)]
     while stack:
@@ -144,24 +201,96 @@ def _sanitize_candidate_options(
     return merged, None
 
 
+def _proc_descendant_pids(root_pid: int) -> list[int]:
+    pids: list[int] = [root_pid]
+    seen: set[int] = {root_pid}
+    stack: list[int] = [root_pid]
+    while stack:
+        cur = stack.pop()
+        task_dir = Path(f"/proc/{cur}/task")
+        if not task_dir.is_dir():
+            continue
+        try:
+            for tid_entry in task_dir.iterdir():
+                cfile = tid_entry / "children"
+                try:
+                    raw = cfile.read_text(encoding="ascii")
+                except OSError:
+                    continue
+                for tok in raw.split():
+                    if tok.isdigit():
+                        cpid = int(tok)
+                        if cpid not in seen:
+                            seen.add(cpid)
+                            pids.append(cpid)
+                            stack.append(cpid)
+        except OSError:
+            continue
+    return pids
+
+
 def _read_rss_kb(pid: int) -> int:
+    """Measure private anonymous RSS (res - shr) across `pid` and descendants (bwrap-aware)."""
+    if Path(f"/proc/{pid}/statm").is_file():
+        page_sz = os.sysconf("SC_PAGE_SIZE")
+        total_kb = 0
+        for p in _proc_descendant_pids(pid):
+            try:
+                with open(f"/proc/{p}/statm", "rb") as f:
+                    parts = f.read().split()
+                if len(parts) > 2:
+                    priv_pages = max(0, int(parts[1]) - int(parts[2]))
+                    total_kb += (priv_pages * page_sz) // 1024
+                elif len(parts) > 1:
+                    total_kb += (int(parts[1]) * page_sz) // 1024
+            except OSError:
+                continue
+        return total_kb
     try:
-        with open(f"/proc/{pid}/statm", "rb") as f:
-            parts = f.read().split()
-        if len(parts) > 1:
-            return (int(parts[1]) * os.sysconf("SC_PAGE_SIZE")) // 1024
-    except OSError:
-        pass
-    try:
-        return psutil.Process(pid).memory_info().rss // 1024
+        proc = psutil.Process(pid)
+        total = proc.memory_info().rss
+        for child in proc.children(recursive=True):
+            try:
+                total += child.memory_info().rss
+            except Exception:
+                pass
+        return total // 1024
     except Exception:
         return 0
 
 
-def _build_worker_env(
+def _safe_is_dir(p: str | Path) -> bool:
+    try:
+        return os.path.isdir(p)
+    except OSError:
+        return False
+
+
+def _resolve_stock_sysroot(launch_spec: Any | None, lean_version: str) -> str:
+    explicit = os.environ.get("LEAN_RL_STOCK_SYSROOT", "").strip()
+    if explicit and _safe_is_dir(explicit):
+        return explicit
+    tc = lean_version.split(":")[-1].strip() or "v4.34.0-rc1"
+    cand = Path.home() / ".elan" / "toolchains" / f"leanprover--lean4---{tc}"
+    if _safe_is_dir(cand):
+        return str(cand)
+    if launch_spec is not None and isinstance(getattr(launch_spec, "env", None), dict):
+        s = str(launch_spec.env.get("LEAN_SYSROOT", "")).strip()
+        if s and _safe_is_dir(s):
+            return s
+    env_sys = os.environ.get("LEAN_SYSROOT", "").strip()
+    return env_sys if env_sys and _safe_is_dir(env_sys) else ""
+
+
+def _build_stock_env(
     launch_spec: Any | None,
     lean_version: str,
 ) -> dict[str, str]:
+    """Build stripped environment for trusted stock roles (`leancheck_tier2`, `leancheck_register`).
+
+    Never inherits `LD_PRELOAD` or `LD_LIBRARY_PATH` from turbo/Tier-1 builds so Tier 2 always
+    executes against the pinned stock upstream Lean v4.34.0-rc1 runtime.
+    """
     env: dict[str, str] = {}
     if launch_spec is not None and isinstance(getattr(launch_spec, "env", None), dict):
         for k, v in launch_spec.env.items():
@@ -176,15 +305,21 @@ def _build_worker_env(
             if k.startswith("MIMALLOC_"):
                 env[k] = v
 
-    if not env.get("LEAN_SYSROOT"):
-        tc = lean_version.split(":")[-1].strip() or "v4.34.0-rc1"
-        cand = Path.home() / ".elan" / "toolchains" / f"leanprover--lean4---{tc}"
-        if cand.is_dir():
-            env["LEAN_SYSROOT"] = str(cand)
-            tc_bin = str(cand / "bin")
-            old_path = env.get("PATH", "")
-            if tc_bin not in old_path.split(":"):
-                env["PATH"] = f"{tc_bin}:{old_path}" if old_path else tc_bin
+    # Strip ambient loader overrides from trusted roles (strict TCB boundary).
+    env.pop("LD_PRELOAD", None)
+    env.pop("LD_LIBRARY_PATH", None)
+    env.pop("DYLD_INSERT_LIBRARIES", None)
+
+    stock_sys = _resolve_stock_sysroot(launch_spec, lean_version)
+    if stock_sys:
+        env["LEAN_SYSROOT"] = stock_sys
+        tc_bin = str(Path(stock_sys) / "bin")
+        old_path = env.get("PATH", "")
+        if tc_bin not in old_path.split(":"):
+            env["PATH"] = f"{tc_bin}:{old_path}" if old_path else tc_bin
+
+    for mk, mv in DEFAULT_RL_MIMALLOC_ENV.items():
+        env.setdefault(mk, os.environ.get(mk, mv))
 
     env["LEAN_NUM_THREADS"] = "1"
     env.pop("LEAN_SERVER_API_KEY", None)
@@ -192,12 +327,61 @@ def _build_worker_env(
     return env
 
 
+def _build_tier1_env(
+    launch_spec: Any | None,
+    lean_version: str,
+) -> dict[str, str]:
+    """Build isolated environment for sandboxed `leancheck_tier1` (supports turbo sysroot & dynlibs)."""
+    env = _build_stock_env(launch_spec, lean_version)
+    t1_sys = os.environ.get("LEAN_RL_TIER1_SYSROOT", "").strip()
+    if t1_sys and os.path.isdir(t1_sys):
+        env["LEAN_SYSROOT"] = t1_sys
+        tc_bin = str(Path(t1_sys) / "bin")
+        old_path = env.get("PATH", "")
+        if tc_bin not in old_path.split(":"):
+            env["PATH"] = f"{tc_bin}:{old_path}" if old_path else tc_bin
+        lib_lean = str(Path(t1_sys) / "lib" / "lean")
+        if os.path.isdir(lib_lean):
+            env["LD_LIBRARY_PATH"] = lib_lean
+    t1_preload = os.environ.get("LEAN_RL_TIER1_LD_PRELOAD", "").strip()
+    if t1_preload and os.path.isfile(t1_preload):
+        env["LD_PRELOAD"] = t1_preload
+    for key in ("LEAN_RL_PRECOMPILED_SO", "LEAN_SERVER_PRECOMPILED_SO", "LEAN_RL_PROFILE", "LEAN_RL_PREFIX_CACHE_DOCS", "LEAN_RL_PREFIX_CACHE_RSS_MB"):
+        v = os.environ.get(key, "").strip()
+        if v:
+            env[key] = v
+    return env
+
+
+def _verify_hugetext_binary(bin_path: Path) -> bool:
+    if not (bin_path.is_file() and os.access(bin_path, os.X_OK)):
+        return False
+    b2b_file = bin_path.with_name(bin_path.name + ".src_b2b")
+    if b2b_file.is_file():
+        try:
+            expected = b2b_file.read_text(encoding="utf-8").strip()
+            actual = hashlib.blake2b(bin_path.read_bytes(), digest_size=16).hexdigest()
+            return bool(expected) and actual == expected
+        except OSError:
+            return False
+    return True
+
+
 def _discover_rl_bins(repo_root: Path) -> tuple[Path | None, Path | None, Path | None]:
     default_dir = repo_root / "lean_rl" / ".lake" / "build" / "bin"
+    use_huge = os.environ.get("LEAN_RL_USE_HUGETEXT", "1").strip().lower() not in ("0", "false", "no", "off")
+    huge_dir = Path(os.environ.get("LEAN_RL_HUGETEXT_DIR", "/opt/leanhuge"))
 
     def _resolve(env_key: str, filename: str) -> Path | None:
         raw = os.environ.get(env_key, "").strip()
-        p = Path(raw) if raw else (default_dir / filename)
+        if raw:
+            p = Path(raw)
+            return p if p.is_file() and os.access(p, os.X_OK) else None
+        if use_huge and huge_dir.is_dir():
+            hp = huge_dir / filename
+            if _verify_hugetext_binary(hp):
+                return hp
+        p = default_dir / filename
         return p if p.is_file() and os.access(p, os.X_OK) else None
 
     return (
@@ -205,6 +389,46 @@ def _discover_rl_bins(repo_root: Path) -> tuple[Path | None, Path | None, Path |
         _resolve("LEAN_RL_TIER2_BIN", "leancheck_tier2"),
         _resolve("LEAN_RL_REGISTER_BIN", "leancheck_register"),
     )
+
+
+def _resolve_bwrap_policy() -> tuple[bool, bool]:
+    """Return `(use_bwrap, bwrap_required)`.
+
+    Fail-closed whenever `bwrap` is explicitly requested (`LEAN_RL_BWRAP=1` or
+    `LEAN_SERVER_USE_BWRAP=1`) or auto-enabled on Linux where `bwrap` is installed.
+    """
+    raw = os.environ.get("LEAN_RL_BWRAP")
+    if raw is None:
+        raw = os.environ.get("LEAN_SERVER_USE_BWRAP")
+    if raw is not None:
+        val = raw.strip().lower()
+        if val in ("1", "true", "yes", "on", "required"):
+            return True, True
+        if val in ("0", "false", "no", "off"):
+            return False, False
+    # Auto default: enable fail-closed on Linux whenever `bwrap` is available.
+    if sys.platform.startswith("linux") and shutil.which("bwrap"):
+        return True, True
+    if os.environ.get("LEAN_RL_REQUIRE_BWRAP", "0").strip() == "1":
+        return True, True
+    return False, False
+
+
+def _discover_tier1_dynlibs() -> tuple[str, ...]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for env_key in ("LEAN_RL_PRECOMPILED_SO", "LEAN_SERVER_PRECOMPILED_SO"):
+        raw = os.environ.get(env_key, "").strip()
+        if not raw:
+            continue
+        for entry in raw.split(":"):
+            p = entry.strip()
+            if p and os.path.isfile(p):
+                rp = os.path.realpath(p)
+                if rp not in seen:
+                    seen.add(rp)
+                    out.append(rp)
+    return tuple(out)
 
 
 def _resolve_base_imports(project_dir: Path, launch_spec: Any | None) -> tuple[str, ...]:
@@ -259,9 +483,15 @@ class RLSubprocessWorker:
         cwd: str | None = None,
         use_leak_env: bool = False,
         use_result_fd: bool = False,
+        use_cancel_fd: bool = False,
         use_bwrap: bool = False,
+        bwrap_required: bool = False,
         project_dir: str | None = None,
         is_burst: bool = False,
+        worker_id: int = 0,
+        load_dynlibs: tuple[str, ...] = (),
+        prefix_cache_docs: int | None = None,
+        cpu_affinity: tuple[int, ...] | None = None,
     ) -> None:
         self.role = role
         self.bin_path = bin_path
@@ -270,9 +500,15 @@ class RLSubprocessWorker:
         self.cwd = cwd
         self.use_leak_env = use_leak_env
         self.use_result_fd = use_result_fd
+        self.use_cancel_fd = use_cancel_fd
         self.use_bwrap = use_bwrap
+        self.bwrap_required = bwrap_required
         self.project_dir = project_dir
         self.is_burst = is_burst
+        self.worker_id = worker_id
+        self.load_dynlibs = load_dynlibs
+        self.prefix_cache_docs = prefix_cache_docs
+        self.cpu_affinity = cpu_affinity
 
         self.proc: asyncio.subprocess.Process | None = None
         self.pid: int | None = None
@@ -280,12 +516,14 @@ class RLSubprocessWorker:
         self._stdin: asyncio.StreamWriter | None = None
         self._resp_reader: asyncio.StreamReader | None = None
         self._resp_transport: asyncio.BaseTransport | None = None
+        self._cancel_w: int | None = None
         self._drain_tasks: list[asyncio.Task[None]] = []
         self._stderr_tail: deque[bytes] = deque(maxlen=16)
-        self._rid_salt = os.urandom(6).hex()
-        self._rid_seq = 0
+        self._active_rid: str | None = None
+        self.last_rid: str | None = None
         self._closed = False
         self.protocol_violation = False
+        self.last_scope_key: str | None = None
         self.synced_targets: dict[str, str] = {}
         self.pending_unregisters: set[str] = set()
 
@@ -297,36 +535,76 @@ class RLSubprocessWorker:
         loop = asyncio.get_running_loop()
         self._closed = False
         self.protocol_violation = False
+        self.last_scope_key = None
         self.synced_targets.clear()
         self.pending_unregisters.clear()
 
         cmd: list[str] = [str(self.bin_path), "--imports", ",".join(self.base_imports)]
         if self.use_leak_env:
             cmd.append("--leak-env")
+        for lib_path in self.load_dynlibs:
+            cmd.extend(["--load-dynlib", lib_path])
+        if self.prefix_cache_docs is not None:
+            cmd.extend(["--prefix-cache-docs", str(self.prefix_cache_docs)])
 
         res_r: int | None = None
         res_w: int | None = None
-        pass_fds: tuple[int, ...] = ()
-        if self.use_result_fd:
-            res_r, res_w = os.pipe()
-            os.set_inheritable(res_r, False)
-            os.set_inheritable(res_w, True)
-            cmd.extend(["--result-fd", str(res_w)])
-            pass_fds = (res_w,)
-
-        if self.use_bwrap and shutil.which("bwrap") and self.project_dir:
-            bwrap_prefix = build_bwrap_prefix(
-                project_dir=self.project_dir,
-                repl_bin=str(self.bin_path),
-                lean_sysroot=self.env.get("LEAN_SYSROOT", ""),
-                lean_path=self.env.get("LEAN_PATH", ""),
-                ld_library_path=self.env.get("LD_LIBRARY_PATH", ""),
-                unshare_pid=False,
-            )
-            if bwrap_prefix:
-                cmd = [*bwrap_prefix, *cmd]
-
+        cancel_r: int | None = None
+        cancel_w: int | None = None
+        pass_fds_list: list[int] = []
         try:
+            if self.use_cancel_fd:
+                cancel_r, cancel_w = os.pipe()
+                os.set_inheritable(cancel_r, True)
+                os.set_inheritable(cancel_w, False)
+                cmd.extend(["--cancel-fd", str(cancel_r)])
+                pass_fds_list.append(cancel_r)
+
+            if self.use_result_fd:
+                res_r, res_w = os.pipe()
+                os.set_inheritable(res_r, False)
+                os.set_inheritable(res_w, True)
+                if cancel_r is not None and res_w == cancel_r:
+                    raise RLWorkerError("cancel_fd collided with result_fd")
+                cmd.extend(["--result-fd", str(res_w)])
+                pass_fds_list.append(res_w)
+
+            if self.use_bwrap:
+                bwrap_prefix: list[str] | None = None
+                if shutil.which("bwrap") and self.project_dir:
+                    extra_ro: list[str] = []
+                    stock_sys = os.environ.get("LEAN_RL_STOCK_SYSROOT", "").strip()
+                    if stock_sys:
+                        extra_ro.append(stock_sys)
+                    for lib_p in self.load_dynlibs:
+                        extra_ro.append(os.path.dirname(os.path.realpath(lib_p)))
+                    bwrap_prefix = build_bwrap_prefix(
+                        project_dir=self.project_dir,
+                        repl_bin=str(self.bin_path),
+                        lean_sysroot=self.env.get("LEAN_SYSROOT", ""),
+                        lean_path=self.env.get("LEAN_PATH", ""),
+                        ld_library_path=self.env.get("LD_LIBRARY_PATH", ""),
+                        extra_ro_paths=tuple(extra_ro),
+                        unshare_pid=True,
+                    )
+                if not bwrap_prefix:
+                    if self.bwrap_required:
+                        raise RLWorkerError("bwrap_required_but_unavailable")
+                else:
+                    cmd = [*bwrap_prefix, *cmd]
+
+            preexec: Any = None
+            if self.cpu_affinity and hasattr(os, "sched_setaffinity"):
+                aff_set = set(self.cpu_affinity)
+
+                def _pin_cpus() -> None:
+                    try:
+                        os.sched_setaffinity(0, aff_set)
+                    except OSError:
+                        pass
+
+                preexec = _pin_cpus
+
             self.proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=self.cwd,
@@ -336,25 +614,29 @@ class RLSubprocessWorker:
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=True,
                 limit=MAX_FRAME_BYTES,
-                pass_fds=pass_fds,
+                pass_fds=tuple(pass_fds_list),
+                preexec_fn=preexec,
             )
         except BaseException:
-            if res_r is not None:
-                try:
-                    os.close(res_r)
-                except OSError:
-                    pass
+            for fd in (res_r, cancel_w):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
             raise
         finally:
-            if res_w is not None:
-                try:
-                    os.close(res_w)
-                except OSError:
-                    pass
+            for fd in (res_w, cancel_r):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
         self.pid = self.proc.pid
         self.pgid = self.proc.pid
         self._stdin = self.proc.stdin
+        self._cancel_w = cancel_w
 
         if res_r is not None:
             reader = asyncio.StreamReader(limit=MAX_FRAME_BYTES)
@@ -402,8 +684,7 @@ class RLSubprocessWorker:
         return b"".join(self._stderr_tail).decode("utf-8", errors="replace").strip()[-2048:]
 
     def _next_rid(self) -> str:
-        self._rid_seq += 1
-        return f"{self._rid_salt}-{self._rid_seq}"
+        return os.urandom(16).hex()
 
     async def _read_reply_line(self) -> bytes:
         reader = self._resp_reader
@@ -481,7 +762,13 @@ class RLSubprocessWorker:
         rid = self._next_rid()
         frame: dict[str, Any] = {"rid": rid}
         frame.update(payload)
-        raw_out = dumps_bytes(frame) + b"\n"
+        raw_body = dumps_bytes(frame)
+        if b"\n" in raw_body or b"\r" in raw_body:
+            self.protocol_violation = True
+            raise RLProtocolError(f"{self.role} ndjson_frame_injection_blocked")
+        raw_out = raw_body + b"\n"
+        self._active_rid = rid
+        self.last_rid = rid
 
         async def _roundtrip() -> bytes:
             assert self._stdin is not None
@@ -492,11 +779,14 @@ class RLSubprocessWorker:
                 raise RLWorkerError(f"{self.role} write failed: {exc}") from exc
             return await self._read_reply_line()
 
-        raw_in = await self._await_with_rss_guard(
-            _roundtrip(),
-            timeout=timeout,
-            max_rss_kb=max_rss_kb,
-        )
+        try:
+            raw_in = await self._await_with_rss_guard(
+                _roundtrip(),
+                timeout=timeout,
+                max_rss_kb=max_rss_kb,
+            )
+        finally:
+            self._active_rid = None
         try:
             resp = loads_bytes(raw_in)
         except Exception as exc:
@@ -519,6 +809,30 @@ class RLSubprocessWorker:
                 )
         return resp
 
+    async def try_soft_cancel(self, rid: str | None, *, ack_timeout: float = 0.15) -> bool:
+        """Send cooperative FD-3 cancel and wait briefly for a clean non-dirty ack."""
+        if not rid or self._cancel_w is None or not self.is_alive:
+            return False
+        cancel_msg = dumps_bytes({"op": "cancel", "rid": rid}) + b"\n"
+        try:
+            os.write(self._cancel_w, cancel_msg)
+        except OSError:
+            return False
+        try:
+            raw_in = await asyncio.wait_for(self._read_reply_line(), timeout=ack_timeout)
+            resp = loads_bytes(raw_in)
+            if (
+                isinstance(resp, dict)
+                and resp.get("rid") == rid
+                and resp.get("cancelled") is True
+                and resp.get("dirty") is not True
+            ):
+                self.last_scope_key = None
+                return True
+        except Exception:
+            pass
+        return False
+
     async def close(self) -> None:
         if self._closed:
             return
@@ -526,6 +840,12 @@ class RLSubprocessWorker:
         for t in self._drain_tasks:
             t.cancel()
         self._drain_tasks.clear()
+        if self._cancel_w is not None:
+            try:
+                os.close(self._cancel_w)
+            except OSError:
+                pass
+            self._cancel_w = None
         if self._stdin is not None:
             try:
                 self._stdin.close()
@@ -582,11 +902,20 @@ class RLCheckerService:
         self.tier2_bin = tier2_bin or disc_t2
         self.register_bin = register_bin or disc_reg
 
-        self.worker_env = _build_worker_env(launch_spec, lean_version)
-        self.use_bwrap = os.environ.get("LEAN_SERVER_USE_BWRAP", "0") == "1"
+        self.stock_env = _build_stock_env(launch_spec, lean_version)
+        self.tier1_env = _build_tier1_env(launch_spec, lean_version)
+        self.worker_env = self.stock_env
+        self.use_bwrap, self.bwrap_required = _resolve_bwrap_policy()
         self.tier1_one_shot = os.environ.get("LEAN_RL_TIER1_ONE_SHOT", "0") == "1"
-        self.allow_raw_export = os.environ.get("LEAN_RL_ALLOW_RAW_EXPORT", "1") == "1"
+        self.allow_raw_export = os.environ.get("LEAN_RL_ALLOW_RAW_EXPORT", "0") == "1"
         self.queue_timeout = float(os.environ.get("LEAN_RL_QUEUE_TIMEOUT_S", "20.0"))
+        self.tier1_dynlibs = _discover_tier1_dynlibs()
+        rl_profile = os.environ.get("LEAN_RL_PROFILE", "").strip().lower()
+        if rl_profile in ("strict", "repro", "reproducible"):
+            self.tier1_prefix_cache_docs = 0
+        else:
+            raw_pc = os.environ.get("LEAN_RL_PREFIX_CACHE_DOCS", "8").strip()
+            self.tier1_prefix_cache_docs = int(raw_pc) if raw_pc.isdigit() else 8
 
         cpu_cnt = os.cpu_count() or 4
         default_t1 = max(4, min(8, cpu_cnt))
@@ -621,7 +950,19 @@ class RLCheckerService:
         self._reg_lock = asyncio.Lock()
         self._reg_worker: RLSubprocessWorker | None = None
 
-        self._t1_idle: asyncio.Queue[RLSubprocessWorker] = asyncio.Queue()
+        self._t1_idle: list[RLSubprocessWorker] = []
+        self._t1_cond = asyncio.Condition()
+        self._t1_next_id = 0
+        self._t2_next_id = 0
+        self._worker_cpus: tuple[int, ...] = ()
+        if hasattr(os, "sched_setaffinity"):
+            topo = getattr(launch_spec, "topology", None)
+            phys = list(getattr(topo, "physical_cpus", ()) or ())
+            smt = list(getattr(topo, "smt_cpus", ()) or ())
+            ordered = [c for c in (phys + smt) if c != 0]
+            if not ordered:
+                ordered = list(range(1, max(2, os.cpu_count() or 2)))
+            self._worker_cpus = tuple(ordered)
         self._t1_all: set[RLSubprocessWorker] = set()
         self._t1_burst_all: set[RLSubprocessWorker] = set()
         self._t1_burst_max = max(1, self.fast_lane_reserve)
@@ -657,44 +998,96 @@ class RLCheckerService:
         self._bg_tasks.add(t)
         t.add_done_callback(self._bg_tasks.discard)
 
+    def _pick_cpu(self, slot: int) -> tuple[int, ...] | None:
+        if not self._worker_cpus:
+            return None
+        return (self._worker_cpus[slot % len(self._worker_cpus)],)
+
     def _new_worker(self, role: str, *, is_burst: bool = False) -> RLSubprocessWorker:
         if role == "tier1":
             assert self.tier1_bin is not None
+            wid = self._t1_next_id
+            self._t1_next_id += 1
             return RLSubprocessWorker(
                 role="tier1",
                 bin_path=self.tier1_bin,
                 base_imports=self.base_imports,
-                env=self.worker_env,
+                env=self.tier1_env,
                 cwd=str(self.project_dir) if self.project_dir.is_dir() else None,
                 use_leak_env=True,
                 use_result_fd=True,
+                use_cancel_fd=True,
                 use_bwrap=self.use_bwrap,
+                bwrap_required=self.bwrap_required,
                 project_dir=str(self.project_dir),
                 is_burst=is_burst,
+                worker_id=wid,
+                load_dynlibs=self.tier1_dynlibs,
+                prefix_cache_docs=self.tier1_prefix_cache_docs,
+                cpu_affinity=self._pick_cpu(wid),
             )
         if role == "tier2":
             assert self.tier2_bin is not None
+            tid = self._t2_next_id
+            self._t2_next_id += 1
             return RLSubprocessWorker(
                 role="tier2",
                 bin_path=self.tier2_bin,
                 base_imports=self.base_imports,
-                env=self.worker_env,
+                env=self.stock_env,
                 cwd=str(self.project_dir) if self.project_dir.is_dir() else None,
                 use_leak_env=False,
                 use_result_fd=False,
+                use_cancel_fd=False,
                 use_bwrap=False,
+                worker_id=tid,
+                cpu_affinity=self._pick_cpu(self.tier1_max + tid),
             )
         assert self.register_bin is not None
         return RLSubprocessWorker(
             role="register",
             bin_path=self.register_bin,
             base_imports=self.base_imports,
-            env=self.worker_env,
+            env=self.stock_env,
             cwd=str(self.project_dir) if self.project_dir.is_dir() else None,
             use_leak_env=True,
             use_result_fd=False,
+            use_cancel_fd=False,
             use_bwrap=False,
+            cpu_affinity=self._worker_cpus or None,
         )
+
+    async def _push_tier1_idle(self, w: RLSubprocessWorker) -> None:
+        async with self._t1_cond:
+            self._t1_idle.append(w)
+            self._t1_cond.notify(1)
+
+    def _pop_best_tier1_idle_locked(self, scope_key: str) -> tuple[RLSubprocessWorker | None, list[RLSubprocessWorker]]:
+        dead: list[RLSubprocessWorker] = []
+        alive: list[RLSubprocessWorker] = []
+        for w in self._t1_idle:
+            if w.is_alive:
+                alive.append(w)
+            else:
+                self._t1_all.discard(w)
+                dead.append(w)
+        if not alive:
+            self._t1_idle = []
+            return None, dead
+
+        if scope_key:
+            best_idx = max(
+                range(len(alive)),
+                key=lambda i: (
+                    1 if alive[i].last_scope_key == scope_key else 0,
+                    _hrw_score(scope_key, alive[i].worker_id),
+                ),
+            )
+        else:
+            best_idx = 0
+        chosen = alive.pop(best_idx)
+        self._t1_idle = alive
+        return chosen, dead
 
     async def start(self) -> None:
         if self._started or not self.enabled:
@@ -712,7 +1105,7 @@ class RLCheckerService:
                 await w.close()
                 raise
             self._t1_all.add(w)
-            await self._t1_idle.put(w)
+            await self._push_tier1_idle(w)
 
         async def _boot_t2() -> None:
             w = self._new_worker("tier2")
@@ -759,6 +1152,9 @@ class RLCheckerService:
         self._t1_all.clear()
         self._t1_burst_all.clear()
         self._t2_all.clear()
+        async with self._t1_cond:
+            self._t1_idle.clear()
+            self._t1_cond.notify_all()
         await asyncio.gather(*(w.close() for w in workers), return_exceptions=True)
 
     async def _ensure_register_worker(self) -> RLSubprocessWorker:
@@ -777,14 +1173,14 @@ class RLCheckerService:
         return w
 
     async def _acquire_tier1(
-        self, timeout: float, *, allow_burst: bool = False
+        self, timeout: float, *, scope_key: str = "", allow_burst: bool = False
     ) -> RLSubprocessWorker:
-        while not self._t1_idle.empty():
-            w = self._t1_idle.get_nowait()
-            if w.is_alive:
-                return w
-            self._t1_all.discard(w)
-            await w.close()
+        async with self._t1_cond:
+            w, dead = self._pop_best_tier1_idle_locked(scope_key)
+        for dw in dead:
+            await dw.close()
+        if w is not None:
+            return w
 
         spawn_w: RLSubprocessWorker | None = None
         async with self._t1_spawn_lock:
@@ -803,42 +1199,56 @@ class RLCheckerService:
 
         deadline = time.monotonic() + max(0.05, timeout)
         if allow_burst:
-            brief = min(0.25, max(0.05, deadline - time.monotonic()))
-            try:
-                w = await asyncio.wait_for(self._t1_idle.get(), timeout=brief)
-                if w.is_alive:
+            brief_deadline = min(deadline, time.monotonic() + 0.25)
+            while True:
+                async with self._t1_cond:
+                    w, dead = self._pop_best_tier1_idle_locked(scope_key)
+                    if w is None:
+                        rem_b = brief_deadline - time.monotonic()
+                        if rem_b <= 0:
+                            break
+                        try:
+                            await asyncio.wait_for(self._t1_cond.wait(), timeout=rem_b)
+                        except asyncio.TimeoutError:
+                            break
+                        continue
+                for dw in dead:
+                    await dw.close()
+                if w is not None:
                     return w
-                self._t1_all.discard(w)
-                await w.close()
-            except asyncio.TimeoutError:
-                burst_w: RLSubprocessWorker | None = None
-                async with self._t1_spawn_lock:
-                    if len(self._t1_burst_all) < self._t1_burst_max:
-                        burst_w = self._new_worker("tier1", is_burst=True)
-                        self._t1_burst_all.add(burst_w)
-                if burst_w is not None:
-                    try:
-                        await burst_w.start(
-                            startup_timeout=min(self.startup_timeout, max(timeout, 15.0))
-                        )
-                        return burst_w
-                    except BaseException:
-                        self._t1_burst_all.discard(burst_w)
-                        await burst_w.close()
-                        raise
+            for dw in dead:
+                await dw.close()
+            burst_w: RLSubprocessWorker | None = None
+            async with self._t1_spawn_lock:
+                if len(self._t1_burst_all) < self._t1_burst_max:
+                    burst_w = self._new_worker("tier1", is_burst=True)
+                    self._t1_burst_all.add(burst_w)
+            if burst_w is not None:
+                try:
+                    await burst_w.start(
+                        startup_timeout=min(self.startup_timeout, max(timeout, 15.0))
+                    )
+                    return burst_w
+                except BaseException:
+                    self._t1_burst_all.discard(burst_w)
+                    await burst_w.close()
+                    raise
 
         while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                raise RLQueueTimeoutError("tier1_queue_timeout")
-            try:
-                w = await asyncio.wait_for(self._t1_idle.get(), timeout=rem)
-            except asyncio.TimeoutError as exc:
-                raise RLQueueTimeoutError("tier1_queue_timeout") from exc
-            if w.is_alive:
-                return w
-            self._t1_all.discard(w)
-            await w.close()
+            async with self._t1_cond:
+                w, dead = self._pop_best_tier1_idle_locked(scope_key)
+                if w is None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise RLQueueTimeoutError("tier1_queue_timeout")
+                    try:
+                        await asyncio.wait_for(self._t1_cond.wait(), timeout=rem)
+                    except asyncio.TimeoutError as exc:
+                        raise RLQueueTimeoutError("tier1_queue_timeout") from exc
+                    continue
+            for dw in dead:
+                await dw.close()
+            return w
 
     async def _retire_tier1(self, w: RLSubprocessWorker, *, count_kill: bool = True) -> None:
         if w.is_burst:
@@ -867,7 +1277,7 @@ class RLCheckerService:
                     self._t1_all.discard(nw)
                     await nw.close()
                 else:
-                    await self._t1_idle.put(nw)
+                    await self._push_tier1_idle(nw)
             except BaseException as exc:
                 self._t1_all.discard(nw)
                 await nw.close()
@@ -882,7 +1292,7 @@ class RLCheckerService:
         elif tainted or self.tier1_one_shot or not w.is_alive or w.protocol_violation or self._closing:
             await self._retire_tier1(w)
         else:
-            await self._t1_idle.put(w)
+            await self._push_tier1_idle(w)
 
     async def _acquire_tier2(self, timeout: float) -> RLSubprocessWorker:
         while not self._t2_idle.empty():
@@ -990,12 +1400,14 @@ class RLCheckerService:
         return resp
 
     def _validate_candidate_imports(
-        self, imports: tuple[str, ...], prob: RegisteredProblem
+        self, parsed: Any, prob: RegisteredProblem
     ) -> str | None:
+        if getattr(parsed, "is_whole_file_fresh", False):
+            return "malformed_or_unsupported_header"
         allowed = set(prob.base_imports) | {"Init"}
         if "Mathlib" in allowed:
             allowed |= self.mathlib_closure_modules
-        for imp in imports:
+        for imp in parsed.imports:
             if imp not in allowed:
                 return f"unauthorized_import:{imp}"
         return None
@@ -1055,11 +1467,19 @@ class RLCheckerService:
                         raise ValueError("spec_allowed_axioms_mismatch")
                 else:
                     spec_json["allowed_axioms"] = list(req.allowed_axioms)
-            spec_digest = compute_spec_digest(base_imports=base_imports, spec_json=spec_json)
+            req_opts = dict(req.options if req.options is not None else (spec_json.get("options") or {}))
+            spec_digest = compute_spec_digest(
+                base_imports=base_imports,
+                spec_json=spec_json,
+                problem_id=req.problem_id,
+                options=req_opts,
+            )
             spec_json["spec_digest"] = spec_digest
         else:
             assert req.challenge_code is not None
             parsed = parse_lean_snippet(req.challenge_code)
+            if parsed.is_whole_file_fresh:
+                raise ValueError("malformed_or_unsupported_challenge_header")
             if parsed.imports:
                 allowed_base = set(self.base_imports) | {"Init"} | self.mathlib_closure_modules
                 for imp in parsed.imports:
@@ -1107,11 +1527,20 @@ class RLCheckerService:
             if not resp.get("ok"):
                 raise ValueError(str(resp.get("error") or "compile_target_failed"))
             spec_json = dict(resp["spec"])
-            spec_digest = compute_spec_digest(base_imports=base_imports, spec_json=spec_json)
+            raw_eff_opts = resp.get("effective_options")
+            if isinstance(raw_eff_opts, dict):
+                req_opts = dict(raw_eff_opts)
+            else:
+                req_opts = {"autoImplicit": False, **(req.options or {})}
+            spec_digest = compute_spec_digest(
+                base_imports=base_imports,
+                spec_json=spec_json,
+                problem_id=req.problem_id,
+                options=req_opts,
+            )
             spec_json["spec_digest"] = spec_digest
 
         existing = self.registry.get(req.problem_id)
-        req_opts = dict(req.options or {})
         if (
             existing is not None
             and not req.overwrite
@@ -1397,7 +1826,7 @@ class RLCheckerService:
 
         assert cand.code is not None
         parsed = parse_lean_snippet(cand.code)
-        imp_err = self._validate_candidate_imports(parsed.imports, prob)
+        imp_err = self._validate_candidate_imports(parsed, prob)
         if imp_err is not None:
             self.metrics.tier1_fast_rejects_total += 1
             return self._finish_item(
@@ -1427,6 +1856,7 @@ class RLCheckerService:
                 total_ms=(time.perf_counter() - t0) * 1000.0,
             )
 
+        scope_key = f"{prob.problem_id}:{prob.spec_digest}"
         tainted = _is_tainted_candidate(cand.code)
         heavy = _is_heavy_candidate(cand.code, cand.options) or tainted
         w1: RLSubprocessWorker | None = None
@@ -1444,7 +1874,9 @@ class RLCheckerService:
             rem_w = acq_deadline - time.monotonic()
             if rem_w <= 0:
                 raise RLQueueTimeoutError("tier1_queue_timeout")
-            w1 = await self._acquire_tier1(timeout=rem_w, allow_burst=not heavy)
+            w1 = await self._acquire_tier1(
+                timeout=rem_w, scope_key=scope_key, allow_burst=not heavy
+            )
         except RLQueueTimeoutError as exc:
             if acquired_heavy:
                 self._t1_heavy_sem.release()
@@ -1486,19 +1918,34 @@ class RLCheckerService:
                     "target_names": prob.target_names,
                     "options": merged_opts,
                     "max_heartbeats": req.max_heartbeats,
+                    "scope_key": scope_key,
+                    "prefix_cache": not req.bypass_cache,
                 },
                 timeout=req.timeout,
                 max_rss_kb=self.tier1_max_rss_kb,
                 expected_op="elab_export",
             )
             t1_ms = (time.perf_counter() - t1_start) * 1000.0
+            resp_tainted = bool(t1_resp.get("tainted"))
+            eff_tainted = tainted or resp_tainted
             w_rel, w1 = w1, None
-            await self._release_tier1(w_rel, tainted=tainted)
+            if not eff_tainted:
+                w_rel.last_scope_key = scope_key
+            await self._release_tier1(w_rel, tainted=eff_tainted)
         except asyncio.TimeoutError:
             t1_ms = (time.perf_counter() - t1_start) * 1000.0
             if w1 is not None:
                 w_ret, w1 = w1, None
-                await self._retire_tier1(w_ret)
+                reusable = (
+                    not tainted
+                    and not self.tier1_one_shot
+                    and not w_ret.is_burst
+                    and await w_ret.try_soft_cancel(w_ret.last_rid, ack_timeout=0.15)
+                )
+                if reusable:
+                    await self._release_tier1(w_ret, tainted=False)
+                else:
+                    await self._retire_tier1(w_ret)
             return self._finish_item(
                 cand_id=cand.id,
                 status="resource_limit",
@@ -1691,15 +2138,7 @@ class RLCheckerService:
         n = len(req.candidates)
         order = sorted(
             range(n),
-            key=lambda i: (
-                1
-                if (
-                    req.candidates[i].code
-                    and _is_heavy_candidate(req.candidates[i].code or "", req.candidates[i].options)
-                )
-                else 0,
-                i,
-            ),
+            key=lambda i: _bounded_lpt_band_key(req.candidates[i], i),
         )
         batch_sem = asyncio.Semaphore(max(2, self.tier1_max * 2))
 

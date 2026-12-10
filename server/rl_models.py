@@ -75,6 +75,7 @@ class RLRegisterResponse(BaseModel):
     has_def_holes: bool = False
     allowed_axioms: list[str]
     allow_opaque: bool = False
+    options: dict[str, Any] = Field(default_factory=dict)
 
 
 class RLCandidateIn(BaseModel):
@@ -105,6 +106,15 @@ class RLCheckRequest(BaseModel):
     tier2_max_rec_depth: int = Field(default=2048, ge=64, le=4096)
     include_messages: bool = True
     bypass_cache: bool = False
+
+    @model_validator(mode="after")
+    def _validate_unique_ids(self) -> "RLCheckRequest":
+        seen: set[str] = set()
+        for c in self.candidates:
+            if c.id in seen:
+                raise ValueError(f"Duplicate candidate id in batch: {c.id}")
+            seen.add(c.id)
+        return self
 
 
 class RLCheckItemResult(BaseModel):

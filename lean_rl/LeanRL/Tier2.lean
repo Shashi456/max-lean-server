@@ -6,6 +6,9 @@ namespace LeanRL.Tier2
 
 open Lean
 
+@[extern "lean_rl_reset_kernel_heartbeat"]
+private opaque resetKernelHeartbeat : BaseIO Unit
+
 private def writeJsonLine (out : IO.FS.Stream) (j : Json) : IO Unit := do
   out.putStr (Json.compress j ++ "\n")
   out.flush
@@ -97,6 +100,70 @@ private def prevalidateFamilies (deltaMap : Std.HashMap Name ConstantInfo) : Exc
         | _ => throw s!"missing_rec_induct:{a}"
     | _ => pure ()
 
+private def checkDeltaCycles (deltaMap : Std.HashMap Name ConstantInfo) (orderedNames : Array Name) :
+    Except String Unit := do
+  -- Reject cycles among non-inductive delta declarations before replay/lookup.
+  let mut color : Std.HashMap Name UInt8 := {}
+  for root in orderedNames do
+    if color[root]?.getD 0 != 0 then
+      continue
+    match deltaMap[root]? with
+    | some (.inductInfo _) | some (.ctorInfo _) | some (.recInfo _) => continue
+    | none => continue
+    | some rootCi =>
+      if rootCi.isPartial || rootCi.isUnsafe then continue
+      color := color.insert root 1
+      let mut stack : Array (Name × Array Name × Nat) := #[(root, collectConstantUsedNames rootCi, 0)]
+      while !stack.isEmpty do
+        let (v, deps, idx) := stack.back!
+        if idx < deps.size then
+          stack := stack.pop.push (v, deps, idx + 1)
+          let w := deps[idx]!
+          if let some wci := deltaMap[w]? then
+            if wci.isPartial || wci.isUnsafe then continue
+            match wci with
+            | .inductInfo _ | .ctorInfo _ | .recInfo _ => continue
+            | _ =>
+              let cw := color[w]?.getD 0
+              if cw == 1 then
+                throw s!"cyclic_constant_dependency:{v}->{w}"
+              else if cw == 0 then
+                color := color.insert w 1
+                stack := stack.push (w, collectConstantUsedNames wci, 0)
+        else
+          stack := stack.pop
+          color := color.insert v 2
+  pure ()
+
+private def recRulesStructEq (a b : List RecursorRule) : Bool :=
+  a.length == b.length &&
+  (a.zip b).all fun (r1, r2) =>
+    r1.ctor == r2.ctor && r1.nfields == r2.nfields && exprStructEq r1.rhs r2.rhs
+
+private def inductValStructEq (a b : InductiveVal) : Bool :=
+  a.name == b.name && a.levelParams == b.levelParams && exprStructEq a.type b.type &&
+  a.numParams == b.numParams && a.numIndices == b.numIndices && a.all == b.all &&
+  a.ctors == b.ctors && a.numNested == b.numNested && a.isRec == b.isRec &&
+  a.isUnsafe == b.isUnsafe && a.isReflexive == b.isReflexive
+
+private def ctorValStructEq (a b : ConstructorVal) : Bool :=
+  a.name == b.name && a.levelParams == b.levelParams && exprStructEq a.type b.type &&
+  a.induct == b.induct && a.cidx == b.cidx && a.numParams == b.numParams &&
+  a.numFields == b.numFields && a.isUnsafe == b.isUnsafe
+
+private def recValStructEq (a b : RecursorVal) : Bool :=
+  a.name == b.name && a.levelParams == b.levelParams && exprStructEq a.type b.type &&
+  a.all == b.all && a.numParams == b.numParams && a.numIndices == b.numIndices &&
+  a.numMotives == b.numMotives && a.numMinors == b.numMinors &&
+  recRulesStructEq a.rules b.rules && a.k == b.k && a.isUnsafe == b.isUnsafe
+
+private def axiomValStructEq (a b : AxiomVal) : Bool :=
+  a.name == b.name && a.levelParams == b.levelParams && exprStructEq a.type b.type &&
+  a.isUnsafe == b.isUnsafe
+
+private def isPreReplayForbiddenConst (n : Name) : Bool :=
+  n == ``Lean.reduceBool || n == ``Lean.reduceNat || isNeverAllowedAxiom n
+
 private abbrev ReplayM := ReaderT (Std.HashMap Name ConstantInfo × USize × USize) (StateT ReplayState (Except ReplayError))
 
 private def addDeclStrict (d : Declaration) : ReplayM Unit := do
@@ -124,6 +191,10 @@ private partial def replayConstantStrict (name : Name) : ReplayM Unit := do
       familySet := familySet.insert (mkRecName a)
       for cn in iv.ctors do
         familySet := familySet.insert cn
+    for (rn, rci) in deltaMap.toList do
+      if let .recInfo rv := rci then
+        if rv.all == info.all then
+          familySet := familySet.insert rn
     let allInfos := allInfosRev.reverse
     for a in info.all do
       modify fun s => { s with remaining := s.remaining.erase a, pending := s.pending.insert a }
@@ -193,7 +264,11 @@ private partial def replayConstantStrict (name : Name) : ReplayM Unit := do
 private def replayDeltaStrict (baseKEnv : Kernel.Environment)
     (deltaMap : Std.HashMap Name ConstantInfo)
     (orderedNames : Array Name)
-    (maxHeartbeats maxRecDepth : Nat) : Except ReplayError Kernel.Environment := do
+    (maxHeartbeats maxRecDepth : Nat) : IO (Except ReplayError Kernel.Environment) := do
+  -- Reset the C++ kernel thread-local heartbeat counter (`lean::reset_heartbeat()`)
+  -- and allocator counter once per candidate replay so warm workers match cold budgets.
+  resetKernelHeartbeat
+  IO.setNumHeartbeats 0
   let mut remaining : NameSet := {}
   for n in orderedNames do
     remaining := remaining.insert n
@@ -211,27 +286,46 @@ private def replayDeltaStrict (baseKEnv : Kernel.Environment)
     for cn in st.postponedCtors do
       match st.env.find? cn, dm[cn]? with
       | some (.ctorInfo generated), some (.ctorInfo supplied) =>
-        if !(generated == supplied) then
+        if !ctorValStructEq generated supplied then
           throw (.rejected s!"invalid_constructor:{cn}")
       | _, _ =>
         throw (.rejected s!"missing_replayed_constructor:{cn}")
     for rn in st.postponedRecs do
       match st.env.find? rn, dm[rn]? with
       | some (.recInfo generated), some (.recInfo supplied) =>
-        if !(generated == supplied) then
+        if !recValStructEq generated supplied then
           throw (.rejected s!"invalid_recursor:{rn}")
       | _, _ =>
         throw (.rejected s!"missing_replayed_recursor:{rn}")
-    -- Two-way completeness: verify every replayed inductive matches delta and includes its ctors & recursor.
+    -- Exact two-way completeness: every constant newly installed in `st.env` (including
+    -- nested auxiliary recursors like `Rose.rec_1`) must appear in `dm` and match structurally.
+    for (genName, genCi) in st.env.constants.map₂.toList do
+      if (baseKEnv.find? genName).isNone then
+        match dm[genName]? with
+        | none =>
+          match genCi with
+          | .ctorInfo _ => throw (.invalidExport s!"missing_delta_constructor:{genName}")
+          | .recInfo _ => throw (.invalidExport s!"missing_delta_recursor:{genName}")
+          | _ => throw (.invalidExport s!"unexpected_replayed_constant:{genName}")
+        | some supCi =>
+          match genCi, supCi with
+          | .inductInfo genIv, .inductInfo supIv =>
+            if !inductValStructEq genIv supIv then
+              throw (.rejected s!"replayed_inductive_mismatch:{genName}")
+          | .ctorInfo genCv, .ctorInfo supCv =>
+            if !ctorValStructEq genCv supCv then
+              throw (.rejected s!"invalid_constructor:{genName}")
+          | .recInfo genRv, .recInfo supRv =>
+            if !recValStructEq genRv supRv then
+              throw (.rejected s!"invalid_recursor:{genName}")
+          | _, _ =>
+            if constKindTag genCi != constKindTag supCi then
+              throw (.rejected s!"replayed_kind_mismatch:{genName}")
     for n in orderedNames do
       if let some (.inductInfo iv) := dm[n]? then
         match st.env.find? n with
         | some (.inductInfo genIv) =>
-          if genIv.levelParams != iv.levelParams || !exprStructEq genIv.type iv.type
-              || genIv.ctors != iv.ctors || genIv.all != iv.all
-              || genIv.numParams != iv.numParams || genIv.numIndices != iv.numIndices
-              || genIv.numNested != iv.numNested || genIv.isRec != iv.isRec
-              || genIv.isUnsafe != iv.isUnsafe || genIv.isReflexive != iv.isReflexive then
+          if !inductValStructEq genIv iv then
             throw (.rejected s!"replayed_inductive_mismatch:{n}")
         | _ => throw (.rejected s!"missing_replayed_inductive:{n}")
         for cn in iv.ctors do
@@ -244,14 +338,12 @@ private def replayDeltaStrict (baseKEnv : Kernel.Environment)
           throw (.invalidExport s!"missing_delta_recursor:{recName}")
         if (st.env.find? recName).isNone then
           throw (.rejected s!"missing_replayed_recursor:{recName}")
+      else if (st.env.find? n).isNone then
+        throw (.rejected s!"missing_replayed_constant:{n}")
     return st.env
-  let (env', _) ← (act.run (deltaMap, hbRaw, recRaw)).run { env := baseKEnv, remaining }
-  return env'
-
-private def recRulesStructEq (a b : List RecursorRule) : Bool :=
-  a.length == b.length &&
-  (a.zip b).all fun (r1, r2) =>
-    r1.ctor == r2.ctor && r1.nfields == r2.nfields && exprStructEq r1.rhs r2.rhs
+  match (act.run (deltaMap, hbRaw, recRaw)).run { env := baseKEnv, remaining } with
+  | .ok (env', _) => return .ok env'
+  | .error e => return .error e
 
 private def reducibilityClassEq : ReducibilityHints → ReducibilityHints → Bool
   | .opaque, .opaque => true
@@ -305,29 +397,143 @@ private def checkTargetsAndLockedDefs (baseKEnv replayedKEnv : Kernel.Environmen
       if !exprStructEq cand.type exp.type then throw s!"locked_opaque_type_mismatch:{n}"
       if !exprStructEq cand.value exp.value then throw s!"locked_opaque_body_mismatch:{n}"
     | .inductInfo exp, .inductInfo cand =>
-      if cand.isUnsafe || cand.levelParams != exp.levelParams || cand.numParams != exp.numParams
-          || cand.numIndices != exp.numIndices || cand.ctors != exp.ctors
-          || cand.all != exp.all || cand.numNested != exp.numNested
-          || !exprStructEq cand.type exp.type then
+      if cand.isUnsafe || !inductValStructEq cand exp then
         throw s!"locked_induct_mismatch:{n}"
     | .ctorInfo exp, .ctorInfo cand =>
-      if cand.isUnsafe || cand.levelParams != exp.levelParams || cand.induct != exp.induct
-          || cand.cidx != exp.cidx || cand.numParams != exp.numParams
-          || cand.numFields != exp.numFields || !exprStructEq cand.type exp.type then
+      if cand.isUnsafe || !ctorValStructEq cand exp then
         throw s!"locked_ctor_mismatch:{n}"
     | .recInfo exp, .recInfo cand =>
-      if cand.isUnsafe || cand.levelParams != exp.levelParams || cand.all != exp.all
-          || cand.numParams != exp.numParams || cand.numIndices != exp.numIndices
-          || cand.numMotives != exp.numMotives || cand.numMinors != exp.numMinors
-          || cand.k != exp.k || !exprStructEq cand.type exp.type
-          || !recRulesStructEq cand.rules exp.rules then
+      if cand.isUnsafe || !recValStructEq cand exp then
         throw s!"locked_rec_mismatch:{n}"
     | .axiomInfo exp, .axiomInfo cand =>
-      if (baseKEnv.find? n).isNone || !(cand == exp) then
+      if (baseKEnv.find? n).isNone || !axiomValStructEq cand exp then
         throw s!"locked_axiom_mismatch:{n}"
     | _, _ =>
       if got.levelParams != ld.levelParams || !exprStructEq got.type ld.type then
         throw s!"locked_decl_mismatch:{n}"
+
+private def computeBaseReachableAxiomsCore (baseKEnv : Kernel.Environment)
+    (initCache : Std.HashMap Name (Array Name))
+    (baseRoots : Array Name) : Except (String × String) (Std.HashSet Name) × Std.HashMap Name (Array Name) := Id.run do
+  let mut cache := initCache
+  let mut foundAxioms : Std.HashSet Name := {}
+  let mut indexMap : Std.HashMap Name Nat := {}
+  let mut lowlink : Std.HashMap Name Nat := {}
+  let mut onStack : Std.HashSet Name := {}
+  let mut tarjanStack : Array Name := #[]
+  let mut nextIdx : Nat := 0
+
+  for root in baseRoots do
+    if let some cachedAxs := cache[root]? then
+      for ax in cachedAxs do
+        foundAxioms := foundAxioms.insert ax
+      continue
+
+    let some rootCi := baseKEnv.find? root
+      | return (.error ("invalid_export", s!"unresolved_base_constant:{root}"), cache)
+    indexMap := indexMap.insert root nextIdx
+    lowlink := lowlink.insert root nextIdx
+    nextIdx := nextIdx + 1
+    tarjanStack := tarjanStack.push root
+    onStack := onStack.insert root
+    let mut callStack : Array (Name × Array Name × Nat) := #[(root, collectConstantUsedNames rootCi, 0)]
+
+    while !callStack.isEmpty do
+      let (v, deps, idx) := callStack.back!
+      if idx < deps.size then
+        callStack := callStack.pop.push (v, deps, idx + 1)
+        let w := deps[idx]!
+        if cache.contains w then
+          continue
+        else if !indexMap.contains w then
+          let some wci := baseKEnv.find? w
+            | return (.error ("invalid_export", s!"unresolved_base_constant:{w}"), cache)
+          indexMap := indexMap.insert w nextIdx
+          lowlink := lowlink.insert w nextIdx
+          nextIdx := nextIdx + 1
+          tarjanStack := tarjanStack.push w
+          onStack := onStack.insert w
+          callStack := callStack.push (w, collectConstantUsedNames wci, 0)
+        else if onStack.contains w then
+          let lv := lowlink[v]?.getD 0
+          let iw := indexMap[w]?.getD 0
+          lowlink := lowlink.insert v (Nat.min lv iw)
+      else
+        callStack := callStack.pop
+        let lv := lowlink[v]?.getD 0
+        let iv := indexMap[v]?.getD 0
+        if lv == iv then
+          let mut scc : Array Name := #[]
+          let mut sccSet : Std.HashSet Name := {}
+          let mut donePop := false
+          while !donePop && !tarjanStack.isEmpty do
+            let u := tarjanStack.back!
+            tarjanStack := tarjanStack.pop
+            onStack := onStack.erase u
+            scc := scc.push u
+            sccSet := sccSet.insert u
+            if u == v then
+              donePop := true
+          let mut sccAxs : Std.HashSet Name := {}
+          for u in scc do
+            if let some uci := baseKEnv.find? u then
+              if let .axiomInfo _ := uci then
+                sccAxs := sccAxs.insert u
+              for d in collectConstantUsedNames uci do
+                if !sccSet.contains d then
+                  match cache[d]? with
+                  | some dAxs =>
+                    for ax in dAxs do
+                      sccAxs := sccAxs.insert ax
+                  | none =>
+                    return (.error ("infra_error", s!"base_scc_cache_invariant_violation:{d}"), cache)
+          let sortedScc := sccAxs.toArray.qsort Name.lt
+          for u in scc do
+            cache := cache.insert u sortedScc
+        if !callStack.isEmpty then
+          let (p, _, _) := callStack.back!
+          let lp := lowlink[p]?.getD 0
+          lowlink := lowlink.insert p (Nat.min lp lv)
+
+    match cache[root]? with
+    | some rootAxs =>
+      for ax in rootAxs do
+        foundAxioms := foundAxioms.insert ax
+    | none =>
+      return (.error ("infra_error", s!"base_scc_root_invariant_violation:{root}"), cache)
+
+  return (.ok foundAxioms, cache)
+
+private def computeBaseReachableAxioms (baseKEnv : Kernel.Environment)
+    (baseCacheRef : IO.Ref (Std.HashMap Name (Array Name)))
+    (baseRoots : Array Name) : IO (Except (String × String) (Std.HashSet Name)) := do
+  -- Take linear RC=1 ownership of `baseCacheRef` to avoid O(N^2) HashMap clones on insert,
+  -- and unconditionally write back the updated map (never via `try/finally` over `let mut`).
+  let initCache ← baseCacheRef.modifyGet fun m => (m, {})
+  let (res, updatedCache) := computeBaseReachableAxiomsCore baseKEnv initCache baseRoots
+  baseCacheRef.set updatedCache
+  return res
+
+private def screenPreReplayForbidden (baseKEnv : Kernel.Environment)
+    (baseCacheRef : IO.Ref (Std.HashMap Name (Array Name)))
+    (decls : Array (Name × ConstantInfo)) : IO (Except (String × String) Unit) := do
+  let mut baseRoots : Array Name := #[]
+  let mut seenBase : Std.HashSet Name := {}
+  for (_, ci) in decls do
+    for used in collectConstantUsedNames ci do
+      if isPreReplayForbiddenConst used then
+        return .error ("rejected", s!"forbidden_primitive_before_replay:{used}")
+      if !seenBase.contains used && (baseKEnv.find? used).isSome then
+        seenBase := seenBase.insert used
+        baseRoots := baseRoots.push used
+  if !baseRoots.isEmpty then
+    match ← computeBaseReachableAxioms baseKEnv baseCacheRef baseRoots with
+    | .error e => return .error e
+    | .ok baseAxs =>
+      for ax in baseAxs.toList do
+        if isPreReplayForbiddenConst ax then
+          return .error ("rejected", s!"forbidden_primitive_before_replay:{ax}")
+  return .ok ()
 
 private def verifyCompleteClosure (baseKEnv replayedKEnv : Kernel.Environment)
     (deltaMap : Std.HashMap Name ConstantInfo)
@@ -343,7 +549,6 @@ private def verifyCompleteClosure (baseKEnv replayedKEnv : Kernel.Environment)
     worklist := worklist.push oh.name
 
   let mut visited : Std.HashSet Name := {}
-  let mut foundAxioms : Std.HashSet Name := {}
   let mut baseRoots : Array Name := #[]
 
   while !worklist.isEmpty do
@@ -379,91 +584,16 @@ private def verifyCompleteClosure (baseKEnv replayedKEnv : Kernel.Environment)
       | some _ =>
         baseRoots := baseRoots.push c
 
-  -- Cycle-safe iterative Tarjan SCC traversal memoizing every visited base constant.
-  let mut cache ← baseCacheRef.get
-  let mut indexMap : Std.HashMap Name Nat := {}
-  let mut lowlink : Std.HashMap Name Nat := {}
-  let mut onStack : Std.HashSet Name := {}
-  let mut tarjanStack : Array Name := #[]
-  let mut nextIdx : Nat := 0
-
-  for root in baseRoots do
-    if let some cachedAxs := cache[root]? then
-      for ax in cachedAxs do
-        foundAxioms := foundAxioms.insert ax
-      continue
-
-    let some rootCi := baseKEnv.find? root
-      | return .error ("invalid_export", s!"unresolved_base_constant:{root}")
-    indexMap := indexMap.insert root nextIdx
-    lowlink := lowlink.insert root nextIdx
-    nextIdx := nextIdx + 1
-    tarjanStack := tarjanStack.push root
-    onStack := onStack.insert root
-    let mut callStack : Array (Name × Array Name × Nat) := #[(root, collectConstantUsedNames rootCi, 0)]
-
-    while !callStack.isEmpty do
-      let (v, deps, idx) := callStack.back!
-      if idx < deps.size then
-        callStack := callStack.pop.push (v, deps, idx + 1)
-        let w := deps[idx]!
-        if cache.contains w then
-          continue
-        else if !indexMap.contains w then
-          let some wci := baseKEnv.find? w
-            | return .error ("invalid_export", s!"unresolved_base_constant:{w}")
-          indexMap := indexMap.insert w nextIdx
-          lowlink := lowlink.insert w nextIdx
-          nextIdx := nextIdx + 1
-          tarjanStack := tarjanStack.push w
-          onStack := onStack.insert w
-          callStack := callStack.push (w, collectConstantUsedNames wci, 0)
-        else if onStack.contains w then
-          let lv := lowlink[v]?.getD 0
-          let iw := indexMap[w]?.getD 0
-          lowlink := lowlink.insert v (Nat.min lv iw)
-      else
-        callStack := callStack.pop
-        let lv := lowlink[v]?.getD 0
-        let iv := indexMap[v]?.getD 0
-        if lv == iv then
-          let mut scc : Array Name := #[]
-          let mut donePop := false
-          while !donePop && !tarjanStack.isEmpty do
-            let u := tarjanStack.back!
-            tarjanStack := tarjanStack.pop
-            onStack := onStack.erase u
-            scc := scc.push u
-            if u == v then
-              donePop := true
-          let mut sccAxs : Std.HashSet Name := {}
-          for u in scc do
-            if let some uci := baseKEnv.find? u then
-              if let .axiomInfo _ := uci then
-                sccAxs := sccAxs.insert u
-              for d in collectConstantUsedNames uci do
-                if let some dAxs := cache[d]? then
-                  for ax in dAxs do
-                    sccAxs := sccAxs.insert ax
-          let sortedScc := sccAxs.toArray.qsort Name.lt
-          for u in scc do
-            cache := cache.insert u sortedScc
-        if !callStack.isEmpty then
-          let (p, _, _) := callStack.back!
-          let lp := lowlink[p]?.getD 0
-          lowlink := lowlink.insert p (Nat.min lp lv)
-
-    if let some rootAxs := cache[root]? then
-      for ax in rootAxs do
-        foundAxioms := foundAxioms.insert ax
-    baseCacheRef.set cache
+  let foundAxioms ← match ← computeBaseReachableAxioms baseKEnv baseCacheRef baseRoots with
+    | .ok axs => pure axs
+    | .error e => return .error e
 
   for ax in foundAxioms.toList do
     if isNeverAllowedAxiom ax || !allowedSet.contains ax then
       return .error ("rejected", s!"disallowed_axiom:{ax}")
     match baseKEnv.find? ax, replayedKEnv.find? ax with
     | some (.axiomInfo baseAx), some (.axiomInfo repAx) =>
-      if !(baseAx == repAx) then
+      if !axiomValStructEq baseAx repAx then
         return .error ("rejected", s!"axiom_identity_mismatch:{ax}")
     | _, _ =>
       return .error ("rejected", s!"non_base_axiom:{ax}")
@@ -533,6 +663,14 @@ private def validateSpecClosure (baseKEnv : Kernel.Environment) (spec : Register
         if !isCovered cn then throw s!"unconstrained_inductive_family:{cn}"
       let recName := mkRecName ld.name
       if !isCovered recName then throw s!"unconstrained_inductive_family:{recName}"
+      if iv.numNested > 0 && iv.all.head? == some ld.name then
+        let mut famRecCount : Nat := 0
+        for rld in spec.lockedDefs do
+          if let .recInfo rv := rld then
+            if rv.all == iv.all then
+              famRecCount := famRecCount + 1
+        if famRecCount < iv.all.length + iv.numNested then
+          throw s!"unconstrained_nested_recursor_family:{ld.name}"
 
 private def handleRegisterTarget (baseKEnv : Kernel.Environment)
     (targetsRef : IO.Ref (Std.HashMap String RegisteredTarget))
@@ -543,14 +681,16 @@ private def handleRegisterTarget (baseKEnv : Kernel.Environment)
   let spec ← match decodeTargetSpec specJson with
     | .ok s => pure s
     | .error e => return mkErrorResp "invalid_export" e rid? (op? := some "register_target")
+  if spec.specDigest.isEmpty then
+    return mkErrorResp "invalid_export" "missing_spec_digest" rid? (some spec.problemId) none 0 (some "register_target")
   let replace := (j.getObjValAs? Bool "replace").toOption.getD false
   let existing := (← targetsRef.get)[spec.problemId]?
   if let some prev := existing then
     let samePolicy :=
       prev.allowOpaque == spec.allowOpaque && prev.hasDefHoles == spec.hasDefHoles &&
       prev.targets.size == spec.targets.size && prev.lockedDefs.size == spec.lockedDefs.size &&
-      prev.openHoles.size == spec.openHoles.size
-    if !replace && (prev.specDigest.isEmpty || prev.specDigest != spec.specDigest || !samePolicy) then
+      prev.openHoles.size == spec.openHoles.size && prev.allowedAxioms == spec.allowedAxioms
+    if !replace && (prev.specDigest != spec.specDigest || !samePolicy) then
       return mkErrorResp "rejected" s!"target_already_registered:{spec.problemId}" rid? (some spec.problemId) (some prev.specDigest) 0 (some "register_target")
   if let .error cerr := validateSpecClosure baseKEnv spec then
     return mkErrorResp "rejected" cerr rid? (some spec.problemId) none 0 (some "register_target")
@@ -597,59 +737,54 @@ private def handleCheckDelta (baseKEnv : Kernel.Environment)
   let problemId ← match j.getObjValAs? String "problem_id" with
     | .ok s => pure s
     | .error _ => return mkErrorResp "invalid_export" "missing_problem_id" rid? (op? := some "check_delta")
-  let targets ← targetsRef.get
-  let some spec := targets[problemId]?
-    | return mkErrorResp "rejected" s!"unknown_problem_id:{problemId}" rid? (some problemId) (op? := some "check_delta")
 
-  if let .ok reqDigest := j.getObjValAs? String "spec_digest" then
-    if !reqDigest.isEmpty && !spec.specDigest.isEmpty && reqDigest != spec.specDigest then
-      return mkErrorResp "rejected" "spec_digest_mismatch" rid? (some problemId) (some spec.specDigest) (op? := some "check_delta")
-
+  -- Parse & structurally validate export payload first so oversized/deep/cyclic/truncated
+  -- exports always fail fast with `invalid_export` regardless of target registration order.
   let exportJson ← match j.getObjVal? "raw_export_str" with
     | .ok (.str rawStr) =>
       match precheckJsonLine rawStr maxExportBytes maxJsonNesting with
       | .error e =>
         let ms := (← IO.monoMsNow) - t0
-        return mkErrorResp "invalid_export" e rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
+        return mkErrorResp "invalid_export" e rid? (some problemId) none ms (op? := some "check_delta")
       | .ok () =>
         match Json.parse rawStr with
         | .error pe =>
           let ms := (← IO.monoMsNow) - t0
-          return mkErrorResp "invalid_export" s!"json_parse_error:{pe}" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
+          return mkErrorResp "invalid_export" s!"json_parse_error:{pe}" rid? (some problemId) none ms (op? := some "check_delta")
         | .ok parsed => pure parsed
     | .ok _ =>
       let ms := (← IO.monoMsNow) - t0
-      return mkErrorResp "invalid_export" "invalid_raw_export_str" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
+      return mkErrorResp "invalid_export" "invalid_raw_export_str" rid? (some problemId) none ms (op? := some "check_delta")
     | .error _ =>
       match j.getObjVal? "export" with
       | .ok v =>
         if (Json.compress v).utf8ByteSize > maxExportBytes then
           let ms := (← IO.monoMsNow) - t0
-          return mkErrorResp "invalid_export" "export_too_large" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
+          return mkErrorResp "invalid_export" "export_too_large" rid? (some problemId) none ms (op? := some "check_delta")
         pure v
       | .error _ =>
         let ms := (← IO.monoMsNow) - t0
-        return mkErrorResp "invalid_export" "missing_export" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
+        return mkErrorResp "invalid_export" "missing_export" rid? (some problemId) none ms (op? := some "check_delta")
 
   let decoded ← match decodeDeltaExport exportJson with
     | .ok d => pure d
     | .error e =>
       let ms := (← IO.monoMsNow) - t0
-      return mkErrorResp "invalid_export" e rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
+      return mkErrorResp "invalid_export" e rid? (some problemId) none ms (op? := some "check_delta")
 
-  -- (a) Reject base name collisions & duplicate records BEFORE map construction
+  -- (a) Reject base name collisions, duplicates, malformed families & cycles BEFORE lookup/replay
   let mut seen : Std.HashSet Name := {}
   let mut orderedNames : Array Name := Array.mkEmpty decoded.decls.size
   for (n, ci) in decoded.decls do
     if n != ci.name then
       let ms := (← IO.monoMsNow) - t0
-      return mkErrorResp "invalid_export" s!"decl_key_mismatch:{n}" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
+      return mkErrorResp "invalid_export" s!"decl_key_mismatch:{n}" rid? (some problemId) none ms (op? := some "check_delta")
     if seen.contains n then
       let ms := (← IO.monoMsNow) - t0
-      return mkErrorResp "invalid_export" s!"duplicate_declaration:{n}" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
+      return mkErrorResp "invalid_export" s!"duplicate_declaration:{n}" rid? (some problemId) none ms (op? := some "check_delta")
     if (baseKEnv.find? n).isSome then
       let ms := (← IO.monoMsNow) - t0
-      return mkErrorResp "invalid_export" s!"base_name_collision:{n}" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
+      return mkErrorResp "invalid_export" s!"base_name_collision:{n}" rid? (some problemId) none ms (op? := some "check_delta")
     seen := seen.insert n
     orderedNames := orderedNames.push n
 
@@ -657,7 +792,29 @@ private def handleCheckDelta (baseKEnv : Kernel.Environment)
   for (n, ci) in decoded.decls do
     deltaMap := deltaMap.insert n ci
 
-  -- (b) Enforce declaration bans & inductive family completeness BEFORE kernel replay
+  if let .error famErr := prevalidateFamilies deltaMap then
+    let ms := (← IO.monoMsNow) - t0
+    return mkErrorResp "invalid_export" famErr rid? (some problemId) none ms (op? := some "check_delta")
+
+  if let .error cycErr := checkDeltaCycles deltaMap orderedNames then
+    let ms := (← IO.monoMsNow) - t0
+    return mkErrorResp "invalid_export" cycErr rid? (some problemId) none ms (op? := some "check_delta")
+
+  let targets ← targetsRef.get
+  let some spec := targets[problemId]?
+    | return mkErrorResp "rejected" s!"unknown_problem_id:{problemId}" rid? (some problemId) (op? := some "check_delta")
+
+  let reqDigest ← match j.getObjValAs? String "spec_digest" with
+    | .ok s =>
+      if s.isEmpty then
+        return mkErrorResp "rejected" "missing_spec_digest" rid? (some problemId) (some spec.specDigest) (op? := some "check_delta")
+      pure s
+    | .error _ =>
+      return mkErrorResp "rejected" "missing_spec_digest" rid? (some problemId) (some spec.specDigest) (op? := some "check_delta")
+  if spec.specDigest.isEmpty || reqDigest != spec.specDigest then
+    return mkErrorResp "rejected" "spec_digest_mismatch" rid? (some problemId) (some spec.specDigest) (op? := some "check_delta")
+
+  -- (b) Enforce declaration bans BEFORE kernel replay
   if !decoded.forbiddenAttrs.isEmpty then
     let a := decoded.forbiddenAttrs[0]!
     let ms := (← IO.monoMsNow) - t0
@@ -683,14 +840,15 @@ private def handleCheckDelta (baseKEnv : Kernel.Environment)
         return mkErrorResp "rejected" s!"opaque_declaration_forbidden:{n}" rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
     | _ => pure ()
 
-  if let .error famErr := prevalidateFamilies deltaMap then
+  -- Screen native-reduction & forbidden primitives BEFORE `addDeclCore` can invoke `ir::run_boxed_kernel`.
+  if let .error (st, reason) := ← screenPreReplayForbidden baseKEnv baseCacheRef decoded.decls then
     let ms := (← IO.monoMsNow) - t0
-    return mkErrorResp "invalid_export" famErr rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
+    return mkErrorResp st reason rid? (some problemId) (some spec.specDigest) ms (op? := some "check_delta")
 
   -- (c) Replay onto fresh immutable baseKEnv branch with bounded heartbeats & rec depth
   let maxHb := (j.getObjValAs? Nat "max_heartbeats").toOption.getD defaultTier2MaxHeartbeats
   let maxRec := (j.getObjValAs? Nat "max_rec_depth").toOption.getD defaultTier2MaxRecDepth
-  let replayedKEnv ← match replayDeltaStrict baseKEnv deltaMap orderedNames maxHb maxRec with
+  let replayedKEnv ← match ← replayDeltaStrict baseKEnv deltaMap orderedNames maxHb maxRec with
     | .ok env' => pure env'
     | .error (.resourceLimit msg) =>
       let ms := (← IO.monoMsNow) - t0
@@ -733,52 +891,55 @@ private def handleCheckDelta (baseKEnv : Kernel.Environment)
 private partial def loop (baseKEnv : Kernel.Environment) (baseImports : Array String)
     (targetsRef : IO.Ref (Std.HashMap String RegisteredTarget))
     (baseCacheRef : IO.Ref (Std.HashMap Name (Array Name)))
-    (stdin out : IO.FS.Stream) : IO Unit := do
-  let rawLine ← stdin.getLine
-  if rawLine.isEmpty then
-    return ()
-  let line := rawLine.trimAscii.toString
-  if line.isEmpty then
-    loop baseKEnv baseImports targetsRef baseCacheRef stdin out
-  else
-    let ridBest := extractRidBestEffort line
-    let resp ← match precheckJsonLine line maxFrameBytes maxJsonNesting with
-      | .error preErr =>
-        pure (mkErrorResp "invalid_export" preErr ridBest)
-      | .ok () =>
-        match Json.parse line with
-        | .error pe =>
-          pure (mkErrorResp "invalid_export" s!"json_parse_error:{pe}" ridBest)
-        | .ok j =>
-          let rid? := match j.getObjValAs? String "rid" with
-            | .ok s => some s
-            | .error _ => ridBest
-          let op := (j.getObjValAs? String "op").toOption.getD ""
-          match op with
-          | "ping" =>
-            let nTargets := (← targetsRef.get).size
-            pure <| Json.mkObj ([
-              ("ok", Json.bool true),
-              ("op", Json.str "ping"),
-              ("base_imports", Json.arr (baseImports.map Json.str)),
-              ("registered_targets", Json.num nTargets)
-            ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
-          | "register_target" =>
-            handleRegisterTarget baseKEnv targetsRef j rid?
-          | "unregister_target" =>
-            let pid := (j.getObjValAs? String "problem_id").toOption.getD ""
-            targetsRef.modify fun m => m.erase pid
-            pure <| Json.mkObj ([
-              ("ok", Json.bool true),
-              ("op", Json.str "unregister_target"),
-              ("problem_id", Json.str pid)
-            ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
-          | "check_delta" =>
-            handleCheckDelta baseKEnv targetsRef baseCacheRef j rid?
-          | _ =>
-            pure (mkErrorResp "invalid_export" s!"unknown_op:{op}" rid?)
-    writeJsonLine out resp
-    loop baseKEnv baseImports targetsRef baseCacheRef stdin out
+    (reader : BoundedLineReader) (out : IO.FS.Stream) : IO Unit := do
+  match ← readLineBounded reader maxFrameBytes with
+  | none => return ()
+  | some (.error readErr) =>
+    writeJsonLine out (mkErrorResp "invalid_export" readErr none)
+    loop baseKEnv baseImports targetsRef baseCacheRef reader out
+  | some (.ok rawLine) =>
+    let line := rawLine.trimAscii.toString
+    if line.isEmpty then
+      loop baseKEnv baseImports targetsRef baseCacheRef reader out
+    else
+      let ridBest := extractRidBestEffort line
+      let resp ← match precheckJsonLine line maxFrameBytes maxJsonNesting with
+        | .error preErr =>
+          pure (mkErrorResp "invalid_export" preErr ridBest)
+        | .ok () =>
+          match Json.parse line with
+          | .error pe =>
+            pure (mkErrorResp "invalid_export" s!"json_parse_error:{pe}" ridBest)
+          | .ok j =>
+            let rid? := match j.getObjValAs? String "rid" with
+              | .ok s => some s
+              | .error _ => ridBest
+            let op := (j.getObjValAs? String "op").toOption.getD ""
+            match op with
+            | "ping" =>
+              let nTargets := (← targetsRef.get).size
+              pure <| Json.mkObj ([
+                ("ok", Json.bool true),
+                ("op", Json.str "ping"),
+                ("base_imports", Json.arr (baseImports.map Json.str)),
+                ("registered_targets", Json.num nTargets)
+              ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
+            | "register_target" =>
+              handleRegisterTarget baseKEnv targetsRef j rid?
+            | "unregister_target" =>
+              let pid := (j.getObjValAs? String "problem_id").toOption.getD ""
+              targetsRef.modify fun m => m.erase pid
+              pure <| Json.mkObj ([
+                ("ok", Json.bool true),
+                ("op", Json.str "unregister_target"),
+                ("problem_id", Json.str pid)
+              ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
+            | "check_delta" =>
+              handleCheckDelta baseKEnv targetsRef baseCacheRef j rid?
+            | _ =>
+              pure (mkErrorResp "invalid_export" s!"unknown_op:{op}" rid?)
+      writeJsonLine out resp
+      loop baseKEnv baseImports targetsRef baseCacheRef reader out
 
 def runMain (args : List String) : IO Unit := do
   if args.contains "--capabilities" then
@@ -789,6 +950,8 @@ def runMain (args : List String) : IO Unit := do
       ("rid", Json.bool true),
       ("load_exts", Json.bool false),
       ("initializers_off", Json.bool true),
+      ("support_interpreter", Json.bool false),
+      ("heartbeat_reset", Json.bool true),
       ("protocol", Json.str protocolVersion)
     ]
     IO.Process.exit 0
@@ -801,10 +964,10 @@ def runMain (args : List String) : IO Unit := do
   let baseKEnv := baseEnv.toKernelEnv
   let targetsRef ← IO.mkRef ({} : Std.HashMap String RegisteredTarget)
   let baseCacheRef ← IO.mkRef ({} : Std.HashMap Name (Array Name))
-  let stdin ← IO.getStdin
+  let reader ← mkBoundedLineReader (← IO.getStdin)
   let out ← IO.getStdout
   let baseImportNames := imports.map fun i => i.module.toString
-  loop baseKEnv baseImportNames targetsRef baseCacheRef stdin out
+  loop baseKEnv baseImportNames targetsRef baseCacheRef reader out
   IO.Process.exit 0
 
 end LeanRL.Tier2

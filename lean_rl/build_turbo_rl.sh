@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+# Strict TCB-split Linux builder for RL-Checker:
+#   - `leancheck_tier2` & `leancheck_register`: 100% unmodified STOCK upstream Lean v4.34.0-rc1 C++
+#     (2 MiB ELF alignment `-Wl,-z,max-page-size=0x200000` only; ZERO Step 12/12b patches, ZERO BOLT).
+#   - `leancheck_tier1`: isolated build with optional Step 12 `flat_hash` + Step 12b `fast_rc` overlay
+#     and optional `llvm-bolt-19` (`-icf=safe`), gated by stock-vs-turbo export byte parity + Tier-2 acceptance.
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STOCK_SYS="${LEAN_RL_STOCK_SYSROOT:-$HOME/.elan/toolchains/leanprover--lean4---v4.34.0-rc1}"
+TIER1_SYS="${LEAN_RL_TIER1_SYSROOT:-$STOCK_SYS}"
+STAGE_DIR="${LEAN_RL_STAGE_DIR:-/opt/leanhuge}"
+WORK_ROOT="${LEAN_RL_BUILD_WORK:-/tmp/lean_rl_turbo_build}"
+USE_BOLT=0
+BOLT_BIN="${LLVM_BOLT_BIN:-/usr/lib/llvm-19/bin/llvm-bolt}"
+if [ ! -x "$BOLT_BIN" ]; then
+  BOLT_BIN="$(command -v llvm-bolt-19 || command -v llvm-bolt || echo llvm-bolt)"
+fi
+MATHLIB_DIR="${LEAN_RL_MATHLIB_DIR:-}"
+DYNLIB_SO="${LEAN_RL_DYNLIB_SO:-}"
+
+usage() {
+  cat <<'EOF'
+Usage: build_turbo_rl.sh [options]
+  --stock-sysroot <dir>   Pinned stock upstream Lean v4.34.0-rc1 sysroot (Tier 2 & Register)
+  --step12-overlay <dir>  Optional Step 12/12b turbo Lean sysroot (Tier 1 ONLY)
+  --stage-dir <dir>       HugeText output dir (default: /opt/leanhuge)
+  --bolt                  Run llvm-bolt PGO on leancheck_tier1 ONLY (instrumentation, -icf=0)
+  --mathlib-dir <dir>     Optional Mathlib project dir for Mathlib-representative BOLT training
+  --dynlib-so <path>      Optional native tactics .so passed to --load-dynlib during BOLT training
+  --work-dir <dir>        Isolated build staging root (default: /tmp/lean_rl_turbo_build)
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --stock-sysroot) STOCK_SYS="$2"; shift 2 ;;
+    --step12-overlay) TIER1_SYS="$2"; shift 2 ;;
+    --stage-dir) STAGE_DIR="$2"; shift 2 ;;
+    --bolt) USE_BOLT=1; shift ;;
+    --mathlib-dir) MATHLIB_DIR="$2"; shift 2 ;;
+    --dynlib-so) DYNLIB_SO="$2"; shift 2 ;;
+    --work-dir) WORK_ROOT="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown arg: $1" >&2; usage; exit 2 ;;
+  esac
+done
+
+[ -x "$STOCK_SYS/bin/lake" ] || { echo "Missing stock lake at $STOCK_SYS/bin/lake" >&2; exit 1; }
+[ -x "$TIER1_SYS/bin/lake" ] || { echo "Missing Tier-1 lake at $TIER1_SYS/bin/lake" >&2; exit 1; }
+
+STOCK_GITHASH="$("$STOCK_SYS/bin/lean" --githash)"
+TIER1_GITHASH="$("$TIER1_SYS/bin/lean" --githash)"
+echo "[build_turbo_rl] stock_sysroot=$STOCK_SYS (githash=$STOCK_GITHASH)"
+echo "[build_turbo_rl] tier1_sysroot=$TIER1_SYS (githash=$TIER1_GITHASH)"
+
+rm -rf "$WORK_ROOT/stock_tree" "$WORK_ROOT/tier1_tree"
+mkdir -p "$WORK_ROOT/stock_tree" "$WORK_ROOT/tier1_tree"
+
+copy_src() {
+  local dst="$1"
+  cp -R "$DIR/LeanRL" "$DIR/c" "$DIR/LeanRL.lean" "$DIR/lakefile.lean" "$DIR/lean-toolchain" "$DIR/lake-manifest.json" "$dst/"
+}
+
+copy_src "$WORK_ROOT/stock_tree"
+copy_src "$WORK_ROOT/tier1_tree"
+
+echo "=== [1/4] Build 100% STOCK leancheck_tier2, leancheck_register, and reference stock leancheck_tier1 ==="
+(
+  cd "$WORK_ROOT/stock_tree"
+  env -u LD_PRELOAD -u LD_LIBRARY_PATH LEAN_SYSROOT="$STOCK_SYS" PATH="$STOCK_SYS/bin:$PATH" \
+    "$STOCK_SYS/bin/lake" build leancheck_tier2 leancheck_register leancheck_tier1
+)
+
+STOCK_T1="$WORK_ROOT/stock_tree/.lake/build/bin/leancheck_tier1"
+STOCK_T2="$WORK_ROOT/stock_tree/.lake/build/bin/leancheck_tier2"
+STOCK_REG="$WORK_ROOT/stock_tree/.lake/build/bin/leancheck_register"
+
+echo "=== [2/4] Build isolated TURBO leancheck_tier1 (separate tree; NEVER touches Tier 2/Register) ==="
+(
+  cd "$WORK_ROOT/tier1_tree"
+  env LEAN_SYSROOT="$TIER1_SYS" PATH="$TIER1_SYS/bin:$PATH" \
+    "$TIER1_SYS/bin/lake" build leancheck_tier1
+)
+TURBO_T1="$WORK_ROOT/tier1_tree/.lake/build/bin/leancheck_tier1"
+
+if [ "$USE_BOLT" -eq 1 ]; then
+  echo "=== [2b/4] BOLT-optimizing leancheck_tier1 ONLY (instrumentation, -icf=0, -split-eh) ==="
+  [ -x "$BOLT_BIN" ] || command -v "$BOLT_BIN" >/dev/null 2>&1 || { echo "Missing $BOLT_BIN" >&2; exit 1; }
+  rm -f "$WORK_ROOT/t1.fdata" "$WORK_ROOT/leancheck_tier1.inst" "$WORK_ROOT/leancheck_tier1.bolt"
+  "$BOLT_BIN" "$TURBO_T1" \
+    -instrument \
+    --instrumentation-file="$WORK_ROOT/t1.fdata" \
+    -o "$WORK_ROOT/leancheck_tier1.inst"
+  PROF_INPUT="$WORK_ROOT/bolt_tier1_corpus.ndjson"
+  python3 - "$PROF_INPUT" "$MATHLIB_DIR" <<'PY'
+import json, sys
+out, mathlib_dir = sys.argv[1], sys.argv[2]
+with open(out, "w", encoding="utf-8") as f:
+    if mathlib_dir:
+        samples = [
+            ("t_ring", "theorem t_ring (x y : ℤ) : (x + y)^2 = x^2 + 2*x*y + y^2 := by ring\n"),
+            ("t_linarith", "theorem t_linarith (a b c : ℝ) (h1 : a ≤ b) (h2 : b ≤ c) : a ≤ c := by linarith\n"),
+            ("t_omega", "theorem t_omega (n m : ℕ) (h : n + 2 ≤ m) : n < m := by omega\n"),
+            ("t_norm", "theorem t_norm : (1234 : ℕ) + 5678 = 6912 := by norm_num\n"),
+            ("t_simp", "theorem t_simp (xs ys : List ℕ) : (xs ++ ys).length = xs.length + ys.length := by simp\n"),
+            ("t_field", "theorem t_field (x : ℚ) (hx : x ≠ 0) : x / x = 1 := by field_simp\n"),
+        ]
+        for r in range(8):
+            for name, body in samples:
+                f.write(json.dumps({
+                    "rid": f"m{r}_{name}", "op": "elab_export",
+                    "code": f"def h_{r}_{name} (n : ℕ) : ℕ := n + {r}\n" + body,
+                    "target_names": [name], "scope_key": f"bolt:{name}",
+                }) + "\n")
+    else:
+        for i in range(40):
+            code = (
+                "def helper (n : Nat) : Nat := n + 1\n"
+                f"theorem goal_{i} (n : Nat) : helper n = n + 1 := rfl\n"
+            )
+            f.write(json.dumps({
+                "rid": f"b{i}", "op": "elab_export", "code": code,
+                "target_names": [f"goal_{i}"], "scope_key": "bolt:smoke",
+            }) + "\n")
+    # Include failing + kernel-rejection path so EH cold paths are exercised
+    f.write(json.dumps({
+        "rid": "berr", "op": "elab_export",
+        "code": "theorem bad : (1 : Nat) = 2 := rfl\n",
+        "target_names": ["bad"],
+    }) + "\n")
+PY
+  if [ -n "$MATHLIB_DIR" ]; then
+    TRAIN_ARGS=(--imports Mathlib)
+    if [ -n "$DYNLIB_SO" ]; then
+      TRAIN_ARGS+=(--load-dynlib "$DYNLIB_SO")
+    fi
+    (
+      cd "$MATHLIB_DIR"
+      LEAN_NUM_THREADS=1 "$STOCK_SYS/bin/lake" env "$WORK_ROOT/leancheck_tier1.inst" "${TRAIN_ARGS[@]}" < "$PROF_INPUT" >/dev/null
+    )
+  else
+    LEAN_NUM_THREADS=1 "$WORK_ROOT/leancheck_tier1.inst" --imports Init < "$PROF_INPUT" >/dev/null
+  fi
+  test -s "$WORK_ROOT/t1.fdata"
+  "$BOLT_BIN" "$TURBO_T1" \
+    -o "$WORK_ROOT/leancheck_tier1.bolt" \
+    -data="$WORK_ROOT/t1.fdata" \
+    -reorder-blocks=ext-tsp \
+    -reorder-functions=cdsort \
+    -split-functions \
+    -split-all-cold \
+    -split-eh \
+    -icf=0 \
+    -use-gnu-stack \
+    -dyno-stats
+  TURBO_T1="$WORK_ROOT/leancheck_tier1.bolt"
+fi
+
+echo "=== [3/4] Mandatory Stock-vs-Turbo Tier-1 export byte-parity & Stock Tier-2 acceptance gate ==="
+python3 - "$STOCK_T1" "$TURBO_T1" "$STOCK_T2" "$STOCK_REG" <<'PY'
+import hashlib, json, subprocess, sys
+
+stock_t1, turbo_t1, stock_t2, stock_reg = sys.argv[1:5]
+
+def rpc(bin_path, reqs):
+    p = subprocess.Popen(
+        [bin_path, "--imports", "Init"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    assert p.stdin and p.stdout
+    out = []
+    for r in reqs:
+        p.stdin.write(json.dumps(r, separators=(",", ":")) + "\n")
+        p.stdin.flush()
+        line = p.stdout.readline()
+        assert line, f"{bin_path} EOF; stderr={p.stderr.read() if p.stderr else ''}"
+        out.append(json.loads(line))
+    p.stdin.close()
+    p.wait(timeout=10)
+    return out
+
+challenge = (
+    "inductive ReviewRose where\n"
+    "  | node : List ReviewRose → ReviewRose\n"
+    "def helper (n : Nat) : Nat := n + 1\n"
+    "theorem g (n : Nat) : helper n = n + 1 := by sorry\n"
+)
+reg_out = rpc(stock_reg, [{"rid": "r1", "op": "compile_target", "problem_id": "gate", "code": challenge, "targets": [{"name": "g", "kind": "thm"}]}])[0]
+assert reg_out.get("ok"), reg_out
+spec = reg_out["spec"]
+digest = "b2b128:" + hashlib.blake2b(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode(), digest_size=16).hexdigest()
+spec["spec_digest"] = digest
+
+cand_ok = (
+    "inductive ReviewRose where\n"
+    "  | node : List ReviewRose → ReviewRose\n"
+    "def helper (n : Nat) : Nat := n + 1\n"
+    "theorem g (n : Nat) : helper n = n + 1 := rfl\n"
+)
+cand_bad = "theorem g (n : Nat) : n = n + 1 := rfl\n"
+reqs = [
+    {"rid": "c1", "op": "elab_export", "code": cand_ok, "target_names": ["g"], "scope_key": f"gate:{digest}"},
+    {"rid": "c2", "op": "elab_export", "code": cand_ok, "target_names": ["g"], "scope_key": f"gate:{digest}"},
+    {"rid": "c3", "op": "elab_export", "code": cand_bad, "target_names": ["g"], "scope_key": f"gate:{digest}"},
+]
+s_res = rpc(stock_t1, reqs)
+t_res = rpc(turbo_t1, reqs)
+for idx in range(len(reqs)):
+    assert s_res[idx]["tier1_passed"] == t_res[idx]["tier1_passed"], (idx, s_res[idx], t_res[idx])
+    if s_res[idx]["tier1_passed"]:
+        s_exp = json.dumps(s_res[idx]["export"], sort_keys=True, separators=(",", ":"))
+        t_exp = json.dumps(t_res[idx]["export"], sort_keys=True, separators=(",", ":"))
+        assert s_exp == t_exp, f"Tier-1 export parity mismatch on req {idx}"
+
+t2_res = rpc(stock_t2, [
+    {"rid": "t0", "op": "register_target", "spec": spec, "replace": True},
+    {"rid": "t1", "op": "check_delta", "problem_id": "gate", "spec_digest": digest, "export": t_res[0]["export"]},
+    {"rid": "t2", "op": "check_delta", "problem_id": "gate", "spec_digest": digest, "export": t_res[1]["export"]},
+])
+assert t2_res[0].get("ok"), t2_res[0]
+assert t2_res[1].get("status") == "accepted", t2_res[1]
+assert t2_res[2].get("status") == "accepted", t2_res[2]
+print("PARITY GATE PASSED: stock Tier-1 == turbo Tier-1 (cold & prefix-warm) && stock Tier-2 accepted")
+PY
+
+echo "=== [4/4] Atomically stage binaries + .src_b2b / .sha256 manifests into $STAGE_DIR ==="
+SUDO_STAGE=""
+if [ ! -d "$STAGE_DIR" ]; then
+  mkdir -p "$STAGE_DIR" 2>/dev/null || { SUDO_STAGE="sudo"; sudo mkdir -p "$STAGE_DIR"; }
+elif [ ! -w "$STAGE_DIR" ]; then
+  SUDO_STAGE="sudo"
+fi
+stage_one() {
+  local src="$1" name="$2"
+  local tmp="$STAGE_DIR/${name}.tmp.$$"
+  if [ -n "$SUDO_STAGE" ]; then
+    sudo install -o root -g root -m 0555 "$src" "$tmp"
+    sudo mv -f "$tmp" "$STAGE_DIR/$name"
+  else
+    cp "$src" "$tmp"
+    chmod 0555 "$tmp"
+    mv -f "$tmp" "$STAGE_DIR/$name"
+  fi
+  local b2b_val sha_val
+  b2b_val="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.blake2b(pathlib.Path(sys.argv[1]).read_bytes(), digest_size=16).hexdigest())' "$STAGE_DIR/$name")"
+  sha_val="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$STAGE_DIR/$name")"
+  if [ -n "$SUDO_STAGE" ]; then
+    printf '%s\n' "$b2b_val" | sudo tee "$STAGE_DIR/${name}.src_b2b" >/dev/null
+    printf '%s  %s\n' "$sha_val" "$STAGE_DIR/$name" | sudo tee "$STAGE_DIR/${name}.sha256" >/dev/null
+    sudo chown root:root "$STAGE_DIR/${name}.src_b2b" "$STAGE_DIR/${name}.sha256"
+    sudo chmod 0644 "$STAGE_DIR/${name}.src_b2b" "$STAGE_DIR/${name}.sha256"
+  else
+    printf '%s\n' "$b2b_val" > "$STAGE_DIR/${name}.src_b2b"
+    printf '%s  %s\n' "$sha_val" "$STAGE_DIR/$name" > "$STAGE_DIR/${name}.sha256"
+  fi
+}
+
+stage_one "$TURBO_T1" "leancheck_tier1"
+stage_one "$STOCK_T2" "leancheck_tier2"
+stage_one "$STOCK_REG" "leancheck_register"
+
+# Also update local .lake/build/bin/ with stock Tier-2/Register and built Tier-1
+mkdir -p "$DIR/.lake/build/bin"
+cp -f "$TURBO_T1" "$DIR/.lake/build/bin/leancheck_tier1"
+cp -f "$STOCK_T2" "$DIR/.lake/build/bin/leancheck_tier2"
+cp -f "$STOCK_REG" "$DIR/.lake/build/bin/leancheck_register"
+chmod 0755 "$DIR/.lake/build/bin/leancheck_tier1" "$DIR/.lake/build/bin/leancheck_tier2" "$DIR/.lake/build/bin/leancheck_register"
+
+ls -lh "$STAGE_DIR"/leancheck_*

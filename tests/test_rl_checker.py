@@ -41,6 +41,8 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
         os.environ["LEAN_RL_PREWARM_TIER1"] = "2"
         os.environ["LEAN_RL_PREWARM_TIER2"] = "2"
         os.environ["LEAN_RL_TIER1_MAX_RSS_MB"] = "768"
+        os.environ["LEAN_RL_ALLOW_RAW_EXPORT"] = "1"
+        os.environ["LEAN_RL_BWRAP"] = "0"
 
     def tearDown(self) -> None:
         for k in (
@@ -51,6 +53,8 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
             "LEAN_RL_PREWARM_TIER1",
             "LEAN_RL_PREWARM_TIER2",
             "LEAN_RL_TIER1_MAX_RSS_MB",
+            "LEAN_RL_ALLOW_RAW_EXPORT",
+            "LEAN_RL_BWRAP",
         ):
             os.environ.pop(k, None)
         self._tmpdir.cleanup()
@@ -1523,6 +1527,470 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                     },
                 )
                 self.assertEqual(r_anon_chk.json()["results"][0]["status"], "accepted", r_anon_chk.text)
+
+    async def test_parity_hardening_and_turbo_tier1_live(self) -> None:
+        """Live Lean 4.34 regression tests for every multi-model audit catch + Step 11-13 Tier-1 turbo port."""
+        import asyncio
+        import json
+        import subprocess
+
+        # 1. Raw export defaults to OFF when env var is unset
+        saved_raw = os.environ.pop("LEAN_RL_ALLOW_RAW_EXPORT", None)
+        try:
+            svc_default = RLCheckerService(
+                repo_root=BASE_DIR,
+                project_dir=self.tmp_path,
+                lean_version="v4.34.0-rc1",
+                base_imports=("Init",),
+                tier1_workers=2,
+                tier2_workers=1,
+            )
+            self.assertFalse(svc_default.allow_raw_export)
+            # Strict TCB env split: stock_env strips LD_PRELOAD/LD_LIBRARY_PATH
+            self.assertNotIn("LD_PRELOAD", svc_default.stock_env)
+            self.assertNotIn("LD_LIBRARY_PATH", svc_default.stock_env)
+            self.assertEqual(svc_default.stock_env.get("MIMALLOC_PURGE_DELAY"), "-1")
+        finally:
+            if saved_raw is not None:
+                os.environ["LEAN_RL_ALLOW_RAW_EXPORT"] = saved_raw
+
+        # Single Tier-2 worker so all 300 heartbeat-reset checks hit the EXACT SAME thread!
+        os.environ["LEAN_RL_TIER2_WORKERS"] = "1"
+        os.environ["LEAN_RL_PREWARM_TIER2"] = "1"
+        os.environ["LEAN_RL_TIER1_WORKERS"] = "2"
+        os.environ["LEAN_RL_PREWARM_TIER1"] = "1"
+        os.environ["LEAN_RL_PREFIX_CACHE_DOCS"] = "4"
+
+        cfg = Settings(
+            host="127.0.0.1",
+            port=8010,
+            repl_path=self.mock_repl,
+            project_dir=self.tmp_path,
+            max_repls=2,
+            max_repl_uses=-1,
+            max_repl_mem=12,
+            init_repls={},
+        )
+        spec = _MockSpec(
+            repl_bin=sys.executable,
+            project_dir=str(self.tmp_path),
+            args=(str(self.mock_repl), str(self.count_file)),
+            env=dict(os.environ),
+        )
+        rl_svc = RLCheckerService(
+            repo_root=BASE_DIR,
+            project_dir=self.tmp_path,
+            lean_version="v4.34.0-rc1",
+            base_imports=("Init",),
+            tier1_workers=2,
+            tier2_workers=1,
+        )
+        app = create_app(cfg, launch_spec_override=spec, rl_service_override=rl_svc)
+        async with app.router.lifespan_context(app):
+            svc: RLCheckerService = app.state.rl_service
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                # 2. autoImplicit=false persisted in registered problem options & spec_digest varies by problem_id/options
+                r_triv = await client.post(
+                    "/rl/register",
+                    json={"problem_id": "p_hb", "challenge_code": "theorem t_hb : True := by sorry\n"},
+                )
+                self.assertEqual(r_triv.status_code, 200, r_triv.text)
+                self.assertEqual(r_triv.json()["options"].get("autoImplicit"), False)
+                d_hb = r_triv.json()["spec_digest"]
+
+                r_triv2 = await client.post(
+                    "/rl/register",
+                    json={"problem_id": "p_hb_other", "challenge_code": "theorem t_hb : True := by sorry\n"},
+                )
+                self.assertEqual(r_triv2.status_code, 200, r_triv2.text)
+                self.assertNotEqual(d_hb, r_triv2.json()["spec_digest"])
+
+                # 3. Warm Tier-2 C++ kernel heartbeat reset: 300 replays on ONE Tier-2 worker with max_heartbeats=1!
+                # First get one valid export from Tier-1, then replay it 300 times on the single Tier-2 worker.
+                t1_w = await svc._acquire_tier1(timeout=10.0)
+                t1_exp = await t1_w.request(
+                    {"op": "elab_export", "code": "theorem t_hb : True := True.intro\n", "target_names": ["t_hb"]},
+                    timeout=15.0,
+                    expected_op="elab_export",
+                )
+                await svc._release_tier1(t1_w)
+                self.assertTrue(t1_exp["tier1_passed"], t1_exp)
+                valid_export = t1_exp["export"]
+                for batch_i in range(6):
+                    r_burst = await client.post(
+                        "/rl/check",
+                        json={
+                            "problem_id": "p_hb",
+                            "tier2_max_heartbeats": 1,
+                            "candidates": [
+                                {"id": f"hb_{batch_i}_{k}", "raw_export": valid_export}
+                                for k in range(50)
+                            ],
+                        },
+                    )
+                    self.assertEqual(r_burst.status_code, 200, r_burst.text)
+                    for item in r_burst.json()["results"]:
+                        self.assertEqual(item["status"], "accepted", item)
+
+                # 4. Nested inductive ReviewRose: honest passes, stripping ReviewRose.rec_1 is rejected!
+                r_rose = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_rose",
+                        "challenge_code": (
+                            "inductive ReviewRose where\n"
+                            "  | node : List ReviewRose → ReviewRose\n"
+                            "theorem rose_ok : True := by sorry\n"
+                        ),
+                        "target_name": "rose_ok",
+                    },
+                )
+                self.assertEqual(r_rose.status_code, 200, r_rose.text)
+                self.assertIn("ReviewRose.rec_1", r_rose.json()["locked_defs"])
+                rose_cand = (
+                    "inductive ReviewRose where\n"
+                    "  | node : List ReviewRose → ReviewRose\n"
+                    "theorem rose_ok : True := trivial\n"
+                )
+                r_rose_ok = await client.post(
+                    "/rl/check",
+                    json={"problem_id": "p_rose", "candidates": [{"id": "ok", "code": rose_cand}]},
+                )
+                self.assertEqual(r_rose_ok.json()["results"][0]["status"], "accepted", r_rose_ok.text)
+
+                # Export ReviewRose via Tier-1, strip ReviewRose.rec_1, submit to Tier-2 on p_hb (unrelated target!)
+                t1_w2 = await svc._acquire_tier1(timeout=10.0)
+                t1_rose = await t1_w2.request(
+                    {
+                        "op": "elab_export",
+                        "code": (
+                            "inductive ReviewRose where\n"
+                            "  | node : List ReviewRose → ReviewRose\n"
+                            "theorem t_hb : True := True.intro\n"
+                        ),
+                        "target_names": ["t_hb"],
+                    },
+                    timeout=15.0,
+                    expected_op="elab_export",
+                )
+                await svc._release_tier1(t1_w2)
+                self.assertTrue(t1_rose["tier1_passed"], t1_rose)
+                rose_exp = dict(t1_rose["export"])
+                names_tbl = rose_exp["names"]
+                rec1_idx = next(
+                    i for i, row in enumerate(names_tbl)
+                    if row[0] == "s" and row[2] == "rec_1"
+                )
+                rose_exp["decls"] = [d for d in rose_exp["decls"] if d["name"] != rec1_idx]
+                r_rose_strip = await client.post(
+                    "/rl/check",
+                    json={"problem_id": "p_hb", "candidates": [{"id": "strip_rec1", "raw_export": rose_exp}]},
+                )
+                rs = r_rose_strip.json()["results"][0]
+                self.assertEqual(rs["status"], "invalid_export", rs)
+                self.assertIn("missing_delta_recursor:ReviewRose.rec_1", rs["reasons"][0], rs)
+
+                # 5. BinderInfo spoof on kernel-generated recursor caught by recValStructEq!
+                t1_w3 = await svc._acquire_tier1(timeout=10.0)
+                t1_wrap = await t1_w3.request(
+                    {
+                        "op": "elab_export",
+                        "code": "inductive WrapBI where\n  | mk (x : Nat) : WrapBI\ntheorem t_hb : True := True.intro\n",
+                        "target_names": ["t_hb"],
+                    },
+                    timeout=15.0,
+                    expected_op="elab_export",
+                )
+                await svc._release_tier1(t1_w3)
+                self.assertTrue(t1_wrap["tier1_passed"], t1_wrap)
+                bi_exp = json.loads(json.dumps(t1_wrap["export"]))
+                # Flip BinderInfo ("d" <-> "i") on WrapBI.rec's forallE type node (derived BEq ignored this!)
+                rec_decl = next(d for d in bi_exp["decls"] if d["kind"] == "rec")
+                rec_ty_row = bi_exp["exprs"][rec_decl["type"]]
+                self.assertEqual(rec_ty_row[0], "fa", rec_ty_row)
+                rec_ty_row[4] = "d" if rec_ty_row[4] != "d" else "i"
+                r_bi = await client.post(
+                    "/rl/check",
+                    json={"problem_id": "p_hb", "candidates": [{"id": "bi_spoof", "raw_export": bi_exp}]},
+                )
+                bi_res = r_bi.json()["results"][0]
+                self.assertEqual(bi_res["status"], "rejected", bi_res)
+                self.assertIn("invalid_recursor", bi_res["reasons"][0], bi_res)
+
+                # 6. JSON scientific-notation bomb (1e4000000000) rejected cleanly without OOM/crash
+                r_sci = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_hb",
+                        "candidates": [
+                            {
+                                "id": "sci_bomb",
+                                "raw_export": '{"protocol":"lean_rl_delta/1","names":[],"levels":[],"exprs":[["bv",1e4000000000]],"decls":[]}',
+                            }
+                        ],
+                    },
+                )
+                sci_res = r_sci.json()["results"][0]
+                self.assertEqual(sci_res["status"], "invalid_export", sci_res)
+                self.assertIn("json_exponent_or_float_forbidden", sci_res["reasons"][0], sci_res)
+
+                # 7. Pre-replay Lean.reduceBool denylist fires BEFORE addDeclCore
+                r_rb = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_hb",
+                        "candidates": [
+                            {
+                                "id": "pre_reduce_bool",
+                                "raw_export": {
+                                    "protocol": "lean_rl_delta/1",
+                                    "names": [
+                                        ["a"], ["s", 0, "t_hb"], ["s", 0, "True"],
+                                        ["s", 0, "Lean"], ["s", 3, "reduceBool"],
+                                    ],
+                                    "levels": [],
+                                    "exprs": [["co", 2, []], ["co", 4, []]],
+                                    "decls": [
+                                        {"key": 1, "name": 1, "kind": "thm", "lparams": [], "type": 0, "value": 1, "all": [1]}
+                                    ],
+                                },
+                            }
+                        ],
+                    },
+                )
+                rb_res = r_rb.json()["results"][0]
+                self.assertEqual(rb_res["status"], "rejected", rb_res)
+                self.assertIn("forbidden_primitive_before_replay", rb_res["reasons"][0], rb_res)
+
+                # 8. Composite partial `def n := Nat.succ (by sorry)` rejected under allow_def_holes=True,
+                #    while direct `def h (x : Nat) : Nat := by sorry` is accepted!
+                r_part_hole = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_part_hole",
+                        "challenge_code": (
+                            "def partN : Nat := Nat.succ (by sorry)\n"
+                            "theorem t_part : partN = 1 := by sorry\n"
+                        ),
+                        "target_name": "t_part",
+                        "allow_def_holes": True,
+                    },
+                )
+                self.assertEqual(r_part_hole.status_code, 422, r_part_hole.text)
+                self.assertIn("locked_decl_uses_sorry", r_part_hole.text)
+
+                r_lam_hole = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_lam_hole",
+                        "challenge_code": (
+                            "def lamHole (x : Nat) : Nat := by sorry\n"
+                            "theorem t_lam : lamHole 0 = 1 := by sorry\n"
+                        ),
+                        "target_name": "t_lam",
+                        "allow_def_holes": True,
+                    },
+                )
+                self.assertEqual(r_lam_hole.status_code, 200, r_lam_hole.text)
+                self.assertEqual(r_lam_hole.json()["open_holes"], ["lamHole"])
+
+                # 9. Top-level user `theorem _aux_claim` is NOT dropped by isAuxHelperName
+                r_aux = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_aux_user",
+                        "challenge_code": (
+                            "theorem headline : True := by sorry\n"
+                            "theorem _aux_claim : True := trivial\n"
+                        ),
+                    },
+                )
+                self.assertEqual(r_aux.status_code, 200, r_aux.text)
+                self.assertEqual(
+                    sorted(t["name"] for t in r_aux.json()["targets"]),
+                    ["_aux_claim", "headline"],
+                )
+
+                # 10. Large Name.num (> 2^53) lossless string encoding & decoding
+                r_bignum = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_hb",
+                        "candidates": [
+                            {
+                                "id": "big_num_name",
+                                "raw_export": {
+                                    "protocol": "lean_rl_delta/1",
+                                    "names": [
+                                        ["a"], ["n", 0, "18446744073709551617"],
+                                        ["s", 0, "True"], ["s", 2, "intro"], ["s", 0, "t_hb"],
+                                    ],
+                                    "levels": [],
+                                    "exprs": [["co", 2, []], ["co", 3, []]],
+                                    "decls": [
+                                        {"key": 1, "name": 1, "kind": "thm", "lparams": [], "type": 0, "value": 1, "all": [1]},
+                                        {"key": 4, "name": 4, "kind": "thm", "lparams": [], "type": 0, "value": 1, "all": [4]},
+                                    ],
+                                },
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(r_bignum.json()["results"][0]["status"], "accepted", r_bignum.text)
+
+                # 11. Tab-import `import\tEvil` rejected at broker; `dsimproc_decl` retires Tier-1 worker
+                r_tab = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_hb",
+                        "candidates": [{"id": "tab_imp", "code": "import\tEvil\ntheorem t_hb : True := trivial\n"}],
+                    },
+                )
+                tab_res = r_tab.json()["results"][0]
+                self.assertEqual(tab_res["status"], "rejected", tab_res)
+                self.assertEqual(tab_res["reasons"], ["malformed_or_unsupported_header"])
+
+                kills_before = svc.metrics.tier1_kills_total
+                r_dsp = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_hb",
+                        "candidates": [
+                            {
+                                "id": "dsp_taint",
+                                "code": "def dsimproc_decl : Nat := 1\ntheorem t_hb : True := trivial\n",
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(r_dsp.status_code, 200)
+                self.assertGreaterEqual(svc.metrics.tier1_kills_total, kills_before + 1)
+
+                # 12. Tier-1 sound prefix reuse across 2 multi-command candidates sharing a helper def:
+                #     BOTH must pass Tier-2 (proving delta is ALWAYS diffed vs original baseEnv!)
+                r_pref_reg = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_pref",
+                        "challenge_code": (
+                            "def sharedPrefHelper (n : Nat) : Nat := n + 41 + 1\n"
+                            "theorem pref_goal (n : Nat) : sharedPrefHelper n = n + 42 := by sorry\n"
+                        ),
+                    },
+                )
+                self.assertEqual(r_pref_reg.status_code, 200, r_pref_reg.text)
+                pref_c1 = (
+                    "def sharedPrefHelper (n : Nat) : Nat := n + 41 + 1\n"
+                    "theorem sharedPrefAux (n : Nat) : sharedPrefHelper n = n + 42 := rfl\n"
+                    "theorem pref_goal (n : Nat) : sharedPrefHelper n = n + 42 := sharedPrefAux n\n"
+                )
+                pref_c2 = (
+                    "def sharedPrefHelper (n : Nat) : Nat := n + 41 + 1\n"
+                    "theorem sharedPrefAux (n : Nat) : sharedPrefHelper n = n + 42 := rfl\n"
+                    "theorem pref_goal (n : Nat) : sharedPrefHelper n = n + 42 := by exact sharedPrefAux n\n"
+                )
+                r_p1 = await client.post(
+                    "/rl/check",
+                    json={"problem_id": "p_pref", "candidates": [{"id": "p1", "code": pref_c1}]},
+                )
+                r_p2 = await client.post(
+                    "/rl/check",
+                    json={"problem_id": "p_pref", "candidates": [{"id": "p2", "code": pref_c2}]},
+                )
+                self.assertEqual(r_p1.json()["results"][0]["status"], "accepted", r_p1.text)
+                self.assertEqual(r_p2.json()["results"][0]["status"], "accepted", r_p2.text)
+
+                # Verify Tier-1 prefix cache actually recorded >= 1 hit via `stats` op!
+                w_stat = await svc._acquire_tier1(
+                    timeout=5.0,
+                    scope_key=f"p_pref:{r_pref_reg.json()['spec_digest']}",
+                )
+                st_resp = await w_stat.request({"op": "stats"}, timeout=5.0, expected_op="stats")
+                await svc._release_tier1(w_stat)
+                self.assertGreaterEqual(st_resp.get("prefix_cache_hits", 0), 1, st_resp)
+                self.assertGreaterEqual(st_resp.get("prefix_cache_reused_cmds", 0), 2, st_resp)
+
+                # 13. Direct Tier-2 empty `spec_digest` rejection check
+                t2_proc = subprocess.Popen(
+                    [str(svc.tier2_bin), "--imports", "Init"],
+                    env=svc.stock_env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    assert t2_proc.stdin and t2_proc.stdout
+                    prob_obj = svc.registry.get("p_hb")
+                    assert prob_obj is not None
+                    t2_proc.stdin.write(
+                        json.dumps({"rid": "r1", "op": "register_target", "spec": prob_obj.spec_json, "replace": True}) + "\n"
+                    )
+                    t2_proc.stdin.flush()
+                    r_reg_t2 = json.loads(t2_proc.stdout.readline())
+                    self.assertTrue(r_reg_t2["ok"], r_reg_t2)
+
+                    # Empty spec_digest on check_delta MUST be rejected (never skipped!)
+                    t2_proc.stdin.write(
+                        json.dumps({
+                            "rid": "r2",
+                            "op": "check_delta",
+                            "problem_id": "p_hb",
+                            "spec_digest": "",
+                            "export": valid_export,
+                        }) + "\n"
+                    )
+                    t2_proc.stdin.flush()
+                    r_empty_dig = json.loads(t2_proc.stdout.readline())
+                    self.assertEqual(r_empty_dig["status"], "rejected", r_empty_dig)
+                    self.assertIn("missing_spec_digest", r_empty_dig["reasons"][0], r_empty_dig)
+                finally:
+                    t2_proc.terminate()
+                    t2_proc.wait(timeout=5)
+
+    async def test_bwrap_fail_closed_and_lpt_ordering(self) -> None:
+        from unittest.mock import patch
+        from server.header_parser import RoutingMode, parse_lean_snippet
+        from server.rl_models import RLCandidateIn
+        from server.rl_registry import compute_spec_digest
+        from server.rl_workers import RLSubprocessWorker, RLWorkerError, _bounded_lpt_band_key
+
+        # 1. Fail-closed bwrap when requested & missing
+        w = RLSubprocessWorker(
+            role="tier1",
+            bin_path=Path("/bin/true"),
+            base_imports=("Init",),
+            env={},
+            use_bwrap=True,
+            bwrap_required=True,
+            project_dir=str(self.tmp_path),
+        )
+        with patch("server.rl_workers.shutil.which", return_value=None):
+            with self.assertRaises(RLWorkerError) as ctx:
+                await w.start(startup_timeout=2.0)
+            self.assertIn("bwrap_required_but_unavailable", str(ctx.exception))
+
+        # 2. Lone CR & tab in header fall back to WHOLE_FILE_FRESH (and are rejected by RL broker)
+        self.assertEqual(parse_lean_snippet("import\tEvil\ntheorem t : True := trivial\n").routing_mode, RoutingMode.WHOLE_FILE_FRESH)
+        self.assertEqual(parse_lean_snippet("import Init\rtheorem t : True := trivial\n").routing_mode, RoutingMode.WHOLE_FILE_FRESH)
+
+        # 3. compute_spec_digest varies with problem_id and options
+        dummy_spec = {"protocol": "lean_rl_delta/1", "names": [], "levels": [], "exprs": [], "targets": []}
+        d1 = compute_spec_digest(base_imports=["Init"], spec_json=dummy_spec, problem_id="a", options={"autoImplicit": False})
+        d2 = compute_spec_digest(base_imports=["Init"], spec_json=dummy_spec, problem_id="b", options={"autoImplicit": False})
+        d3 = compute_spec_digest(base_imports=["Init"], spec_json=dummy_spec, problem_id="a", options={"autoImplicit": True})
+        self.assertEqual(len({d1, d2, d3}), 3)
+
+        # 4. Bounded-LPT ordering puts light proofs ahead of heavy/tainted candidates
+        cands = [
+            RLCandidateIn(id="heavy_loop", code="#eval show IO Unit from do while true do pure ()"),
+            RLCandidateIn(id="light_short", code="theorem t : True := trivial"),
+            RLCandidateIn(id="light_omega", code="theorem t : True := by omega; omega; omega; omega"),
+        ]
+        ordered = [cands[i].id for i in sorted(range(len(cands)), key=lambda i: _bounded_lpt_band_key(cands[i], i))]
+        self.assertEqual(ordered[0], "light_omega")
+        self.assertEqual(ordered[-1], "heavy_loop")
 
 
 if __name__ == "__main__":

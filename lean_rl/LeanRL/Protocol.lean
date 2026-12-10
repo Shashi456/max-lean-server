@@ -73,6 +73,7 @@ def precheckJsonBytes (bytes : ByteArray) (maxBytes : Nat := maxFrameBytes)
   let mut depth : Nat := 0
   let mut inStr : Bool := false
   let mut escaped : Bool := false
+  let mut inNum : Bool := false
   let mut numRun : Nat := 0
   for i in [:bytes.size] do
     let b := bytes.get! i
@@ -84,13 +85,21 @@ def precheckJsonBytes (bytes : ByteArray) (maxBytes : Nat := maxFrameBytes)
       else if b == 34 then
         inStr := false
     else
-      let isNumChar := (48 ≤ b && b ≤ 57) || b == 45 || b == 43 || b == 46 || b == 101 || b == 69
-      if isNumChar then
-        numRun := numRun + 1
-        if numRun > maxJsonNumberLen then
-          throw "json_number_too_long"
-      else
-        numRun := 0
+      if inNum then
+        if 48 ≤ b && b ≤ 57 then
+          numRun := numRun + 1
+          if numRun > 64 then
+            throw "json_number_too_long"
+        else if b == 101 || b == 69 || b == 46 then
+          throw "json_exponent_or_float_forbidden"
+        else if b == 43 || b == 45 then
+          throw "malformed_json_number"
+        else
+          inNum := false
+          numRun := 0
+      else if (48 ≤ b && b ≤ 57) || b == 45 then
+        inNum := true
+        numRun := 1
       if b == 34 then
         inStr := true
       else if b == 123 || b == 91 then
@@ -107,6 +116,29 @@ def precheckJsonBytes (bytes : ByteArray) (maxBytes : Nat := maxFrameBytes)
 def precheckJsonLine (s : String) (maxBytes : Nat := maxFrameBytes)
     (maxNest : Nat := maxJsonNesting) : Except String Unit :=
   precheckJsonBytes s.toUTF8 maxBytes maxNest
+
+@[extern "lean_rl_read_stdin_line_bounded"]
+private opaque readStdinLineBoundedRaw (maxBytes : USize) : IO String
+
+structure BoundedLineReader where
+  stream : IO.FS.Stream
+
+def mkBoundedLineReader (stream : IO.FS.Stream) : IO BoundedLineReader :=
+  pure { stream }
+
+/-- Read one newline-delimited UTF-8 frame from stdin without allocating beyond `maxBytes`. -/
+def readLineBounded (_lr : BoundedLineReader) (maxBytes : Nat := maxFrameBytes) :
+    IO (Option (Except String String)) := do
+  let tagged ← readStdinLineBoundedRaw maxBytes.toUSize
+  if tagged.isEmpty || tagged == "E" then
+    return none
+  if tagged == "L" then
+    return some (.error "export_too_large")
+  if tagged == "U" then
+    return some (.error "invalid_utf8_frame")
+  if tagged.startsWith "O" then
+    return some (.ok (({ byteIdx := 1 } : String.Pos.Raw).extract tagged ⟨tagged.utf8ByteSize⟩))
+  return some (.error "invalid_frame_tag")
 
 def extractRidBestEffort (s : String) : Option String := Id.run do
   let bytes := s.toUTF8
@@ -445,7 +477,7 @@ partial def encodeName (n : Name) (curDepth : Nat := 1) : EncodeM Nat := do
       let pi ← encodeName p (curDepth + 1)
       let d := (← get).nameDepths[pi]! + 1
       if d > maxDepth then throw "name_depth_exceeded"
-      pure (Json.arr #[Json.str "n", Json.num pi, Json.num k], d)
+      pure (Json.arr #[Json.str "n", Json.num pi, Json.str (toString k)], d)
   let st ← get
   if st.names.size >= maxNameNodes then
     throw "max_name_nodes_exceeded"
@@ -783,7 +815,9 @@ private def decodeTables (j : Json) : Except String DecodedTables := do
       if row.size != 3 then throw "invalid_name_num"
       let pi ← row[1]!.getNat?.mapError fun _ => "invalid_name_parent"
       if pi >= i then throw "cyclic_or_oob_name_ref"
-      let num ← row[2]!.getNat?.mapError fun _ => "invalid_name_num_val"
+      let num ← match row[2]! with
+        | .str s => parseNatStrict s
+        | other => other.getNat?.mapError fun _ => "invalid_name_num_val"
       let d := nameDepths[pi]! + 1
       if d > maxDepth then throw "name_depth_exceeded"
       names := names.push (.num names[pi]! num)
@@ -1185,9 +1219,11 @@ def applyOptionsJsonStrict (baseOpts : Options) (optsJson? : Option Json) : Exce
       | .num n =>
         if n.exponent == 0 && n.mantissa >= 0 then
           pure (opts.set nm n.mantissa.toNat)
-        else pure opts
+        else
+          throw s!"invalid_option_value:{k}"
       | .str s => pure (opts.set nm s)
-      | _ => pure opts
-  | _ => pure baseOpts
+      | _ => throw s!"invalid_option_value:{k}"
+  | some .null | none => pure baseOpts
+  | some _ => throw "invalid_options_object"
 
 end LeanRL

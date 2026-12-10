@@ -16,9 +16,18 @@ private def mkErr (msg : String) (rid? : Option String) : Json :=
     ("error", Json.str msg)
   ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
 
+private partial def unwrapLamMData : Expr → Expr
+  | .mdata _ b => unwrapLamMData b
+  | .lam _ _ b _ => unwrapLamMData b
+  | e => e
+
 private def isDirectSorryHole (ci : ConstantInfo) : Bool :=
   match ci with
-  | .defnInfo dv => dv.safety == .safe && dv.value.getUsedConstantsAsSet.contains ``sorryAx
+  | .defnInfo dv =>
+    if dv.safety != .safe then false
+    else
+      let body := unwrapLamMData dv.value
+      body.getAppFn.isConstOf ``sorryAx
   | _ => false
 
 private def hasAncestorIn (n : Name) (roots : Std.HashSet Name) : Bool :=
@@ -32,22 +41,28 @@ private def isAllDigits (cs : List Char) : Bool :=
   !cs.isEmpty && cs.all fun c => '0' ≤ c && c ≤ '9'
 
 private def isAuxHelperName (deltaNames : Std.HashSet Name) (n : Name) : Bool :=
-  if n.isInternalDetail || n == `_example then true
+  if n.hasMacroScopes || n == `_example then true
   else
-    match n with
-    | .str _ s =>
-      if s == "_example" || s.startsWith "_aux" then true
-      else if !hasAncestorIn n deltaNames then false
-      else
-        s == "eq_def" || s == "eq_unfold" ||
+    let userN := privateToUserName n
+    let underDelta := hasAncestorIn n deltaNames || hasAncestorIn userN deltaNames
+    if !underDelta then
+      match n with
+      | .str _ "_example" => true
+      | _ => false
+    else
+      n.isInternalDetail ||
+      match n with
+      | .str _ s =>
+        s == "_example" || s.startsWith "_aux" || s.startsWith "_proof_" ||
+        s.startsWith "_sunfold" || s.startsWith "_default" ||
+        s.startsWith "_closed_" || s.startsWith "_lambda_" ||
+        s == "eq_def" || s == "eq_unfold" || s == "splitter" || s == "congr_simp" ||
         (s.startsWith "eq_" && isAllDigits (s.toList.drop 3)) ||
         (s.startsWith "match_" && isAllDigits (s.toList.drop 6)) ||
-        (s.startsWith "_proof_" && isAllDigits (s.toList.drop 7)) ||
-        s.startsWith "_sunfold" || s.startsWith "_default" ||
         s == "below" || s == "brecOn" || s == "binductionOn" ||
         s == "noConfusion" || s == "noConfusionType" || s == "ctorIdx" || s == "ctorElim" ||
         s == "ctorElimType" || s == "casesOn" || s == "recOn" || s == "sizeOf_spec"
-    | _ => false
+      | _ => false
 
 private def validateLockedDeltaDecl (allowOpaque : Bool) (c : Name) (ci : ConstantInfo) : Except String Unit := do
   if ci.isUnsafe then throw s!"locked_decl_unsafe:{c}"
@@ -170,10 +185,13 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
 
   let mut deltaNames : Std.HashSet Name := {}
   let mut thmNames : Std.HashSet Name := {}
+  let mut thmBodyRefs : Std.HashSet Name := {}
   for (n, ci) in deltaArr do
     deltaNames := deltaNames.insert n
-    if let .thmInfo _ := ci then
+    if let .thmInfo tv := ci then
       thmNames := thmNames.insert n
+      for used in tv.value.getUsedConstants do
+        thmBodyRefs := thmBodyRefs.insert used
 
   let mut targetSpecs : Array TargetDeclSpec := #[]
   let mut targetNameSet : Std.HashSet Name := {}
@@ -181,8 +199,10 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
     for (n, ci) in deltaArr do
       if let .thmInfo tv := ci then
         let thmUsesSorry := tv.value.getUsedConstantsAsSet.contains ``sorryAx
-        let subordinateHelper := !thmUsesSorry && hasAncestorIn n thmNames
-        if !isAuxHelperName deltaNames n && !subordinateHelper then
+        -- Exclude only proof-body-hoisted helpers (e.g. `let rec go` inside a theorem's proof),
+        -- never standalone user-declared sub-theorems.
+        let hoistedProofHelper := !thmUsesSorry && hasAncestorIn n thmNames && thmBodyRefs.contains n
+        if !isAuxHelperName deltaNames n && !hoistedProofHelper then
           targetSpecs := targetSpecs.push {
             name := n, kind := "thm", levelParams := tv.levelParams, type := tv.type, allowNegation := false
           }
@@ -320,6 +340,12 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
       ]
     let lockedNames := lockedDefs.map fun ld => Json.str (formatNameStrict ld.name)
     let holeNames := openHoles.map fun h => Json.str (formatNameStrict h.name)
+    let effectiveAutoImplicit := opts.getBool `autoImplicit false
+    let mut effOptsObj : List (String × Json) := [("autoImplicit", Json.bool effectiveAutoImplicit)]
+    if let some (.obj kvs) := optsJson? then
+      for (k, v) in kvs.toList do
+        if k != "autoImplicit" then
+          effOptsObj := effOptsObj ++ [(k, v)]
     return Json.mkObj ([
       ("ok", Json.bool true),
       ("op", Json.str "compile_target"),
@@ -330,34 +356,39 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
       ("has_def_holes", Json.bool (!openHoles.isEmpty)),
       ("allowed_axioms", Json.arr (allowedAxioms.map (Json.str ∘ formatNameStrict))),
       ("allow_opaque", Json.bool allowOpaque),
+      ("effective_options", Json.mkObj effOptsObj),
       ("spec", specJson)
     ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
 
 private partial def loop (baseEnv : Environment) (baseImports : Array String)
-    (stdin out : IO.FS.Stream) : IO Unit := do
-  let line ← stdin.getLine
-  if line.isEmpty then return ()
-  let trimmed := line.trimAscii.toString
-  if trimmed.isEmpty then
-    loop baseEnv baseImports stdin out
-  else
-    let resp ← match Json.parse trimmed with
-      | .error e => pure (mkErr s!"json_parse_error:{e}" (extractRidBestEffort trimmed))
-      | .ok j =>
-        let rid? := (j.getObjValAs? String "rid").toOption
-        let op := (j.getObjValAs? String "op").toOption.getD ""
-        match op with
-        | "ping" =>
-          pure <| Json.mkObj ([
-            ("ok", Json.bool true),
-            ("op", Json.str "ping"),
-            ("base_imports", Json.arr (baseImports.map Json.str))
-          ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
-        | "compile_target" =>
-          handleCompileTarget baseEnv j rid?
-        | _ => pure (mkErr s!"unknown_op:{op}" rid?)
-    writeJsonLine out resp
-    loop baseEnv baseImports stdin out
+    (reader : BoundedLineReader) (out : IO.FS.Stream) : IO Unit := do
+  match ← readLineBounded reader maxFrameBytes with
+  | none => return ()
+  | some (.error readErr) =>
+    writeJsonLine out (mkErr readErr none)
+    loop baseEnv baseImports reader out
+  | some (.ok line) =>
+    let trimmed := line.trimAscii.toString
+    if trimmed.isEmpty then
+      loop baseEnv baseImports reader out
+    else
+      let resp ← match Json.parse trimmed with
+        | .error e => pure (mkErr s!"json_parse_error:{e}" (extractRidBestEffort trimmed))
+        | .ok j =>
+          let rid? := (j.getObjValAs? String "rid").toOption
+          let op := (j.getObjValAs? String "op").toOption.getD ""
+          match op with
+          | "ping" =>
+            pure <| Json.mkObj ([
+              ("ok", Json.bool true),
+              ("op", Json.str "ping"),
+              ("base_imports", Json.arr (baseImports.map Json.str))
+            ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
+          | "compile_target" =>
+            handleCompileTarget baseEnv j rid?
+          | _ => pure (mkErr s!"unknown_op:{op}" rid?)
+      writeJsonLine out resp
+      loop baseEnv baseImports reader out
 
 unsafe def runMain (args : List String) : IO Unit := do
   if args.contains "--capabilities" then
@@ -385,9 +416,9 @@ unsafe def runMain (args : List String) : IO Unit := do
       errs := errs ++ (← m.data.toString) ++ "\n"
     throw <| IO.userError s!"base_import_failed:\n{errs}"
 
-  let stdin ← IO.getStdin
+  let reader ← mkBoundedLineReader (← IO.getStdin)
   let out ← IO.getStdout
-  loop baseEnv (imports.map fun i => i.module.toString) stdin out
+  loop baseEnv (imports.map fun i => i.module.toString) reader out
   IO.Process.exit 0
 
 end LeanRL.Register

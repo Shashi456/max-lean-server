@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import time
-from typing import Any
+from typing import Any, Mapping
 
 from .rl_models import DEFAULT_ALLOWED_AXIOMS
 
@@ -41,6 +41,7 @@ class RegisteredProblem:
             "has_def_holes": self.has_def_holes,
             "allowed_axioms": list(self.allowed_axioms),
             "allow_opaque": self.allow_opaque,
+            "options": dict(self.options),
         }
 
 
@@ -48,6 +49,8 @@ def compute_spec_digest(
     *,
     base_imports: list[str] | tuple[str, ...],
     spec_json: dict[str, Any],
+    problem_id: str | None = None,
+    options: Mapping[str, Any] | None = None,
 ) -> str:
     raw_allow_opaque = spec_json.get("allow_opaque")
     if raw_allow_opaque is not None and not isinstance(raw_allow_opaque, bool):
@@ -58,9 +61,14 @@ def compute_spec_digest(
     open_holes = spec_json.get("open_holes") or []
     if raw_has_holes is True and not open_holes:
         raise ValueError("inconsistent_has_def_holes")
+    eff_problem_id = problem_id if problem_id is not None else spec_json.get("problem_id", "")
+    raw_opts = options if options is not None else spec_json.get("options")
+    eff_options = dict(raw_opts) if isinstance(raw_opts, Mapping) else {}
     canonical = {
         "protocol": str(spec_json.get("protocol", "")),
+        "problem_id": str(eff_problem_id or ""),
         "base_imports": list(base_imports),
+        "options": eff_options,
         "names": spec_json.get("names", []),
         "levels": spec_json.get("levels", []),
         "exprs": spec_json.get("exprs", []),
