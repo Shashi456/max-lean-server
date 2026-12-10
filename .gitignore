@@ -28,3 +28,5 @@ native_tactics/
 Thumbs.db
 .vscode/
 .idea/
+
+rust_server/target/

@@ -6,11 +6,12 @@
 `max-lean-server` is a high-throughput, liveness-first Lean 4 + Mathlib verification server for `pass@k` evaluation, agentic provers, autoformalization sweeps, and RL rollouts. It runs a compiler-exact header router, L1 content cache + singleflight, cooperative `cancelTk` worker recovery, `infotree="failure_goals"` goal extraction, bounded elastic scaling, and opt-in native-compiled Mathlib tactics over a pre-warmed, topology-pinned pool of patched (or stock) Lean `repl` workers.
 
 **Measured against unmodified Kimina (`fb2393d`) on a 48-core / 96-thread AMD EPYC 9B45 (Zen 5, 366 GiB RAM, Lean `v4.34.0-rc1`):**
-- **8.58×** uncached mixed throughput (`57.1 → 489.7 proofs/s`), **22.4×** fast-proof throughput (`65.2 → 1,463.1 proofs/s`), and **4.60×** heavy Tier-B throughput (`45.6 → 210.1 proofs/s`)
-- **43.8×** peak batch throughput (`bs=96`: `9.8 → 428.7 proofs/s`) and **593.0 proofs/s** peak uncached concurrency sweep (`c=96`, `p95=182.2 ms`)
-- **39.6×** lower median latency (`705.6 → 17.8 ms`), **-81.0%** p95 (`957.1 → 182.2 ms`), and **104.2×** cached/deduped throughput (**5,945 proofs/s** via L1 cache + singleflight)
-- **337×** faster first call on `import Mathlib` + `import Aesop` (`2,527 → 7.5 ms`) and **66×** smaller passing responses with `infotree="failure_goals"` (`1.50×` throughput over `"original"`)
-- **72/72** soundness, isolation, resilience, security, cancel, `group_id` & native-tactic gates passing + **72/72 (100.0%)** exact differential conformance against cold `lake env lean` (`8.6×` uncached / `606×` cached) in **-52.4% less production code** (`6,129` lines) and **-54.1% less total repo code** (`11,935` lines)
+- **10.81×–10.90×** uncached mixed throughput (`57.1 → 616.6 proofs/s` on Rust Step 14; `621.9 proofs/s` peak on Step 12), **25.6×–25.8×** fast Tier-A (`65.2 → 1,669.1–1,684.4 proofs/s`), and **6.0×** heavy Tier-B (`45.6 → 272.7–275.0 proofs/s`)
+- **58.7×** high-concurrency throughput at `c=96` (`15.4 → 902.2 proofs/s`) and **46.6×–63.7×** batch `bs=96` throughput (`9.8 → 456.2–623.1 proofs/s`)
+- **48.7×** lower median latency (`705.6 → 14.5 ms`), **6.4×** lower p99 (`1,041.3 → 162.2 ms`), **`-20.3%`** per-worker PSS (`577 → 460 MiB`), and **`0.09 ms` (90 µs)** single-request cached hits (**5,347–6,066 proofs/s** client-bound via L1 cache + singleflight)
+- **3.39×–4.15×** wall speedup (**5.40×–6.50×** less Lean CPU) on `pass@32` shared-preamble batches and **14.3×** lower p50 (`514.1 → 35.9 ms`, `2.35×` wall) on `miniCTX` 3-depth proof trees via Lean-side `CommandParsedSnapshot` prefix reuse
+- **0 / 380 False Accepts (`0.00%`)** in the live differential kernel parity prover vs attested stock unpatched cold Lean `v4.34.0-rc1` + **3,427,080** ASan+UBSan lockstep SwissTable ops (`0` mismatches/leaks) + **72/72** `verify_suite.py` + **32/32** `verify_turbo_invariants.py` + **109/109** `audit_benchmark.py` (`0` warnings)
+- Hardened two-tier RL Checker on the [`rl-checker`](https://github.com/Shashi456/max-lean-server/tree/rl-checker) branch (`bwrap=ON`, 100%-stock C++ Tier-2 kernel replay TCB): **334.3 Mathlib RL proofs/s** on 16 T1 + 8 T2 cores (`19.2 ms` p50, `5.4 ms` Stock Tier-2), **28/28** live adversarial exploits blocked, **256/256** Stock-vs-Turbo verdict parity
 
 ---
 
@@ -48,6 +49,24 @@ echo "LEAN_SERVER_PRECOMPILED_SO=$(ls -1t native_tactics/libmathlib_tactics_*.so
 ```
 
 `repl --load-dynlib <so> --capabilities` attests `loaded_dynlibs`, `.meta.json` pins `lean_githash` + `mathlib_rev`, and `/health` publishes `capabilities.native_tactics=true` and `pins.repl.native_tactics_sha` inside `pins.fingerprint`.
+
+### Native Rust orchestrator (Step 14 — drop-in replacement for Python `server/`)
+
+```bash
+cd rust_server
+RUSTFLAGS="-C target-cpu=native" cargo build --release
+./target/release/max-lean-server-rs         # reads the exact same .env / LEAN_SERVER_* flags
+```
+
+### Opt-in BOLT HugeText REPL & Lean C++ Zen 5 overlay (Steps 11–12)
+
+```bash
+# Step 11: BOLT-optimized 2 MiB HugeText REPL staged root-owned on /opt/leanhuge
+bash scripts/build_bolt_repl.sh
+
+# Step 12 + 12b: Lean C++ SIMD SwissTable flat_hash + fast_rc overlay (-march=znver5, ASan+UBSan gated)
+bash lean_cpp_opt/step12_lean_cpp/build_lean_zen5.sh --mode fast-cpp --tier sharecommon --with-fast-rc
+```
 
 ### Production (`systemd`)
 
@@ -90,10 +109,24 @@ Suite: `bench/run_bench.py`, `profile=standard`, `seed=42`, uncached (`X-Bypass-
 | 7 | L1 cache + singleflight², telemetry, production `systemd` | 343.6 | 1,104.2 | 144.5 | 27.6 | 248.4 | 320.7 | 432.7 @ 96 | 332.5 | 474 |
 | 8 | `failure_goals`, `cancel_fd` soft-cancel, `group_id`, elastic pool | 353.4 | 1,116.7 | 149.3 | 26.4 | 230.4 | 315.0 | 487.0 @ 96 | 370.8 | 473 |
 | 9 | Native Zen 5 Mathlib tactics (`984`-mod `-O3 -march=znver5`) | 466.3 | 1,293.6 | 204.6 | 22.6 | 189.6 | 220.6 | 561.4 @ 96 | 426.2 | 474 |
-| 10 | Slim-50 codebase refactor (`-52.4%` prod / `-54.1%` total LoC) | **489.7** | **1,463.1** | **210.1** | **17.8** | **182.2** | **217.9** | **593.0 @ 96** | **428.7** | 471 |
+| 10 | Slim-50 codebase refactor (`-52.4%` prod / `-54.1%` total LoC) | 489.7 | 1,463.1 | 210.1 | 17.8 | 182.2 | 217.9 | 593.0 @ 96 | 428.7 | 471 |
+| 11 | Sync REPL v3 + `llvm-bolt-19` + 2 MiB HugeText + Bounded-LPT | 598.7 | 1,652.6 | 263.1 | 16.1 | 146.2 | 168.0 | 777.8 @ 96 | 591.7 | 469 |
+| 12 | Lean C++ SIMD SwissTable `flat_hash` + `fast_rc` + Zen 5 | **621.9** | **1,684.4** | **275.0** | 16.0 | **137.2** | 162.6 | 896.6 @ 96 | **623.1** | 470 |
+| 13 | Hardened incremental prefix snapshot + semantic `sorryAx` audit | 578.4 | 1,544.3 | 256.9 | 19.7 | 145.9 | 166.6 | 817.6 @ 128 | 496.0 | 462 |
+| 14 | **Native Rust orchestrator (`max-lean-server-rs`) + prefix router** | **616.6** | 1,669.1 | 272.7 | **14.5** | 137.5 | **162.2** | **902.2 @ 96** | 456.2 | **460** |
 
 ¹ Step 2 removed Kimina's 100 ms poll quantization, exposing queuing tails in stock Kimina's unpinned pool (fixed in Step 3).
-² On a strictly separate cached/deduplicated workload (`tier_cached`: 240 requests over 12 proofs), Step 10 reaches **5,944.7 proofs/s (104.2× vs Step 0, +69.4% vs Step 9)** at `p50=5.6 ms`, `p95=7.6 ms` (`100%` hit rate; `0` accidental hits across `1,367` uncached requests).
+² On a strictly separate cached/deduplicated workload (`tier_cached`: 240 requests over 12 proofs), Steps 10–14 reach **5,347–6,066 proofs/s** (bounded by the benchmark's Python HTTP client; Step 14 answers single cached hits in **`0.09 ms` / 90 µs** with `100%` hit rate and `0` accidental hits across `1,367` uncached requests).
+
+### Incremental Prefix Reuse (`pass@32` & `miniCTX`, `bench/prefix_bench_step14_rust.json`)
+
+| Mode | Shared Prefix (p/s) | Control (p/s) | Wall Speedup | Lean CPU Speedup | Shared p50 (ms) | Control p50 (ms) | Match % |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `pass@32` Batch (`8×32`) | **159.29** (Step 13: 202.58) | 46.97 | **3.39×** (4.15×) | **5.40×** (6.50×) | 467.7 | 1,555.9 | 100.0% |
+| `pass@32` Concurrent | **166.90** | 117.44 | **1.42×** | **1.70×** | **47.8** | 311.3 | 100.0% |
+| `miniCTX` 3-Depth Tree | **35.79** | 15.25 | **2.35×** | **3.34×** | **35.9** | 514.1 | 100.0% |
+
+Isolation canary: **PASS** (poisoned sibling leaves cannot leak across shared prefix snapshots).
 
 ### `infotree="failure_goals"` A/B (`bench/step8_infotree_ab.json`, `c=16`, uncached)
 
@@ -117,8 +150,8 @@ Drop-in replacement for agentic proof-state extractors (`goalsBefore` at the tig
 | Mixed adversarial stress (120 requests @ c=32) | 4.8 req/s | **635.1 req/s (`132×`)** |
 | Fast proofs while `maxHeartbeats 0` infinite loops run | 6,272 ms | **p50 19 ms / p95 20 ms (`315×` tail)** |
 | Mixed-header Tier C (strict exact narrow `Mathlib.*` imports) | 3.6 p/s³ | **19.7–37.9 p/s** (`p50 52.9 ms`, exact) |
-| Soundness, isolation, resilience, workflow, cancel, `group_id` & native-tactic suite | 52/58 | **72/72** (`58/58` core + `14/14` workflow/Step 8/Step 9) |
-| Cold `lake env lean` differential oracle (72 diverse & graduate proofs, native tactics ON) | — | **72/72 (100.0%)** verdict, severity & line parity (`8.6×` uncached / `606×` cached) |
+| Soundness, isolation, resilience, workflow, cancel, `group_id` & native-tactic suite | 52/58 | **72/72** + **32/32** `verify_turbo_invariants.py` + **109/109** `audit_benchmark.py` |
+| Cold `lake env lean` differential oracle (72-case + 380-case adversarial parity prover) | — | **72/72 (100.0%)** + **0/380 False Accepts** (`379/380` exact + 1 strictly sounder `#guard_msgs` `sorryAx` catch) |
 
 ³ Measured under strict exact-import routing (stock Kimina silently rewrote narrow imports).
 
@@ -127,6 +160,7 @@ Drop-in replacement for agentic proof-state extractors (`goalsBefore` at the tig
 ![Memory](assets/graphs/03_memory_efficiency.png)
 ![Concurrency](assets/graphs/04_concurrency_scaling.png)
 ![Summary](assets/graphs/05_dashboard_summary.png)
+![Prefix Reuse](assets/graphs/06_prefix_pass32_speedup.png)
 
 > [!TIP]
 > Real-world sweep speed is bounded by client in-flight concurrency (`throughput = in_flight / latency`). Send all `k` candidates for a theorem in one `snippets[]` batch or scale client concurrency up to `GET /health` → `capacity.workers.tier1.target`.
@@ -177,15 +211,17 @@ See **[`FLAGS.md`](FLAGS.md)** for the full table of always-on wins and operator
 ## Repository Layout
 
 ```text
-server/          FastAPI/uvloop server, header parser, pool manager, cache, telemetry, runtime helpers
+server/          FastAPI/uvloop server, header parser, Bounded-LPT pool manager, cache, telemetry
+rust_server/     Native Rust axum/tokio drop-in orchestrator (max-lean-server-rs, Step 14)
+lean_cpp_opt/    Step 12 SIMD SwissTable flat_hash + Step 12b fast_rc + Zen 5 builder & ASan equivalence proof
 client/          Bundled kimina_client models for standalone installs
-repl_patches/    Combined portable REPL patch (ndjson, ephemeral, leak-env, rid, heartbeats, failure_goals, cancel_fd, load_dynlib) + apply script
-scripts/         setup.sh, setup_os.sh, restart_server.sh, build_native_mathlib_tactics.py
+repl_patches/    Combined portable REPL v4 patch (sync elab, prefix snapshot, sorryAx scan, ndjson, cancel_fd, load_dynlib)
+scripts/         setup.sh, setup_os.sh, restart_server.sh, build_native_mathlib_tactics.py, build_bolt_repl.sh
 deploy/systemd/  kimina-lean.slice, kimina-lean-server.service, kimina-lean@.service
-tests/           Unit and E2E server, runtime, cooperative-cancel, failure_goals & elastic-pool tests
-bench/           Benchmark harness, workloads, 11-step results ledger, A/B JSONs, plotting
-verify/          72-gate soundness, isolation, resilience, workflow & Cold Lean differential verification suite
-assets/graphs/   Step 0 -> Step 10 progression charts (300 DPI)
+tests/           Unit and E2E server, runtime, cooperative-cancel, failure_goals, LPT & elastic-pool tests
+bench/           Benchmark harness, pass@32/miniCTX prefix benchmark, 15-step results ledger, plotting
+verify/          72-gate verify_suite, 32-gate turbo invariants, 380-case kernel parity prover & benchmark auditor
+assets/graphs/   Step 0 -> Step 14 progression & pass@32 prefix charts (300 DPI)
 FLAGS.md         Pure wins vs. operator/research tradeoff flags
 ```
 
