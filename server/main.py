@@ -20,7 +20,7 @@ from pydantic.json_schema import GenerateJsonSchema
 
 from .cache_singleflight import SEMANTICS_VERSION, VerificationCacheSingleflight
 from .header_parser import parse_lakefile_lean_options
-from .lean_env import get_repl_launch_spec, is_repro_profile, parse_cpu_list
+from .lean_env import DEFAULT_MIMALLOC_ENV, get_repl_launch_spec, is_repro_profile, parse_cpu_list
 from .manager import Manager
 from .routers.check import backward_router, router as check_router
 from .settings import HAS_ORJSON, Settings, __version__, dumps_bytes, fast_json_response, require_key, settings
@@ -103,6 +103,8 @@ def resolve_static_health_pins(
     lean_version = (tc_clean.rsplit(":", 1)[1].strip() if ":" in tc_clean else tc_clean) or "unknown"
     project_git_sha = _read_git_head_sha(project_dir)
     mathlib_rev, repl_git_sha = _read_mathlib_rev(project_dir, project_git_sha), _read_git_head_sha(repl_path)
+    if repl_git_sha == "unknown" and (sibling_repl := project_dir.parent / "repl").is_dir():
+        repl_git_sha = _read_git_head_sha(sibling_repl)
     lake_opts = parse_lakefile_lean_options(project_dir)
     norm_profile = "repro" if str(profile).strip().lower() in ("repro", "reproducible", "physical") else "throughput"
 
@@ -113,6 +115,7 @@ def resolve_static_health_pins(
     native_tactics = bool(bf("native_tactics") and norm_profile != "repro")
     native_tactics_sha = str(getattr(caps, "native_tactics_sha", "") or "") if native_tactics else ""
     zygote, native_snaps = bf("zygote_available"), bf("native_header_snapshots")
+    hugetext_active = bool((getattr(launch_spec, "extra", None) or {}).get("hugetext_active", False) and norm_profile != "repro")
     protocol = str(getattr(launch_spec, "protocol", "pretty_double_newline"))
 
     cap_tags = [n for n, on in (("ndjson", ndjson), ("ephemeral", ephemeral), ("leak_env", leak_env), ("rid_echo", rid_echo), ("heartbeats", heartbeats), ("failure_goals", fg_native), ("cancel_fd", cancel_fd), ("native_tactics", native_tactics), ("zygote", zygote)) if on]
@@ -138,9 +141,11 @@ def resolve_static_health_pins(
         "capabilities": {
             "ndjson": ndjson, "ephemeral": ephemeral, "leak_env": leak_env, "rid_echo": rid_echo, "heartbeats": heartbeats,
             "failure_goals": True, "failure_goals_native": fg_native, "cancel_fd": cancel_fd, "native_tactics": native_tactics,
-            "zygote_available": zygote, "native_header_snapshots": native_snaps, "tmpfs_active": bool(getattr(launch_spec, "tmpfs_active", False)),
+            "zygote_available": zygote, "native_header_snapshots": native_snaps,
+            "tmpfs_active": bool(getattr(launch_spec, "tmpfs_active", False)), "hugetext_active": hugetext_active,
+            "sync_elab": bf("sync_elab"), "deferred_drop": bf("deferred_drop"), "prefix_cache": bf("prefix_cache"),
             "orjson": HAS_ORJSON, "cache_enabled": cache_enabled, "singleflight_enabled": singleflight_enabled,
-            "per_request_options": True, "group_cancel": True, "elastic_pool": True,
+            "per_request_options": True, "group_cancel": True, "elastic_pool": True, "lpt_batch_scheduling": True,
             "import_policy": ["exact", "promote_mathlib"], "infotree": ["full", "tactics", "original", "substantive", "failure_goals"],
         },
     }
@@ -403,8 +408,7 @@ def _build_launch_spec(cfg: Settings) -> Any | None:
     if os.environ.get("LEAN_SERVER_SKIP_LAUNCH_SPEC") == "1" or not cfg.project_dir.exists() or not cfg.repl_path.exists():
         return None
     mimalloc_env: dict[str, str] = {
-        "MIMALLOC_ALLOW_THP": os.environ.get("MIMALLOC_ALLOW_THP", "1"), "MIMALLOC_ALLOW_LARGE_OS_PAGES": os.environ.get("MIMALLOC_ALLOW_LARGE_OS_PAGES", "0"),
-        "MIMALLOC_PURGE_DECOMMITS": os.environ.get("MIMALLOC_PURGE_DECOMMITS", "1"), "MIMALLOC_PURGE_DELAY": os.environ.get("MIMALLOC_PURGE_DELAY", "1000"),
+        **DEFAULT_MIMALLOC_ENV,
         **{k: v for k, v in os.environ.items() if k.startswith("MIMALLOC_")},
     }
     if preload := (os.environ.get("LEAN_WORKER_LD_PRELOAD") or os.environ.get("KIMINA_MIMALLOC_PRELOAD")):

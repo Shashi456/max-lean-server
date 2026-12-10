@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import re
 import time
 from typing import Any, Coroutine, TypeVar, cast
@@ -16,7 +17,7 @@ from pydantic import BaseModel, Field
 
 from ..cache_singleflight import SEMANTICS_VERSION, RawVerifyOutcome, VerificationCacheSingleflight, build_batch_trace_event, is_deterministic_for_cache, make_cache_key, summarize_lean_payload
 from ..header_parser import ParsedSnippet, RoutingMode, inject_options_into_aligned_body, inject_options_into_whole_file, parse_lean_snippet, strip_lean_comments_and_strings, validate_and_format_lean_options
-from ..manager import GroupFlightState, Manager, PrepFailure, estimate_snippet_cost, normalize_group_id
+from ..manager import GroupFlightState, Manager, PrepFailure, cost_offset_from_prediction, estimate_snippet_cost, extract_prefix_hashes, normalize_group_id, predict_snippet_cost
 from ..repl import Repl
 from ..settings import NoAvailableReplError, StaleWorkerFrameError, fast_json_response, require_key, splice_json_object_field, wrap_raw_json_fragment
 
@@ -25,7 +26,27 @@ backward_router = APIRouter()
 T = TypeVar("T")
 VALID_INFOTREE_MODES = frozenset({"full", "tactics", "original", "substantive", "failure_goals"})
 _DECL_KW_RE = re.compile(r"\b(?:theorem|lemma|example|def|abbrev|instance|structure|inductive|class|opaque)\b")
-_GROUP_CHEAT_RE = re.compile(r"(?:#exit\b|\baxiom\b|\bnative_decide\b|\+native\b|\bskipKernelTC\b|\bsorryAx\b)")
+_GROUP_CHEAT_RE = re.compile(
+    r"(?:#exit\b|#guard_msgs\b|#eval\b|\baxiom\b|\bsorry\b|\badmit\b|\bsorryAx\b|"
+    r"\bnative_decide\b|\+native\b|\bnative\s*:=|\bbv_decide\b|"
+    r"\bofReduceBool\b|\bofReduceNat\b|\breduceBool\b|\breduceNat\b|"
+    r"\bskipKernelTC\b|\bbyAsSorry\b|\bproofAsSorry\b|\bdebug\.|\bwarn\.sorry\b|\blinter\.sorry\b|"
+    r"(?:\bapply|\bexact|\brw|\bsimp)\?(?![A-Za-z0-9_'])|"
+    r"\bunsafe\b|\bimplemented_by\b|\bextern\b|\bcsimp\b|\btrustCompiler\b|"
+    r"\baddDecl\b|\baddDeclWithoutChecking\b|\bdoCheck\b|"
+    r"\brun_cmd\b|\brun_elab\b|\brun_meta\b|\brun_tac\b|\bby_elab\b)"
+)
+_WORKER_TAINT_RE = re.compile(
+    r"(?:#eval\b|\brun_(?:cmd|elab|meta|tac)\b|\bby_elab\b|\belab(?:_rules)?\b|"
+    r"\bd?simproc_decl\b|\bdeclare_aesop_rule_sets\b|"
+    r"\bregister_(?:simp_attr|label_attr|option)\b|\b(?:builtin_)?initialize\b|"
+    r"\blintersRef\b|\binheritedTraceOptions\b|\bpersistentEnvExtensionsRef\b|"
+    r"\bIO\.asTask\b|\bTask\.spawn\b|«(?:IO|Lean|Elab|System|elab|run_|initialize))"
+)
+
+
+def _is_valid_env_id(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
 
 class _OptBatchMixin(BaseModel):
@@ -70,18 +91,20 @@ def _tenant_scope(req: Request) -> str:
     return "local" if (not auth and not tag) else hashlib.blake2b(f"{auth}|{tag}".encode("utf-8"), digest_size=8).hexdigest()
 
 
-def _is_clean_verified_pass(item: dict[str, Any], parsed: ParsedSnippet) -> bool:
+def _is_clean_verified_pass(item: dict[str, Any], parsed: ParsedSnippet, opts_cmd_key: str = "") -> bool:
     if item.get("error") is not None or item.get("cancelled") or item.get("header_promoted"):
+        return False
+    if opts_cmd_key and _GROUP_CHEAT_RE.search(opts_cmd_key) is not None:
         return False
     stripped = strip_lean_comments_and_strings(parsed.body).strip()
     if not stripped or _GROUP_CHEAT_RE.search(stripped) is not None or _DECL_KW_RE.search(stripped) is None:
         return False
-    if any(tok in parsed.body for tok in ('r"', "r#", "«", "'\"")) and _GROUP_CHEAT_RE.search(parsed.body) is not None:
+    if any(tok in parsed.body for tok in ('r"', "r#", "«", "'\"", '!"')) and _GROUP_CHEAT_RE.search(parsed.body) is not None:
         return False
     if "_trace_has_err" in item:
         return (not bool(item.get("_trace_has_err"))) and int(item.get("_trace_sorries") or 0) == 0
     resp = item.get("response")
-    if not isinstance(resp, dict) or "message" in resp or not isinstance(resp.get("env"), int) or resp.get("cancelled") is True or resp.get("dirty") is True:
+    if not isinstance(resp, dict) or "message" in resp or not _is_valid_env_id(resp.get("env")) or resp.get("cancelled") is True or resp.get("dirty") is True:
         return False
     has_err, sorry_cnt = summarize_lean_payload(resp)
     return (not has_err) and sorry_cnt == 0
@@ -103,21 +126,57 @@ _cancelled_item = lambda sid, wid, dt=0.0: {"id": sid, "time": dt, "verdict": "c
 _err_item = lambda sid, dt, msg, uid=None: {"id": sid, "time": dt, "error": msg, **({"diagnostics": {"repl_uuid": uid}} if uid else {})}
 
 
-async def _format_prep_failure(snippet: Snippet, parsed: ParsedSnippet, fail: PrepFailure, timeout: float, debug: bool, infotree: Infotree | str | None, manager: Manager) -> dict[str, Any]:
+def _normalize_repl_command_response(cmd_resp: Any) -> tuple[dict[str, Any] | None, str | None]:
+    if not isinstance(cmd_resp, dict):
+        return None, "Malformed REPL response: non-object payload"
+    if cmd_resp.get("cancelled") is True or cmd_resp.get("dirty") is True:
+        return None, "REPL returned cancelled or dirty frame"
+    has_env = _is_valid_env_id(cmd_resp.get("env"))
+    raw_msg = cmd_resp.get("message")
+    has_msg = isinstance(raw_msg, str) and bool(raw_msg.strip())
+    if raw_msg is not None and not has_msg:
+        return None, "Malformed REPL response: invalid message field"
+    if not has_env and not has_msg:
+        return None, "Malformed REPL response: missing env"
+    if has_msg and not isinstance(cmd_resp.get("messages"), list):
+        cmd_resp = {**cmd_resp, "messages": [{"severity": "error", "data": str(raw_msg)}]}
+    return cmd_resp, None
+
+
+async def _format_prep_failure(
+    snippet: Snippet,
+    parsed: ParsedSnippet,
+    fail: PrepFailure,
+    timeout: float,
+    debug: bool,
+    infotree: Infotree | str | None,
+    manager: Manager,
+    effective_options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if fail.error is not None:
         return {"id": snippet.id, "time": fail.elapsed, "error": fail.error, "diagnostics": fail.diagnostics or {"repl_uuid": fail.repl_uuid}}
     if parsed.raw_header.rstrip(" \n\r") != parsed.canonical_header:
+        wf_code, wf_shifted = inject_options_into_whole_file(snippet.code, parsed, effective_options)
         try:
-            cmd_resp, elapsed, diag = await manager.run_whole_file_fresh(snippet_id=snippet.id, code=snippet.code, timeout=timeout, infotree=infotree, debug=debug)
-            return {"id": snippet.id, "time": elapsed, "response": cmd_resp, **({"diagnostics": diag} if (debug and diag) else {})}
+            cmd_resp, elapsed, diag = await manager.run_whole_file_fresh(snippet_id=snippet.id, code=wf_code, timeout=timeout, infotree=infotree, debug=debug)
+            norm_resp, proto_err = _normalize_repl_command_response(cmd_resp)
+            if proto_err is not None or norm_resp is None:
+                return _err_item(snippet.id, elapsed, proto_err or "Malformed REPL response", fail.repl_uuid)
+            return {"id": snippet.id, "time": elapsed, "response": norm_resp, **({"diagnostics": diag} if (debug and diag) else {}), **({"positions_shifted": True} if wf_shifted else {})}
         except TimeoutError:
             return _err_item(snippet.id, timeout, f"Lean REPL header command timed out in {timeout} seconds", fail.repl_uuid)
-    return {"id": snippet.id, "time": fail.elapsed, "response": fail.response, **({"diagnostics": fail.diagnostics} if (debug and fail.diagnostics) else {})}
+    norm_fail, proto_err = _normalize_repl_command_response(fail.response)
+    if proto_err is not None or norm_fail is None:
+        return _err_item(snippet.id, fail.elapsed, proto_err or "Malformed REPL header response", fail.repl_uuid)
+    return {"id": snippet.id, "time": fail.elapsed, "response": norm_fail, **({"diagnostics": fail.diagnostics} if (debug and fail.diagnostics) else {})}
 
 
 async def _execute_single_uncached(
     *, snippet: Snippet, parsed: ParsedSnippet, timeout: float, debug: bool, manager: Manager,
-    reuse: bool, infotree: Infotree | str | None, effective_options: dict[str, Any] | None = None, import_policy: str = "exact",
+    reuse: bool, infotree: Infotree | str | None, effective_options: dict[str, Any] | None = None,
+    opts_cmd_key: str = "", import_policy: str = "exact",
+    pre_tier1: tuple[bool, bool] | None = None, pre_cost: tuple[bool, bool, float] | None = None,
+    pre_prefix: tuple[int, int, float, float] | None = None,
 ) -> dict[str, Any]:
     if not reuse or parsed.routing_mode == RoutingMode.WHOLE_FILE_FRESH:
         wf_code, wf_shifted = inject_options_into_whole_file(snippet.code, parsed, effective_options)
@@ -131,17 +190,29 @@ async def _execute_single_uncached(
             return _err_item(snippet.id, timeout, f"Lean REPL command timed out in {timeout} seconds")
         except Exception as exc:
             return _err_item(snippet.id, round(time.perf_counter() - t_wf0, 6), f"REPL execution error: {exc}")
-        return {"id": snippet.id, "time": elapsed_time, "response": cmd_resp, **({"diagnostics": diag} if (debug and diag) else {}), **({"positions_shifted": True} if wf_shifted else {})}
+        norm_resp, proto_err = _normalize_repl_command_response(cmd_resp)
+        if proto_err is not None or norm_resp is None:
+            return _err_item(snippet.id, elapsed_time, proto_err or "Malformed REPL response")
+        return {"id": snippet.id, "time": elapsed_time, "response": norm_resp, **({"diagnostics": diag} if (debug and diag) else {}), **({"positions_shifted": True} if wf_shifted else {})}
 
     baked_opts = manager.default_options if parsed.routing_mode == RoutingMode.EMPTY_HEADER else None
     body_to_send, pos_shifted = inject_options_into_aligned_body(parsed, effective_options, baked_options=baked_opts)
-    is_fast_lane, cost_offset = estimate_snippet_cost(parsed.body, timeout)
-    is_tier1, header_promoted = _resolve_tier1(parsed, manager, import_policy)
+    is_fast_lane, cost_offset = cost_offset_from_prediction(pre_cost, timeout) if pre_cost is not None else estimate_snippet_cost(parsed.body, timeout)
+    is_tier1, header_promoted = pre_tier1 if pre_tier1 is not None else _resolve_tier1(parsed, manager, import_policy)
     if header_promoted:
         manager.metrics.header_promotions_total += 1
     elif is_tier1 and not parsed.is_canonical_mathlib:
         manager.metrics.tier1_closure_hits_total += 1
 
+    p_anchor, p_full, pre_ms, leaf_ms = (
+        pre_prefix
+        if pre_prefix is not None
+        else (
+            extract_prefix_hashes("import Mathlib", opts_cmd_key, parsed.body)
+            if (is_tier1 and manager.prefix_affinity_active) else (0, 0, 0.0, 0.0)
+        )
+    )
+    is_tainted = _WORKER_TAINT_RE.search(parsed.body) is not None
     t_acq0, repl, eff_infotree, force_empty_fg = time.perf_counter(), None, infotree, False
     try:
         for attempt in range(2):
@@ -150,19 +221,26 @@ async def _execute_single_uncached(
                 if parsed.routing_mode == RoutingMode.EMPTY_HEADER:
                     repl, fail = await manager.acquire_init_repl(timeout=timeout, debug=debug)
                 elif is_tier1:
-                    repl, fail = await manager.acquire_mathlib_repl(timeout=timeout, debug=debug, is_fast_lane=is_fast_lane, cost_offset_sec=cost_offset)
+                    repl, fail = await manager.acquire_mathlib_repl(
+                        timeout=timeout, debug=debug, is_fast_lane=is_fast_lane, cost_offset_sec=cost_offset,
+                        prefix_anchor=p_anchor, full_prefix=p_full, preamble_ms=pre_ms, leaf_ms=leaf_ms,
+                    )
                 else:
                     repl, fail = await manager.acquire_fallback_repl(canonical_header=parsed.canonical_header, timeout=timeout, debug=debug)
             except Exception as exc:
                 return _err_item(snippet.id, round(time.perf_counter() - t_acq0, 6), str(exc))
             if fail is not None or repl is None:
                 assert fail is not None
-                return await _format_prep_failure(snippet, parsed, fail, timeout, debug, infotree, manager)
+                return await _format_prep_failure(snippet, parsed, fail, timeout, debug, infotree, manager, effective_options=effective_options)
             try:
                 cmd_resp, elapsed_time, diag = await repl.send_raw_dict(snippet.id, body_to_send, timeout, infotree=eff_infotree, debug=debug)
                 if force_empty_fg and isinstance(cmd_resp, dict) and "message" not in cmd_resp:
                     cmd_resp["infotree"] = []  # type: ignore[typeddict-item]
                 manager.record_snippet_latency(elapsed_time, is_tier1=is_tier1)
+                if is_tainted:
+                    repl.retire_requested = True
+                elif is_tier1 and p_anchor:
+                    manager.record_worker_prefix(repl, p_anchor, p_full)
             except StaleWorkerFrameError as stale_exc:
                 uid, stale_repl, repl = str(repl.uuid), repl, None
                 await asyncio.shield(manager.destroy_repl(stale_repl, reason="recycle"))
@@ -184,9 +262,16 @@ async def _execute_single_uncached(
                 await asyncio.shield(manager.destroy_repl(dead_repl, reason="kill"))
                 return _err_item(snippet.id, round(time.perf_counter() - t_acq0, 6), f"REPL execution error: {exc}", uid)
             else:
+                norm_resp, proto_err = _normalize_repl_command_response(cmd_resp)
+                if proto_err is not None or norm_resp is None:
+                    uid, bad_repl, repl = str(repl.uuid), repl, None
+                    bad_repl.protocol_violation = bad_repl.retire_requested = True
+                    manager.metrics.protocol_violations_total += 1
+                    await asyncio.shield(manager.destroy_repl(bad_repl, reason="kill"))
+                    return _err_item(snippet.id, elapsed_time, proto_err or "Malformed REPL response", uid)
                 released_repl, repl = repl, None
                 await asyncio.shield(manager.release_repl(released_repl))
-                return {"id": snippet.id, "time": elapsed_time, "response": cmd_resp, **({"diagnostics": diag} if (debug and diag) else {}), **({"header_promoted": True} if header_promoted else {}), **({"positions_shifted": True} if pos_shifted else {})}
+                return {"id": snippet.id, "time": elapsed_time, "response": norm_resp, **({"diagnostics": diag} if (debug and diag) else {}), **({"header_promoted": True} if header_promoted else {}), **({"positions_shifted": True} if pos_shifted else {})}
         return _err_item(snippet.id, round(time.perf_counter() - t_acq0, 6), "REPL retry budget exhausted")
     except asyncio.CancelledError:
         if repl is not None:
@@ -198,7 +283,7 @@ async def _execute_single_uncached(
 def _is_response_cacheable(raw_item: dict[str, Any]) -> bool:
     if raw_item.get("error") is not None or not isinstance(resp := raw_item.get("response"), dict):
         return False
-    return ("message" not in resp) and (resp.get("cancelled") is not True) and (resp.get("dirty") is not True) and isinstance(resp.get("env"), int)
+    return ("message" not in resp) and (resp.get("cancelled") is not True) and (resp.get("dirty") is not True) and _is_valid_env_id(resp.get("env"))
 
 
 async def _execute_single_with_cache(
@@ -206,20 +291,22 @@ async def _execute_single_with_cache(
     cache: VerificationCacheSingleflight, workspace_fp: str, reuse: bool, infotree: Infotree | str | None,
     bypass_cache: bool, effective_options: dict[str, Any] | None = None, opts_cmd_key: str = "",
     import_policy: str = "exact", allow_raw_fragment: bool = False,
+    pre_tier1: tuple[bool, bool] | None = None, pre_cost: tuple[bool, bool, float] | None = None,
+    pre_prefix: tuple[int, int, float, float] | None = None,
 ) -> tuple[dict[str, Any], str]:
     if bypass_cache or (not reuse) or not cache.enabled:
         cache.stats.bypassed += 1
-        return await _execute_single_uncached(snippet=snippet, parsed=parsed, timeout=timeout, debug=debug, manager=manager, reuse=reuse, infotree=infotree, effective_options=effective_options, import_policy=import_policy), "BYPASS"
+        return await _execute_single_uncached(snippet=snippet, parsed=parsed, timeout=timeout, debug=debug, manager=manager, reuse=reuse, infotree=infotree, effective_options=effective_options, opts_cmd_key=opts_cmd_key, import_policy=import_policy, pre_tier1=pre_tier1, pre_cost=pre_cost, pre_prefix=pre_prefix), "BYPASS"
 
     infotree_str = infotree.value if isinstance(infotree, Infotree) else (str(infotree) if infotree else None)
-    is_t1, is_promoted = _resolve_tier1(parsed, manager, import_policy)
+    is_t1, is_promoted = pre_tier1 if pre_tier1 is not None else _resolve_tier1(parsed, manager, import_policy)
     eff_hdr = "import Mathlib" if is_t1 else parsed.canonical_header
     fg_tag = f"|fg={'native' if getattr(getattr(manager.launch_spec, 'capabilities', None), 'failure_goals', False) else 'py'}" if infotree_str == "failure_goals" else ""
     key = make_cache_key(workspace_fp, f"{parsed.routing_mode.value}:{eff_hdr}", parsed.line_aligned_body, infotree_str, extra_options=f"sem={SEMANTICS_VERSION}|pol={import_policy}|opts={opts_cmd_key}{fg_tag}")
     leader_meta: dict[str, Any] = {}
 
     async def _compute_for_flight() -> RawVerifyOutcome:
-        raw_item = await _execute_single_uncached(snippet=snippet, parsed=parsed, timeout=cache.server_max_timeout, debug=debug, manager=manager, reuse=True, infotree=infotree, effective_options=effective_options, import_policy=import_policy)
+        raw_item = await _execute_single_uncached(snippet=snippet, parsed=parsed, timeout=max(timeout, cache.server_max_timeout), debug=debug, manager=manager, reuse=True, infotree=infotree, effective_options=effective_options, opts_cmd_key=opts_cmd_key, import_policy=import_policy, pre_tier1=(is_t1, is_promoted), pre_cost=pre_cost, pre_prefix=pre_prefix)
         leader_meta.update(time=float(raw_item.get("time", 0.0)), diag=raw_item.get("diagnostics"), shifted=bool(raw_item.get("positions_shifted", False)))
         if _is_response_cacheable(raw_item):
             return RawVerifyOutcome(payload=cast(dict[str, Any], raw_item["response"]), is_cacheable=True)
@@ -254,6 +341,25 @@ async def _execute_single_with_cache(
     return out_item, status
 
 
+def _batch_dispatch_key(idx: int, parsed: ParsedSnippet, is_t1: bool, cost_tuple: tuple[bool, bool, float], *, auto_stop: bool) -> tuple[int, float, int]:
+    is_unbounded, _, pred_ms = cost_tuple
+    mode = parsed.routing_mode
+    if auto_stop:
+        if mode == RoutingMode.EMPTY_HEADER:
+            return (0, pred_ms, idx)
+        if is_t1:
+            return (3 if is_unbounded else 1, pred_ms, idx)
+        return (2 if mode == RoutingMode.CACHED_HEADER else 4, pred_ms, idx)
+
+    if mode == RoutingMode.EMPTY_HEADER or (mode == RoutingMode.CACHED_HEADER and not is_t1):
+        return (0, -pred_ms, idx)
+    if is_t1 and not is_unbounded:
+        return (1, -pred_ms, idx)
+    if mode == RoutingMode.WHOLE_FILE_FRESH:
+        return (2, -pred_ms, idx)
+    return (3, pred_ms, idx)
+
+
 async def run_checks_dicts(
     snippets: list[Snippet], timeout: float, debug: bool, manager: Manager, cache: VerificationCacheSingleflight,
     workspace_fp: str, reuse: bool, infotree: Infotree | str | None = None, bypass_cache: bool = False,
@@ -272,7 +378,7 @@ async def run_checks_dicts(
     norm_group = normalize_group_id(group_id)
     has_group, auto_stop, allow_hist = bool(norm_group), bool(norm_group and stop_on_first_pass), bool(group_join and not bypass_cache)
     group_key = (tenant_scope, norm_group)
-    if has_group and (prior_winner := manager.get_recent_group_winner(group_key, allow_historical=allow_hist)) is not None and all(s.id != prior_winner for s in snippets):
+    if has_group and (prior_winner := manager.get_recent_group_winner(group_key, allow_historical=allow_hist)) is not None:
         manager.metrics.group_siblings_cancelled_total += len(snippets)
         return [_cancelled_item(s.id, prior_winner) for s in snippets], "BYPASS"
 
@@ -282,24 +388,61 @@ async def run_checks_dicts(
     except NoAvailableReplError:
         raise HTTPException(429, "Server admission queue saturated", headers={"Retry-After": "1"}) from None
 
-    group_state: GroupFlightState | None = manager.enter_group_batch(group_key) if has_group else None
-    spawned_tasks: list[asyncio.Task[tuple[dict[str, Any], str]]] = []
-
-    async def _run_grouped_item(orig_idx: int) -> tuple[dict[str, Any], str]:
-        snip = snippets[orig_idx]
-        active_winner = group_state.winner_id if (group_state is not None and group_state.winner_id is not None) else (manager.get_recent_group_winner(group_key, allow_historical=allow_hist) if group_state is not None else None)
-        if active_winner is not None and snip.id != active_winner:
-            manager.metrics.group_siblings_cancelled_total += 1
-            return _cancelled_item(snip.id, active_winner), "BYPASS"
-        t_start = time.perf_counter()
+    if n_snips == 1 and not has_group:
         try:
-            item, st = await _execute_single_with_cache(
-                snippet=snip, parsed=parsed_list[orig_idx], timeout=timeout, debug=debug, manager=manager,
+            snip0 = snippets[0]
+            item0, st0 = await _execute_single_with_cache(
+                snippet=snip0, parsed=parse_lean_snippet(snip0.code), timeout=timeout, debug=debug, manager=manager,
                 cache=cache, workspace_fp=workspace_fp, reuse=reuse, infotree=infotree_norm, bypass_cache=bypass_cache,
                 effective_options=merged_options, opts_cmd_key=opts_cmd_key, import_policy=import_policy, allow_raw_fragment=allow_raw_fragment,
             )
-            if auto_stop and group_state is not None and _is_clean_verified_pass(item, parsed_list[orig_idx]):
-                manager.notify_group_verified_winner(group_state, snip.id, asyncio.current_task())
+            return [item0], (st0 or "BYPASS")
+        except asyncio.CancelledError:
+            if (cur_t := asyncio.current_task()) is None or getattr(cur_t, "cancelling", lambda: 0)() == 0:
+                return [{"id": snippets[0].id, "time": 0.0, "verdict": "cancelled", "cancelled": True, "error": "Snippet verification task was cancelled"}], "BYPASS"
+            raise
+        except Exception as exc:
+            return [_err_item(snippets[0].id, 0.0, f"Internal verification error: {exc}")], "BYPASS"
+        finally:
+            manager.release_admitted_batch(1, total_bytes)
+
+    group_state: GroupFlightState | None = manager.enter_group_batch(group_key) if has_group else None
+    batch_seq = manager.next_group_batch_seq() if has_group else 0
+    spawned_tasks: list[asyncio.Task[tuple[dict[str, Any], str]]] = []
+    prefix_sems: dict[int, asyncio.Semaphore] = {}
+
+    async def _run_grouped_item(orig_idx: int) -> tuple[dict[str, Any], str]:
+        snip = snippets[orig_idx]
+        item_uid = (batch_seq, orig_idx)
+        active_winner = group_state.winner_id if (group_state is not None and group_state.winner_id is not None) else (manager.get_recent_group_winner(group_key, allow_historical=allow_hist) if group_state is not None else None)
+        if active_winner is not None and (group_state is None or group_state.winner_uid != item_uid):
+            manager.metrics.group_siblings_cancelled_total += 1
+            return _cancelled_item(snip.id, active_winner), "BYPASS"
+        t_start = time.perf_counter()
+        p_info = prefixes[orig_idx]
+        p_sem = prefix_sems.get(p_info[0]) if p_info[0] != 0 else None
+        try:
+            if p_sem is not None:
+                async with p_sem:
+                    active_w2 = group_state.winner_id if (group_state is not None and group_state.winner_id is not None) else (manager.get_recent_group_winner(group_key, allow_historical=allow_hist) if group_state is not None else None)
+                    if active_w2 is not None and (group_state is None or group_state.winner_uid != item_uid):
+                        manager.metrics.group_siblings_cancelled_total += 1
+                        return _cancelled_item(snip.id, active_w2), "BYPASS"
+                    item, st = await _execute_single_with_cache(
+                        snippet=snip, parsed=parsed_list[orig_idx], timeout=timeout, debug=debug, manager=manager,
+                        cache=cache, workspace_fp=workspace_fp, reuse=reuse, infotree=infotree_norm, bypass_cache=bypass_cache,
+                        effective_options=merged_options, opts_cmd_key=opts_cmd_key, import_policy=import_policy, allow_raw_fragment=allow_raw_fragment,
+                        pre_tier1=t1_pairs[orig_idx], pre_cost=costs[orig_idx], pre_prefix=p_info,
+                    )
+            else:
+                item, st = await _execute_single_with_cache(
+                    snippet=snip, parsed=parsed_list[orig_idx], timeout=timeout, debug=debug, manager=manager,
+                    cache=cache, workspace_fp=workspace_fp, reuse=reuse, infotree=infotree_norm, bypass_cache=bypass_cache,
+                    effective_options=merged_options, opts_cmd_key=opts_cmd_key, import_policy=import_policy, allow_raw_fragment=allow_raw_fragment,
+                    pre_tier1=t1_pairs[orig_idx], pre_cost=costs[orig_idx], pre_prefix=p_info,
+                )
+            if auto_stop and group_state is not None and _is_clean_verified_pass(item, parsed_list[orig_idx], opts_cmd_key):
+                manager.notify_group_verified_winner(group_state, snip.id, asyncio.current_task(), item_uid)
             return item, st
         except asyncio.CancelledError:
             if group_state is not None and group_state.winner_id is not None:
@@ -309,9 +452,25 @@ async def run_checks_dicts(
 
     try:
         parsed_list = [parse_lean_snippet(s.code) for s in snippets]
-        rank_fn = lambda i: (0, i) if parsed_list[i].routing_mode == RoutingMode.EMPTY_HEADER else ((1 if estimate_snippet_cost(parsed_list[i].body, timeout)[0] else 2, i) if _resolve_tier1(parsed_list[i], manager, import_policy)[0] else (3 if parsed_list[i].routing_mode == RoutingMode.CACHED_HEADER else 4, i))
+        t1_pairs = [_resolve_tier1(p, manager, import_policy) for p in parsed_list]
+        costs = [predict_snippet_cost(p.body, timeout) for p in parsed_list]
+        use_prefix_batch = reuse and manager.prefix_affinity_active
+        prefixes: list[tuple[int, int, float, float]] = [
+            extract_prefix_hashes("import Mathlib", opts_cmd_key, parsed_list[i].body)
+            if (use_prefix_batch and t1_pairs[i][0]) else (0, 0, 0.0, 0.0)
+            for i in range(n_snips)
+        ]
+        if use_prefix_batch and n_snips >= 4:
+            cohort_k = max(1, int(os.environ.get("LEAN_SERVER_PREFIX_BATCH_K", "4")))
+            anchor_counts: dict[int, int] = {}
+            for pa, _, _, _ in prefixes:
+                if pa != 0:
+                    anchor_counts[pa] = anchor_counts.get(pa, 0) + 1
+            for pa, cnt in anchor_counts.items():
+                if cnt >= 4 and cnt > cohort_k:
+                    prefix_sems[pa] = asyncio.Semaphore(cohort_k)
         tasks_by_orig_idx: list[asyncio.Task[tuple[dict[str, Any], str]] | None] = [None] * n_snips
-        for orig_idx in sorted(range(n_snips), key=rank_fn):
+        for orig_idx in sorted(range(n_snips), key=lambda i: _batch_dispatch_key(i, parsed_list[i], t1_pairs[i][0], costs[i], auto_stop=auto_stop)):
             task = asyncio.create_task(_run_grouped_item(orig_idx))
             tasks_by_orig_idx[orig_idx] = task
             spawned_tasks.append(task)
@@ -339,38 +498,51 @@ async def run_checks_dicts(
         unique_st = set(statuses)
         return items, ("BYPASS" if not unique_st else (next(iter(unique_st)) if len(unique_st) == 1 else "MIXED"))
     finally:
+        for t in spawned_tasks:
+            if not t.done():
+                t.cancel()
         if group_state is not None:
             manager.exit_group_batch(group_state, spawned_tasks)
         manager.release_admitted_batch(n_snips, total_bytes)
 
 
 async def _await_with_disconnect(raw_request: Request, coro: Coroutine[Any, Any, T]) -> T:
-    work_task = asyncio.create_task(coro)
+    loop = asyncio.get_running_loop()
+    cur_task = asyncio.current_task()
+    disconnected = False
+    watch_task: asyncio.Task[None] | None = None
 
-    async def _watch() -> None:
+    async def _poll_disconnect() -> None:
+        nonlocal disconnected
         while True:
-            await asyncio.sleep(0.5)
             try:
                 if await raw_request.is_disconnected():
+                    disconnected = True
+                    if cur_task is not None and not cur_task.done():
+                        cur_task.cancel()
                     return
             except Exception:
                 pass
+            await asyncio.sleep(0.5)
 
-    watch_task = asyncio.create_task(_watch())
+    def _arm_watcher() -> None:
+        nonlocal watch_task
+        if cur_task is not None and not cur_task.done():
+            watch_task = loop.create_task(_poll_disconnect())
+
+    timer = loop.call_later(0.5, _arm_watcher)
     try:
-        done, _ = await asyncio.wait({work_task, watch_task}, return_when=asyncio.FIRST_COMPLETED)
-        if work_task in done:
-            return work_task.result()
-        work_task.cancel()
-        try:
-            await work_task
-        except (asyncio.CancelledError, Exception):
-            pass
-        raise HTTPException(499, "Client disconnected")
+        return await coro
+    except asyncio.CancelledError:
+        if disconnected:
+            if cur_task is not None and hasattr(cur_task, "uncancel"):
+                cur_task.uncancel()
+            raise HTTPException(499, "Client disconnected") from None
+        raise
     finally:
-        for t in (watch_task, work_task):
-            if not t.done():
-                t.cancel()
+        timer.cancel()
+        if watch_task is not None and not watch_task.done():
+            watch_task.cancel()
 
 
 async def _run_http_batch(raw_request: Request, *, endpoint: str, snippets: list[Snippet], timeout: float, debug: bool, reuse: bool, infotree: Infotree | str | None, opts: _OptBatchMixin) -> tuple[list[dict[str, Any]], dict[str, str]]:
@@ -437,6 +609,8 @@ async def one_pass_verify_batch(body: OptVerifyRequestBody, raw_request: Request
                 entry["response"] = {"messages": [{"severity": "error", "data": str(err_obj or "Verification cancelled")}], "time": float(time_val or 0.0)}
         if item.get("header_promoted"):
             entry["header_promoted"] = True
+        if item.get("positions_shifted"):
+            entry["positions_shifted"] = True
         results.append(entry)
     return fast_json_response({"results": results}, headers=headers)
 

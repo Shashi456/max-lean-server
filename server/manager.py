@@ -1,4 +1,4 @@
-"""Multi-tier Lean REPL worker pool manager with standby replenishment, elastic scaling, and group cancel."""
+"""Multi-tier Lean REPL worker pool manager with sibling-aware LPT placement, prefix affinity, and group cancel."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import heapq
 import json
 import os
 from pathlib import Path
+import re
 from time import monotonic
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -19,7 +20,12 @@ from uuid import UUID
 
 from loguru import logger
 
-from .header_parser import parse_lakefile_lean_options, resolve_mathlib_closure_from_disk, validate_and_format_lean_options
+from .header_parser import (
+    parse_lakefile_lean_options,
+    resolve_mathlib_closure_from_disk,
+    strip_lean_comments_and_strings,
+    validate_and_format_lean_options,
+)
 from .repl import DEFAULT_ANON_RSS_MAX_MB, Repl
 from .settings import NoAvailableReplError, ReplError, settings
 
@@ -27,15 +33,47 @@ _HIST_BOUNDS_SEC: tuple[float, ...] = (0.002, 0.005, 0.010, 0.025, 0.050, 0.100,
 CANONICAL_MATHLIB_HEADER = "import Mathlib"
 EMPTY_INIT_CMD = "section\nend"
 _ENV0_HYDRATION_PROBE = (
-    "example (x y : ℝ) : (x + y)^2 = x^2 + 2*x*y + y^2 := by ring\nexample (a b : ℝ) (h1 : a ≤ b) (h2 : b ≤ a) : a = b := by linarith\n"
-    "example (n m : ℕ) (h : n < m) : n + 1 ≤ m := by omega\nexample : (17 : ℚ) / 3 + 25 / 3 = 14 := by norm_num\n"
-    "example (xs : List ℕ) : (xs ++ []).length = xs.length := by simp\nexample (P Q : Prop) (hp : P) (hq : Q) : P ∧ Q := by aesop"
+    "example (x y : ℝ) : (x + 2 * y) ^ 2 = x ^ 2 + 4 * x * y + 4 * y ^ 2 ∧ 4 * x * y ≤ (x + y) ^ 2 := ⟨by ring, by nlinarith [sq_nonneg (x - y)]⟩\n"
+    "example (x : ℝ) (hx : 0 ≤ x) : Real.sqrt x ^ 2 = x ∧ 0 ≤ Real.sqrt x := ⟨Real.sq_sqrt hx, Real.sqrt_nonneg x⟩\n"
+    "example (a b c d : ℝ) (ha : 0 ≤ a) (hab : a ≤ b) (hc : 0 ≤ c) (hcd : c ≤ d) : a * c ≤ b * d := by gcongr\n"
+    "example (x : ℝ) (hx : x ≠ 0) : (1 : ℝ) / x + 1 / x = 2 / x ∧ (0 : ℝ) < x ^ 2 + 1 := ⟨by field_simp <;> ring, by positivity⟩\n"
+    "example (z w : ℂ) : (z + 2 * w) * (z - 2 * w) = z ^ 2 - 4 * w ^ 2 := by ring\n"
+    "open Polynomial in example (a : ℝ) (p : ℝ[X]) : (p * (X - C a)).eval a = 0 := by simp [Polynomial.eval_mul, Polynomial.eval_sub, Polynomial.eval_X, Polynomial.eval_C]\n"
+    "example : Finset.sum (Finset.range 3) (fun i => i) = 3 ∧ (17 : ℚ) / 3 + 25 / 3 = 14 := ⟨by simp [Finset.sum_range_succ], by norm_num⟩\n"
+    "example (n m : ℕ) (h : n < m) (a b : ℤ) : n + 1 ≤ m ∧ (3 • a + b) - (a + b) = 2 • a := ⟨by omega, by abel⟩\n"
+    "example {G : Type*} [Group G] (g a : G) : (g * a * g⁻¹)⁻¹ = g * a⁻¹ * g⁻¹ := by group\n"
+    "example {R M N : Type*} [CommRing R] [AddCommGroup M] [Module R M] [AddCommGroup N] [Module R N] (f : M →ₗ[R] N) (a : R) (x : M) (hx : x ∈ LinearMap.ker f) : a • x ∈ LinearMap.ker f := by\n  rw [LinearMap.mem_ker] at hx ⊢\n  simp [map_smul, hx]\n"
+    "open Filter in open scoped Topology in example {α : Type*} [PseudoMetricSpace α] (u v w : α) {l : Filter α} {f : α → ℝ} {r : ℝ} (hf : Tendsto f l (𝓝 r)) : dist u w ≤ dist u v + dist v w ∧ Continuous (fun x : ℝ => x ^ 2 + 1) ∧ Tendsto f l (𝓝 r) := ⟨dist_triangle u v w, (continuous_pow 2).add continuous_const, hf⟩\n"
+    "example (P Q : Prop) (hp : P) (hq : Q) : P ∧ Q := by aesop"
 )
 _MATHLIB_CLOSURE_PROBE = (
     'open Lean Elab Command in\n#eval show CommandElabM Unit from do\n  let mods := (← getEnv).header.moduleNames\n'
     '  IO.println ("KIMINA_CLOSURE:" ++ String.intercalate "," (mods.toList.map toString))'
 )
-_HEAVY_TOKENS = ("maxHeartbeats 0", "while true", "IO.sleep", "run_elab", "aesop", "nlinarith", "polyrith")
+_UNBOUNDED_RISK_RE = re.compile(r"(?:maxHeartbeats\s+0\b|\bwhile\s+true\b|\bIO\.sleep\b)")
+_COST_TOKEN_RE = re.compile(
+    r"run_elab|polyrith|nlinarith|linarith|Real\.sqrt|√|\bGroup\b|\bgroup\b|induction'?|gcongr|LinearMap|Submodule|"
+    r"Finset\.sum|∑|field_simp|positivity|Continuous|Polynomial|ring(?:_nf)?|\bhave\b|aesop|omega|\brcases\b|\bobtain\b|"
+    r"abel|conv(?:_lhs|_rhs)?|simp(?:_all)?|\brefine\b|norm_num|ℝ"
+)
+_COST_WEIGHTS: dict[str, float] = {
+    "run_elab": 400.0, "polyrith": 120.0, "nlinarith": 55.0, "Real.sqrt": 35.0, "√": 35.0,
+    "Group": 30.0, "group": 16.0, "induction": 28.0, "induction'": 28.0, "gcongr": 24.0,
+    "LinearMap": 22.0, "Submodule": 20.0, "Finset.sum": 20.0, "∑": 20.0, "field_simp": 18.0,
+    "positivity": 16.0, "Continuous": 16.0, "Polynomial": 16.0, "ring": 15.0, "ring_nf": 15.0,
+    "linarith": 14.0, "have": 14.0, "aesop": 14.0, "omega": 13.0, "rcases": 12.0,
+    "obtain": 10.0, "abel": 10.0, "conv": 9.0, "conv_lhs": 9.0, "conv_rhs": 9.0,
+    "simp": 8.0, "simp_all": 8.0, "refine": 8.0, "norm_num": 6.0, "ℝ": 6.0,
+}
+_TOP_CMD_RE = re.compile(
+    r"^(?:@\[[^\]]*\]\s*)*(?:private\s+|protected\s+|noncomputable\s+|scoped\s+|local\s+)*"
+    r"(?:theorem|lemma|example|def|abbrev|opaque|instance|structure|inductive|class|axiom|"
+    r"open|variable|universe|namespace|section|end|set_option|notation|infix[lr]?|prefix|postfix|macro|syntax|elab|#check|#eval)\b",
+    re.MULTILINE,
+)
+_LEAF_DECL_RE = re.compile(
+    r"^(?:@\[[^\]]*\]\s*)*(?:private\s+|protected\s+|noncomputable\s+)*(?:theorem|lemma|example)\b"
+)
 _METRIC_KEYS = (
     "total_snippets", "tier1_closure_hits_total", "header_promotions_total", "in_batch_dedup_hits", "timeouts_total", "cancelled_total",
     "kills_total", "soft_cancels_succeeded_total", "soft_cancels_escalated_total", "group_cancels_triggered_total",
@@ -47,18 +85,86 @@ _env_int = lambda k, d: int(os.environ.get(k, str(d)))
 _env_float = lambda k, d: float(os.environ.get(k, str(d)))
 
 
+def _splitmix64(x: int) -> int:
+    z = (x + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+
+def _hash64(*parts: str) -> int:
+    h = hashlib.blake2b(digest_size=8)
+    for part in parts:
+        enc = part.encode("utf-8", errors="surrogatepass")
+        h.update(len(enc).to_bytes(4, "little"))
+        h.update(enc)
+    return int.from_bytes(h.digest(), "little") or 1
+
+
+def predict_snippet_cost(code: str, timeout: float = 30.0) -> tuple[bool, bool, float]:
+    is_unbounded = _UNBOUNDED_RISK_RE.search(code) is not None
+    score = 2.0 + 0.015 * len(code) + 0.8 * code.count("\n")
+    for m in _COST_TOKEN_RE.finditer(code):
+        score += _COST_WEIGHTS.get(m.group(0), 8.0)
+    if is_unbounded:
+        score += 2000.0
+    is_fast_lane = (not is_unbounded) and score < 48.0 and len(code) <= 2400
+    if timeout > 60.0 and not is_fast_lane:
+        score += 5.0
+    return is_unbounded, is_fast_lane, round(score, 3)
+
+
+def cost_offset_from_prediction(pred: tuple[bool, bool, float], timeout: float) -> tuple[bool, float]:
+    is_unbounded, is_fast_lane, score = pred
+    if is_unbounded:
+        return False, (2.0 if timeout > 30 else 1.5)
+    if not is_fast_lane:
+        return False, min(0.95, 0.25 + score / 800.0)
+    return True, min(0.22, score / 250.0)
+
+
 def estimate_snippet_cost(code: str, timeout: float) -> tuple[bool, float]:
-    has_heavy = any(tok in code for tok in _HEAVY_TOKENS)
-    if has_heavy or len(code) > 2400:
-        off = 1.5 if has_heavy else 0.8
-        return False, (min(2.0, off + 0.4) if timeout > 30 else off)
-    return True, min(0.35, (len(code) / 4000.0) + (0.05 if timeout > 60 else 0.0))
+    return cost_offset_from_prediction(predict_snippet_cost(code, timeout), timeout)
+
+
+def extract_prefix_hashes(canonical_header: str, opts_key: str, body: str) -> tuple[int, int, float, float]:
+    if body.count("\n") < 3:
+        return 0, 0, 0.0, predict_snippet_cost(body)[2]
+    stripped = strip_lean_comments_and_strings(body)
+    starts = [m.start() for m in _TOP_CMD_RE.finditer(stripped)]
+    if len(starts) < 2:
+        return 0, 0, 0.0, predict_snippet_cost(body)[2]
+    leaf_start = starts[-1]
+    for pos in reversed(starts):
+        if _LEAF_DECL_RE.match(stripped[pos : pos + 96]):
+            leaf_start = pos
+            break
+    if leaf_start <= starts[0]:
+        return 0, 0, 0.0, predict_snippet_cost(body)[2]
+    pre_starts = [s for s in starts if s < leaf_start]
+    anchor_end = pre_starts[3] if len(pre_starts) > 3 else leaf_start
+    preamble_raw, leaf_raw = body[:leaf_start], body[leaf_start:]
+    root_h = _hash64(canonical_header, opts_key, body[:anchor_end])
+    full_h = root_h if anchor_end == leaf_start else _hash64(canonical_header, opts_key, preamble_raw)
+    return root_h, full_h, predict_snippet_cost(preamble_raw)[2], predict_snippet_cost(leaf_raw)[2]
+
+
+def _is_valid_env_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
 
 def _is_prep_error(resp: Any) -> bool:
-    if not isinstance(resp, dict) or "message" in resp or not isinstance(resp.get("env"), int):
+    if not isinstance(resp, dict) or "message" in resp or not _is_valid_env_int(resp.get("env")):
         return True
-    return isinstance(msgs := resp.get("messages"), list) and any(isinstance(m, dict) and m.get("severity") == "error" for m in msgs)
+    if not isinstance(msgs := resp.get("messages"), list):
+        return False
+    for m in msgs:
+        if not isinstance(m, dict):
+            return True
+        sev = str(m.get("severity") or "").strip().lower()
+        if sev == "error" or sev not in ("info", "information", "warning", "trace"):
+            return True
+    return False
 
 
 def normalize_group_id(raw_group_id: str | None) -> str:
@@ -87,6 +193,7 @@ class GroupFlightState:
     key: tuple[str, str]
     tasks: set[asyncio.Task[Any]]
     winner_id: str | None = None
+    winner_uid: tuple[int, int] | None = None
     won_at: float = 0.0
     active_batches: int = 0
 
@@ -137,6 +244,19 @@ class Manager:
         self.anon_rss_max_kb = _env_int("LEAN_SERVER_ANON_RSS_MAX_MB", DEFAULT_ANON_RSS_MAX_MB) * 1024
         self.max_queued_snippets, self.max_queued_bytes = _env_int("LEAN_SERVER_MAX_QUEUE_DEPTH", 4096), _env_int("LEAN_SERVER_MAX_QUEUE_BYTES", 64 * 1024 * 1024)
 
+        self._sibling_rank: dict[int, int] = {}
+        if self.smt_cpus and len(self.smt_cpus) == len(self.phys_cpus):
+            for r in range(min(n_phys, self.tier1_max)):
+                sib = r + n_phys
+                if sib < self.tier1_max:
+                    self._sibling_rank[r] = sib
+                    self._sibling_rank[sib] = r
+        self._busy_ranks: set[int] = set()
+        self._busy_heavy_ranks: set[int] = set()
+        caps = getattr(launch_spec, "capabilities", None) if launch_spec is not None else None
+        raw_pa = os.environ.get("LEAN_SERVER_PREFIX_AFFINITY", "auto").strip().lower()
+        self.prefix_affinity_active = (raw_pa in ("1", "true", "on")) or (raw_pa == "auto" and bool(getattr(caps, "prefix_cache", False)))
+
         self._queued_snippets = self._queued_bytes = self._heap_seq = 0
         self._tier1_free_heap: list[tuple[int, int, Repl]] = []
         self._tier1_free_ranks: list[int] = list(range(self.tier1_max))
@@ -174,14 +294,18 @@ class Manager:
                 logger.warning("Ignoring invalid LEAN_SERVER_DEFAULT_OPTIONS: {}", exc)
         self.default_options = resolved_opts
 
-        seed_closure: set[str] = set(mathlib_closure_override or ())
+        explicit_closure: set[str] = set(mathlib_closure_override or ())
         if extra_mods := os.environ.get("LEAN_SERVER_TIER1_CLOSURE_MODULES", "").strip():
-            seed_closure.update(m.strip() for m in extra_mods.split(",") if m.strip())
-        if not seed_closure and proj_path:
+            explicit_closure.update(m.strip() for m in extra_mods.split(",") if m.strip())
+        disk_closure: frozenset[str] = frozenset()
+        if not explicit_closure and proj_path:
             spec_env = getattr(launch_spec, "env", None) or {}
-            seed_closure.update(resolve_mathlib_closure_from_disk(proj_path, lean_path=spec_env.get("LEAN_PATH"), lean_sysroot=spec_env.get("LEAN_SYSROOT")))
-        self.mathlib_closure_modules: frozenset[str] = frozenset(seed_closure)
+            disk_closure = resolve_mathlib_closure_from_disk(proj_path, lean_path=spec_env.get("LEAN_PATH"), lean_sysroot=spec_env.get("LEAN_SYSROOT"))
+        self._explicit_closure_modules: frozenset[str] = frozenset(explicit_closure)
+        self._disk_public_closure: frozenset[str] = disk_closure
+        self.mathlib_closure_modules: frozenset[str] = frozenset(explicit_closure | disk_closure)
         self._mathlib_closure_probed_live = bool(mathlib_closure_override)
+        self._group_batch_seq = 0
 
     def try_admit_batch(self, n_snippets: int, total_bytes: int) -> None:
         if self._queued_snippets + n_snippets > self.max_queued_snippets or self._queued_bytes + total_bytes > self.max_queued_bytes:
@@ -204,16 +328,43 @@ class Manager:
         if is_tier1:
             self._ewma_exec_s = 0.9 * self._ewma_exec_s + 0.1 * min(60.0, max(0.002, val))
 
+    @staticmethod
+    def record_worker_prefix(repl: Repl, prefix_anchor: int, full_prefix: int) -> None:
+        if prefix_anchor == 0 and full_prefix == 0:
+            return
+        cache_od: OrderedDict[int, None] | None = getattr(repl, "_warm_prefixes", None)
+        if cache_od is None:
+            cache_od = OrderedDict()
+            setattr(repl, "_warm_prefixes", cache_od)
+        for h in (prefix_anchor, full_prefix):
+            if h:
+                cache_od[h] = None
+                cache_od.move_to_end(h)
+        while len(cache_od) > 256:
+            cache_od.popitem(last=False)
+
     def _live_tier1_count(self) -> int:
         return len(self._tier1_free_heap) + len(self._tier1_busy) + sum(1 for r in self._soft_cancelling_repls if r.tier == "mathlib")
 
     def _planned_tier1_count(self) -> int:
         return self._live_tier1_count() + self._tier1_bg_inflight + self._tier1_fg_inflight
 
-    def _mark_t1_busy(self, repl: Repl) -> Repl:
+    def _mark_t1_busy(self, repl: Repl, *, is_heavy: bool = False) -> Repl:
         repl.busy_since, repl.idle_since = monotonic(), 0.0
         self._tier1_busy.add(repl)
+        if repl.core_rank is not None:
+            self._busy_ranks.add(repl.core_rank)
+            if is_heavy:
+                self._busy_heavy_ranks.add(repl.core_rank)
+            else:
+                self._busy_heavy_ranks.discard(repl.core_rank)
         return repl
+
+    def _unmark_t1_busy(self, repl: Repl) -> None:
+        self._tier1_busy.discard(repl)
+        if repl.core_rank is not None:
+            self._busy_ranks.discard(repl.core_rank)
+            self._busy_heavy_ranks.discard(repl.core_rank)
 
     def _note_t1_spawn_fail(self, rank: int) -> None:
         self._consecutive_tier1_spawn_failures += 1
@@ -274,10 +425,20 @@ class Manager:
         if group_state.active_batches == 0 and not group_state.tasks:
             self._active_groups.pop(group_state.key, None)
 
-    def notify_group_verified_winner(self, group_state: GroupFlightState, winner_id: str, winner_task: asyncio.Task[Any] | None = None) -> None:
+    def next_group_batch_seq(self) -> int:
+        self._group_batch_seq += 1
+        return self._group_batch_seq
+
+    def notify_group_verified_winner(
+        self,
+        group_state: GroupFlightState,
+        winner_id: str,
+        winner_task: asyncio.Task[Any] | None = None,
+        winner_uid: tuple[int, int] | None = None,
+    ) -> None:
         if group_state.winner_id is None:
             now = monotonic()
-            group_state.winner_id, group_state.won_at = winner_id, now
+            group_state.winner_id, group_state.winner_uid, group_state.won_at = winner_id, winner_uid, now
             self.metrics.group_cancels_triggered_total += 1
             self._record_group_winner_lru(group_state.key, winner_id, now, overwrite=False)
             for t in list(group_state.tasks):
@@ -494,10 +655,8 @@ class Manager:
                 raise
             raise ReplError(f"Tier-1 {tag} probe timed out / desynced: {exc}") from exc
         except Exception as exc:
-            if not repl.is_running or repl.protocol_violation or repl.retire_requested:
-                await repl.close()
-                raise ReplError(f"REPL died during {tag} probe: {exc}") from exc
-            return None
+            await repl.close()
+            raise ReplError(f"REPL failed during {tag} probe: {exc}") from exc
         finally:
             repl.user_queries = 0
         if not repl.is_running or repl.protocol_violation or repl.retire_requested:
@@ -537,16 +696,21 @@ class Manager:
             if header == CANONICAL_MATHLIB_HEADER and tier in ("mathlib", "standby"):
                 try:
                     if not self._mathlib_closure_probed_live and os.environ.get("LEAN_SERVER_PROBE_CLOSURE", "1") != "0":
-                        self._mathlib_closure_probed_live = True
                         c_resp = await self._run_warmup_probe(repl, "closure", _MATHLIB_CLOSURE_PROBE, min(15.0, max(2.0, timeout)))
                         if isinstance(c_resp, dict):
                             for msg in c_resp.get("messages") or []:
                                 if isinstance(msg, dict) and "KIMINA_CLOSURE:" in (data := str(msg.get("data") or "")):
-                                    if (lines := data.split("KIMINA_CLOSURE:", 1)[1].splitlines()) and (mods := {m.strip() for m in lines[0].split(",") if m.strip()}):
-                                        self.mathlib_closure_modules = frozenset(mods | {"Mathlib"} | set(self.mathlib_closure_modules))
+                                    tail = data.split("KIMINA_CLOSURE:", 1)[1]
+                                    first_ln = tail.split("\n", 1)[0]
+                                    if mods := {m.strip() for m in first_ln.split(",") if m.strip()}:
+                                        filtered = (mods & self._disk_public_closure) if self._disk_public_closure else mods
+                                        self.mathlib_closure_modules = frozenset(filtered | {"Mathlib", "Init"} | self._explicit_closure_modules)
+                                        self._mathlib_closure_probed_live = True
                                         break
                     if repl.supports_ephemeral and os.environ.get("LEAN_SERVER_WARMUP_ENV0", "1") != "0" and os.environ.get("LEAN_SERVER_HYDRATE_MATHLIB", "1") != "0":
-                        await self._run_warmup_probe(repl, "hydrate", _ENV0_HYDRATION_PROBE, min(30.0, timeout))
+                        h_resp = await self._run_warmup_probe(repl, "hydrate", _ENV0_HYDRATION_PROBE, min(30.0, timeout))
+                        if _is_prep_error(h_resp):
+                            logger.warning("Warmup env:0 hydration probe reported Lean error on {}: {}", uid[:8], h_resp)
                     self._ewma_import_s = 0.8 * self._ewma_import_s + 0.2 * min(60.0, max(0.01, monotonic() - t_prep0))
                 except BaseException:
                     await repl.close()
@@ -563,12 +727,12 @@ class Manager:
             self._spawn_bg(sb.close())
         return None
 
-    def _promote_standby(self, sb: Repl, rank: int, *, as_busy: bool) -> Repl:
+    def _promote_standby(self, sb: Repl, rank: int, *, as_busy: bool, is_heavy: bool = False) -> Repl:
         self._consecutive_tier1_spawn_failures = 0
         sb.tier = "mathlib"
         sb.rebind_cpu(rank, self._rank_to_cpu(rank))
         self.metrics.standby_swaps_total += 1
-        self._mark_t1_busy(sb) if as_busy else self._hand_off_or_park_tier1(sb)
+        self._mark_t1_busy(sb, is_heavy=is_heavy) if as_busy else self._hand_off_or_park_tier1(sb)
         self._ensure_standby_replenished()
         return sb
 
@@ -692,17 +856,72 @@ class Manager:
                 if not self._try_swap_standby_into_rank(r):
                     self._enqueue_bg_warm_tier1_rank(r, startup_phase=False)
 
-    def _try_pop_free_tier1(self) -> Repl | None:
+    def _retire_dead_free_worker(self, repl: Repl) -> None:
+        if repl.core_rank is not None:
+            r_dead, repl.core_rank = repl.core_rank, None
+            if not self._try_swap_standby_into_rank(r_dead):
+                heapq.heappush(self._tier1_free_ranks, r_dead)
+        self._spawn_bg(repl.close())
+
+    def _try_pop_free_tier1(
+        self, *, is_heavy: bool = False, prefix_anchor: int = 0, full_prefix: int = 0, preamble_ms: float = 0.0, leaf_ms: float = 0.0
+    ) -> Repl | None:
+        use_prefix = self.prefix_affinity_active and prefix_anchor != 0
         while self._tier1_free_heap:
-            _, _, repl = heapq.heappop(self._tier1_free_heap)
-            if repl.is_running and not repl.exhausted:
-                return self._mark_t1_busy(repl)
-            if repl.core_rank is not None:
-                r_dead, repl.core_rank = repl.core_rank, None
-                if not self._try_swap_standby_into_rank(r_dead):
-                    heapq.heappush(self._tier1_free_ranks, r_dead)
-            self._spawn_bg(repl.close())
-        return None
+            top_rank, _, top_repl = self._tier1_free_heap[0]
+            if not (top_repl.is_running and not top_repl.exhausted):
+                heapq.heappop(self._tier1_free_heap)
+                self._retire_dead_free_worker(top_repl)
+                continue
+            top_sib = self._sibling_rank.get(top_rank)
+            if not use_prefix and (top_sib is None or top_sib not in self._busy_ranks):
+                heapq.heappop(self._tier1_free_heap)
+                return self._mark_t1_busy(top_repl, is_heavy=is_heavy)
+            break
+
+        if not self._tier1_free_heap:
+            return None
+
+        n_phys = max(1, len(self.phys_cpus))
+        best_idx = -1
+        best_key: tuple[Any, ...] | None = None
+        dead_indices: list[int] = []
+        for idx, (rank, seq, repl) in enumerate(self._tier1_free_heap):
+            if not (repl.is_running and not repl.exhausted):
+                dead_indices.append(idx)
+                continue
+            sib = self._sibling_rank.get(rank)
+            sib_tier = 0 if (sib is None or sib not in self._busy_ranks) else (1 if sib not in self._busy_heavy_ranks else 2)
+            if use_prefix:
+                warm_od = getattr(repl, "_warm_prefixes", None)
+                alpha = 0.0 if (warm_od and full_prefix and full_prefix in warm_od) else (0.20 if (warm_od and prefix_anchor in warm_od) else 1.0)
+                smt_pen = (0.18 * leaf_ms) if (rank >= n_phys and sib_tier > 0) else (0.08 * leaf_ms if sib_tier > 0 else 0.0)
+                hrw = _splitmix64(prefix_anchor ^ ((rank + 1) * 0x9E3779B97F4A7C15))
+                cand_key: tuple[Any, ...] = (round(alpha * preamble_ms + smt_pen, 3), -hrw, sib_tier, rank, seq)
+            else:
+                cand_key = (sib_tier, rank, seq)
+            if best_key is None or cand_key < best_key:
+                best_key, best_idx = cand_key, idx
+
+        if dead_indices:
+            dead_set = set(dead_indices)
+            dead_repls = [self._tier1_free_heap[i][2] for i in dead_indices]
+            chosen = self._tier1_free_heap[best_idx][2] if best_idx >= 0 else None
+            self._tier1_free_heap = [e for i, e in enumerate(self._tier1_free_heap) if i not in dead_set and e[2] is not chosen]
+            heapq.heapify(self._tier1_free_heap)
+            for dr in dead_repls:
+                self._retire_dead_free_worker(dr)
+            return self._mark_t1_busy(chosen, is_heavy=is_heavy) if chosen is not None else None
+
+        if best_idx <= 0:
+            _, _, chosen_repl = heapq.heappop(self._tier1_free_heap)
+            return self._mark_t1_busy(chosen_repl, is_heavy=is_heavy)
+        chosen_repl = self._tier1_free_heap[best_idx][2]
+        last_entry = self._tier1_free_heap.pop()
+        if best_idx < len(self._tier1_free_heap):
+            self._tier1_free_heap[best_idx] = last_entry
+            heapq.heapify(self._tier1_free_heap)
+        return self._mark_t1_busy(chosen_repl, is_heavy=is_heavy)
 
     def _hand_off_or_park_tier1(self, repl: Repl) -> None:
         while self._tier1_waiter_heap:
@@ -710,7 +929,7 @@ class Manager:
             if was_fast:
                 self._tier1_fast_waiters_count = max(0, self._tier1_fast_waiters_count - 1)
             if not fut.done():
-                fut.set_result(self._mark_t1_busy(repl))
+                fut.set_result(self._mark_t1_busy(repl, is_heavy=not was_fast))
                 if not self._tier1_waiter_heap:
                     self._saturated_since = 0.0
                 return
@@ -734,17 +953,19 @@ class Manager:
             raise
 
     async def acquire_mathlib_repl(
-        self, timeout: float, debug: bool = False, *, is_fast_lane: bool = True, cost_offset_sec: float = 0.0
+        self, timeout: float, debug: bool = False, *, is_fast_lane: bool = True, cost_offset_sec: float = 0.0,
+        prefix_anchor: int = 0, full_prefix: int = 0, preamble_ms: float = 0.0, leaf_ms: float = 0.0,
     ) -> tuple[Repl | None, PrepFailure | None]:
         self._ensure_primitives()
+        is_heavy = not is_fast_lane
         q_wait = max(self.max_wait, float(timeout))
         deadline = monotonic() + q_wait
-        on_t1_orphan = lambda c: (self._tier1_busy.discard(c), self._hand_off_or_park_tier1(c))
+        on_t1_orphan = lambda c: (self._unmark_t1_busy(c), self._hand_off_or_park_tier1(c))
         can_use_free = not (
-            not is_fast_lane and self.fast_lane_reserve > 0 and self._tier1_fast_waiters_count > 0
+            is_heavy and self.fast_lane_reserve > 0 and self._tier1_fast_waiters_count > 0
             and len(self._tier1_free_heap) <= self.fast_lane_reserve and not self._tier1_free_ranks and not self._tier1_warming_futs
         )
-        if can_use_free and (hit := self._try_pop_free_tier1()) is not None:
+        if can_use_free and (hit := self._try_pop_free_tier1(is_heavy=is_heavy, prefix_anchor=prefix_anchor, full_prefix=full_prefix, preamble_ms=preamble_ms, leaf_ms=leaf_ms)) is not None:
             return hit, None
 
         if self._live_tier1_count() == 0:
@@ -757,7 +978,7 @@ class Manager:
                         setattr(w_fut, "_claimed", False)
                         raise
 
-        if can_use_free and (hit := self._try_pop_free_tier1()) is not None:
+        if can_use_free and (hit := self._try_pop_free_tier1(is_heavy=is_heavy, prefix_anchor=prefix_anchor, full_prefix=full_prefix, preamble_ms=preamble_ms, leaf_ms=leaf_ms)) is not None:
             return hit, None
 
         if self._tier1_free_ranks:
@@ -768,7 +989,7 @@ class Manager:
                     self.metrics.scale_ups_total += 1
                     self._last_scale_up_ts = monotonic()
                 if (sb := self._pop_live_standby()) is not None:
-                    return self._promote_standby(sb, rank, as_busy=True), None
+                    return self._promote_standby(sb, rank, as_busy=True, is_heavy=is_heavy), None
                 self._tier1_fg_inflight += 1
                 try:
                     repl, fail = await self._create_and_prep_worker(
@@ -785,16 +1006,16 @@ class Manager:
                     return None, fail
                 self._consecutive_tier1_spawn_failures = 0
                 self._ensure_standby_replenished()
-                return self._mark_t1_busy(repl), None
+                return self._mark_t1_busy(repl, is_heavy=is_heavy), None
 
             if planned_t1 < self.tier1_min:
                 rank = heapq.heappop(self._tier1_free_ranks)
                 if not self._try_swap_standby_into_rank(rank):
                     self._enqueue_bg_warm_tier1_rank(rank, startup_phase=False)
-                elif can_use_free and (hit := self._try_pop_free_tier1()) is not None:
+                elif can_use_free and (hit := self._try_pop_free_tier1(is_heavy=is_heavy, prefix_anchor=prefix_anchor, full_prefix=full_prefix, preamble_ms=preamble_ms, leaf_ms=leaf_ms)) is not None:
                     return hit, None
             elif planned_t1 < self.tier1_max and self._maybe_trigger_scale_up(extra_arriving=1, max_batch_spawns=1) > 0 and can_use_free:
-                if (hit := self._try_pop_free_tier1()) is not None:
+                if (hit := self._try_pop_free_tier1(is_heavy=is_heavy, prefix_anchor=prefix_anchor, full_prefix=full_prefix, preamble_ms=preamble_ms, leaf_ms=leaf_ms)) is not None:
                     return hit, None
 
         now_s = monotonic()
@@ -1015,6 +1236,9 @@ class Manager:
         if s is None or repl not in s:
             return False
         s.discard(repl)
+        if repl.tier == "mathlib" and repl.core_rank is not None:
+            self._busy_ranks.discard(repl.core_rank)
+            self._busy_heavy_ranks.discard(repl.core_rank)
         return True
 
     def _park_repl(self, repl: Repl) -> None:
@@ -1039,7 +1263,12 @@ class Manager:
             self.metrics.max_uses_recycles_total += 1
 
     async def release_repl(self, repl: Repl) -> None:
-        if self._shutting_down or not repl.is_running or repl.exhausted:
+        stdout_reader = getattr(repl, "_stdout", None)
+        has_unread = bool(stdout_reader is not None and len(getattr(stdout_reader, "_buffer", b"")) > 0)
+        if has_unread:
+            repl.retire_requested = True
+            self.metrics.protocol_violations_total += 1
+        if self._shutting_down or not repl.is_running or repl.exhausted or has_unread:
             self._note_recycle(repl)
             await self.destroy_repl(repl, reason="recycle")
         elif repl.tier not in ("mathlib", "burst_mathlib", "init", "fallback"):
@@ -1050,6 +1279,8 @@ class Manager:
     def _release_destroyed_slot(self, repl: Repl, *, was_active: bool) -> None:
         if repl.tier == "mathlib" and was_active and repl.core_rank is not None:
             rank, repl.core_rank = repl.core_rank, None
+            self._busy_ranks.discard(rank)
+            self._busy_heavy_ranks.discard(rank)
             if not self._shutting_down and (bool(self._tier1_waiter_heap) or (self.prewarm_configured and self._planned_tier1_count() < self.tier1_min)):
                 if not self._try_swap_standby_into_rank(rank):
                     self._enqueue_bg_warm_tier1_rank(rank, startup_phase=False)
@@ -1130,6 +1361,8 @@ class Manager:
 
         to_close: list[Repl] = [x[2] for x in self._tier1_free_heap]
         self._tier1_free_heap.clear()
+        self._busy_ranks.clear()
+        self._busy_heavy_ranks.clear()
         for coll in (self._tier1_busy, self._soft_cancelling_repls, self._standby_free, self._standby_busy_burst, self._tier2a_free, self._tier2a_busy, self._tier2b_busy):
             to_close.extend(coll)
             coll.clear()

@@ -11,10 +11,49 @@ from typing import Any, Awaitable, Callable
 
 from .settings import dumps_bytes, loads_bytes
 
-SEMANTICS_VERSION = 2
+SEMANTICS_VERSION = 3
 _VOLATILE_KEYS = ("id", "custom_id", "diagnostics", "repl_uuid", "time")
-_NON_DET_IO_TOKENS = ("IO.FS.", "IO.Process.", "IO.monoMsNow", "IO.monoNanosNow", "IO.rand", "IO.getEnv")
-_SORRY_WARN_SNIPPETS = ("declaration uses 'sorry'", "declaration uses `sorry`", "using '#exit' to interrupt Lean")
+_NON_DET_IO_TOKENS = (
+    "IO.FS.",
+    "IO.Process.",
+    "IO.monoMsNow",
+    "IO.monoNanosNow",
+    "IO.rand",
+    "IO.getEnv",
+    "IO.getRandomBytes",
+    "IO.asTask",
+    "open IO",
+    "«IO»",
+    "«IO.",
+    "run_cmd",
+    "run_elab",
+    "run_meta",
+    "run_tac",
+    "by_elab",
+    "initialize",
+    "builtin_initialize",
+    "inheritedTraceOptions",
+    "getFileMap",
+    "fileMap",
+    "include_str",
+    "System.FilePath",
+    "lintersRef",
+    "persistentEnvExtensionsRef",
+    "declare_aesop_rule_sets",
+    "simproc_decl",
+    "dsimproc_decl",
+)
+_SORRY_WARN_SNIPPETS = (
+    "declaration uses 'sorry'",
+    "declaration uses `sorry`",
+    "using '#exit' to interrupt Lean",
+    "using 'exit' to interrupt Lean",
+)
+_KNOWN_NON_ERROR_SEVERITIES = frozenset({"info", "information", "warning", "trace"})
+
+
+def _is_valid_env_id(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
 
 def sanitize_cacheable_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -26,13 +65,18 @@ def is_deterministic_for_cache(code: str) -> bool:
 
 
 def summarize_lean_payload(payload: dict[str, Any]) -> tuple[bool, int]:
-    has_err, has_sorry_warn = ("message" in payload and "env" not in payload), False
+    has_env = _is_valid_env_id(payload.get("env"))
+    has_err = (not has_env) or ("message" in payload) or (payload.get("cancelled") is True) or (payload.get("dirty") is True)
+    has_sorry_warn = False
     for m in payload.get("messages") or []:
         if isinstance(m, dict):
-            if m.get("severity") == "error":
+            sev = str(m.get("severity") or "").strip().lower()
+            if sev == "error" or sev not in _KNOWN_NON_ERROR_SEVERITIES:
                 has_err = True
             if any(w in str(m.get("data") or "") for w in _SORRY_WARN_SNIPPETS):
                 has_sorry_warn = True
+        else:
+            has_err = True
     sorry_cnt = len(sorries) if isinstance(sorries := payload.get("sorries"), list) else 0
     return has_err, (1 if (sorry_cnt == 0 and has_sorry_warn) else sorry_cnt)
 

@@ -13,6 +13,13 @@ _OPTION_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*\Z")
 _SAFE_STR_OPTION_RE = re.compile(r"^[A-Za-z0-9_./:-]{1,128}\Z")
 _INTROSPECT_TOKENS = ("#min_imports", "#redundant_imports", "#find_home", "minImports")
 _HEADER_LINE_RE = re.compile(r"^(?:module\b|prelude\b|(?:public\s+)?(?:meta\s+)?import\b)")
+_BLOCKED_EXACT_OPTIONS = frozenset({"debug", "warn.sorry", "linter.sorry", "interpreter"})
+_BLOCKED_OPTION_PREFIXES = ("debug.", "interpreter.")
+_OPT_GUARD_SUFFIX = " section _lean_opt_guard_ end _lean_opt_guard_"
+
+
+def _is_blocked_lean_option(key: str) -> bool:
+    return key in _BLOCKED_EXACT_OPTIONS or key.startswith(_BLOCKED_OPTION_PREFIXES)
 
 
 class RoutingMode(str, Enum):
@@ -80,14 +87,26 @@ _is_ident_cont = lambda ch: _is_ascii_start(ch) or ("0" <= ch <= "9") or ch in (
 
 
 def _skip_trivia(code: str, pos: int, n: int) -> int:
+    if pos == 0 and n > 0 and code[0] == "\ufeff":
+        raise ValueError("Leading UTF-8 BOM in header")
     while pos < n:
         ch = code[pos]
-        if ch in (" ", "\r", "\n"):
+        if ch in (" ", "\n"):
             pos += 1
+        elif ch == "\r":
+            if pos + 1 < n and code[pos + 1] == "\n":
+                pos += 2
+            else:
+                raise ValueError("Isolated carriage return in header")
         elif ch == "\t":
             raise ValueError("Tab character in header")
         elif ch == "-" and pos + 1 < n and code[pos + 1] == "-":
-            pos = n if (nl := code.find("\n", pos + 2)) == -1 else nl + 1
+            nl = code.find("\n", pos + 2)
+            end = n if nl == -1 else nl
+            seg = code[pos + 2 : end]
+            if "\r" in (seg[:-1] if seg.endswith("\r") and nl != -1 else seg):
+                raise ValueError("Isolated carriage return in header line comment")
+            pos = n if nl == -1 else nl + 1
         elif ch == "/" and pos + 1 < n and code[pos + 1] == "-":
             if pos + 2 < n and code[pos + 2] in ("-", "!"):
                 break
@@ -97,6 +116,11 @@ def _skip_trivia(code: str, pos: int, n: int) -> int:
                 if two in ("/-", "-/"):
                     depth += 1 if two == "/-" else -1
                     pos += 2
+                elif code[pos] == "\r":
+                    if pos + 1 < n and code[pos + 1] == "\n":
+                        pos += 2
+                    else:
+                        raise ValueError("Isolated carriage return in header block comment")
                 else:
                     pos += 1
             if depth != 0:
@@ -177,11 +201,11 @@ def parse_lean_snippet(code: str) -> ParsedSnippet:
     except ValueError:
         return ParsedSnippet(RoutingMode.WHOLE_FILE_FRESH, "", "", (), code, code, 0, 0)
 
+    raw_hdr = code[:after_trivia]
     if has_mod or has_pre or len({c.module for c in clauses}) != len(clauses) or any(not c.is_plain_import for c in clauses):
         canon = [*(["module"] if has_mod else []), *(["prelude"] if has_pre else []), *(c.format_canonical() for c in clauses)]
-        return ParsedSnippet(RoutingMode.WHOLE_FILE_FRESH, "", "\n".join(canon), tuple(clauses), code, code, 0, 0)
+        return ParsedSnippet(RoutingMode.WHOLE_FILE_FRESH, raw_hdr, "\n".join(canon), tuple(clauses), code, code, 0, 0)
 
-    raw_hdr = code[:after_trivia]
     h_lines = raw_hdr.count("\n")
     col_off = (after_trivia - (code.rfind("\n", 0, after_trivia) + 1)) if after_trivia < n else 0
     body = (" " * col_off) + code[after_trivia:]
@@ -190,6 +214,35 @@ def parse_lean_snippet(code: str) -> ParsedSnippet:
 
 def strip_lean_comments_and_strings(text: str) -> str:
     out, n, i, depth = [], len(text), 0, 0
+    interp_stack: list[int] = []
+    prev_ch = ""
+
+    def _consume_str_segment(is_interp: bool) -> None:
+        nonlocal i, prev_ch
+        while i < n:
+            ch = text[i]
+            if ch == "\\":
+                if i + 1 < n and text[i + 1] == "\n":
+                    out.append("\n")
+                i += 2 if i + 1 < n else 1
+            elif ch == '"':
+                out.append('"')
+                i += 1
+                prev_ch = '"'
+                return
+            elif is_interp and ch == "{":
+                out.append(" ")
+                interp_stack.append(1)
+                i += 1
+                prev_ch = "{"
+                return
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+        out.append('"')
+        prev_ch = '"'
+
     while i < n:
         two = text[i : i + 2]
         if depth > 0:
@@ -198,15 +251,42 @@ def strip_lean_comments_and_strings(text: str) -> str:
                 i += 2
                 if depth == 0:
                     out.append(" ")
+                    prev_ch = " "
+                else:
+                    prev_ch = "/"
             else:
                 if text[i] == "\n":
                     out.append("\n")
+                    prev_ch = "\n"
                 i += 1
         elif two == "/-":
-            depth, i = 1, i + 2
+            depth, i, prev_ch = 1, i + 2, "-"
         elif two == "--":
-            i = n if (nl := text.find("\n", i + 2)) == -1 else nl
-        elif text[i] == "'" and (i == 0 or not _is_ident_cont(text[i - 1])):
+            nl = text.find("\n", i + 2)
+            i = n if nl == -1 else nl
+            prev_ch = ""
+        elif text[i] == "r" and (not prev_ch or not _is_ident_cont(prev_ch)) and i + 2 < n and text[i + 1] == "#":
+            hashes = 0
+            j = i + 1
+            while j < n and text[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and text[j] == '"':
+                close_tok = '"' + ("#" * hashes)
+                out.append('""')
+                j += 1
+                close_pos = text.find(close_tok, j)
+                seg_end = n if close_pos == -1 else close_pos
+                nl_cnt = text.count("\n", j, seg_end)
+                if nl_cnt:
+                    out.append("\n" * nl_cnt)
+                i = n if close_pos == -1 else close_pos + len(close_tok)
+                prev_ch = '"'
+            else:
+                out.append("r")
+                i += 1
+                prev_ch = "r"
+        elif text[i] == "'" and (not prev_ch or not _is_ident_cont(prev_ch)):
             if i + 3 < n and text[i + 1] == "\\" and text[i + 3] == "'":
                 out.append("' '")
                 i += 4
@@ -216,15 +296,32 @@ def strip_lean_comments_and_strings(text: str) -> str:
             else:
                 out.append("'")
                 i += 1
+            prev_ch = "'"
         elif text[i] == '"':
-            out.append('""')
+            is_interp = prev_ch == "!"
+            out.append('"')
             i += 1
-            while i < n and text[i] != '"':
-                i += 2 if text[i] == "\\" else 1
+            _consume_str_segment(is_interp)
+        elif interp_stack and text[i] == "{":
+            interp_stack[-1] += 1
+            out.append("{")
             i += 1
+            prev_ch = "{"
+        elif interp_stack and text[i] == "}":
+            interp_stack[-1] -= 1
+            i += 1
+            if interp_stack[-1] == 0:
+                interp_stack.pop()
+                out.append(" ")
+                _consume_str_segment(True)
+            else:
+                out.append("}")
+                prev_ch = "}"
         else:
-            out.append(text[i])
+            ch = text[i]
+            out.append(ch)
             i += 1
+            prev_ch = ch
     return "".join(out)
 
 
@@ -288,11 +385,79 @@ def resolve_mathlib_closure_from_disk(
                 head_txt = f.read(524288).decode("utf-8", errors="replace")
         except OSError:
             continue
-        for clause in parse_lean_snippet(head_txt).import_clauses:
+        parsed_mod = parse_lean_snippet(head_txt)
+        is_mod_file = parsed_mod.canonical_header == "module" or parsed_mod.canonical_header.startswith("module\n")
+        for clause in parsed_mod.import_clauses:
+            if clause.is_meta or (is_mod_file and not clause.is_public):
+                continue
             if clause.module not in closure and has_olean(clause.module):
                 closure.add(clause.module)
                 queue.append(clause.module)
     return frozenset(closure)
+
+
+def _body_starts_with_in_kw(text: str) -> bool:
+    n, pos = len(text), 0
+    while pos < n:
+        ch = text[pos]
+        if ch in (" ", "\t", "\r", "\n"):
+            pos += 1
+        elif ch == "-" and pos + 1 < n and text[pos + 1] == "-":
+            nl = text.find("\n", pos + 2)
+            pos = n if nl == -1 else nl + 1
+        elif ch == "/" and pos + 1 < n and text[pos + 1] == "-":
+            if pos + 2 < n and text[pos + 2] in ("-", "!"):
+                break
+            depth, pos = 1, pos + 2
+            while pos < n and depth > 0:
+                two = text[pos : pos + 2]
+                if two in ("/-", "-/"):
+                    depth += 1 if two == "/-" else -1
+                    pos += 2
+                else:
+                    pos += 1
+            if depth != 0:
+                return True
+        else:
+            break
+    return _read_kw(text, pos, n, "in") is not None
+
+
+def _split_lf_keepends(code: str) -> list[str]:
+    if not code:
+        return []
+    parts = code.split("\n")
+    out = [p + "\n" for p in parts[:-1]]
+    if parts[-1]:
+        out.append(parts[-1])
+    return out
+
+
+def _strip_block_comments_on_line(line: str, depth: int) -> tuple[str, int]:
+    rem: list[str] = []
+    i, n = 0, len(line)
+    while i < n:
+        two = line[i : i + 2]
+        if depth > 0:
+            if two == "/-":
+                depth += 1
+                i += 2
+            elif two == "-/":
+                depth -= 1
+                i += 2
+                if depth == 0:
+                    rem.append(" ")
+            else:
+                i += 1
+        elif two == "--":
+            break
+        elif two == "/-" and not (i + 2 < n and line[i + 2] in ("-", "!")):
+            depth = 1
+            i += 2
+        else:
+            rem.append(line[i])
+            i += 1
+    return "".join(rem).strip(), depth
 
 
 def validate_and_format_lean_options(options: Mapping[str, Any] | None) -> tuple[str, tuple[tuple[str, Any], ...]]:
@@ -302,6 +467,8 @@ def validate_and_format_lean_options(options: Mapping[str, Any] | None) -> tuple
     for key in sorted(options.keys()):
         if not isinstance(key, str) or not _OPTION_NAME_RE.match(key):
             raise ValueError(f"Invalid Lean option name: {key!r}")
+        if _is_blocked_lean_option(key):
+            raise ValueError(f"Blocked unsafe Lean option: {key!r}")
         val = options[key]
         if isinstance(val, bool):
             lit = "true" if val else "false"
@@ -322,35 +489,38 @@ def inject_options_into_aligned_body(
     eff = {k: v for k, v in options.items() if baked_options.get(k) != v} if (options and baked_options) else options
     if not (cmd_str := validate_and_format_lean_options(eff)[0]):
         return parsed.line_aligned_body, False
+    safe_cmd = cmd_str + _OPT_GUARD_SUFFIX if _body_starts_with_in_kw(parsed.line_aligned_body) else cmd_str
     if parsed.header_line_count >= 1 and parsed.line_aligned_body.startswith("\n"):
-        return cmd_str + parsed.line_aligned_body, False
-    return f"{cmd_str}\n{parsed.line_aligned_body}", True
+        return safe_cmd + parsed.line_aligned_body, False
+    return f"{safe_cmd}\n{parsed.line_aligned_body}", True
 
 
 def inject_options_into_whole_file(code: str, parsed: ParsedSnippet, options: Mapping[str, Any] | None) -> tuple[str, bool]:
     if not (cmd_str := validate_and_format_lean_options(options)[0]):
         return code, False
     if parsed.routing_mode == RoutingMode.EMPTY_HEADER:
-        return f"{cmd_str}\n{code}", True
-    if parsed.routing_mode == RoutingMode.CACHED_HEADER and (hdr := parsed.raw_header):
+        safe_cmd = cmd_str + _OPT_GUARD_SUFFIX if _body_starts_with_in_kw(code) else cmd_str
+        return f"{safe_cmd}\n{code}", True
+    if hdr := parsed.raw_header:
+        rest = code[len(hdr) :]
+        safe_cmd = cmd_str + _OPT_GUARD_SUFFIX if _body_starts_with_in_kw(rest) else cmd_str
         sep = "" if hdr.endswith("\n") else "\n"
-        return f"{hdr}{sep}{cmd_str}\n{code[len(hdr):]}", True
+        return f"{hdr}{sep}{safe_cmd}\n{rest}", True
 
-    lines, insert_after, block_depth = code.splitlines(keepends=True), 0, 0
+    lines = _split_lf_keepends(code)
+    insert_after, block_depth = 0, 0
     for idx, ln in enumerate(lines):
-        s = ln.strip()
-        if "/*" not in s and "/-" in s:
-            block_depth += s.count("/-") - s.count("-/")
-        elif "-/" in s and block_depth > 0:
-            block_depth = max(0, block_depth - s.count("-/"))
-        if block_depth > 0 or not s or s.startswith("--"):
+        cleaned, block_depth = _strip_block_comments_on_line(ln, block_depth)
+        if block_depth > 0 or not cleaned:
             continue
-        if not _HEADER_LINE_RE.match(s):
+        if not _HEADER_LINE_RE.match(cleaned):
             break
         insert_after = idx + 1
     prefix = "".join(lines[:insert_after])
+    suffix = "".join(lines[insert_after:])
+    safe_cmd = cmd_str + _OPT_GUARD_SUFFIX if _body_starts_with_in_kw(suffix) else cmd_str
     p_sep = "" if (not prefix or prefix.endswith("\n")) else "\n"
-    return f"{prefix}{p_sep}{cmd_str}\n{''.join(lines[insert_after:])}", True
+    return f"{prefix}{p_sep}{safe_cmd}\n{suffix}", True
 
 
 def parse_lakefile_lean_options(project_dir: str | Path) -> dict[str, Any]:
