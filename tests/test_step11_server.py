@@ -1,4 +1,4 @@
-"""Comprehensive sandboxed unit & E2E test suite for Step 11 server (`turbo10x/step11_server`)."""
+"""Comprehensive sandboxed unit & E2E test suite for `max-lean-server` (`server/`)."""
 
 from __future__ import annotations
 
@@ -17,60 +17,13 @@ import sys
 import tempfile
 import time
 import tokenize
-import types
 from typing import Any
 import unittest
 
-TURBO_DIR = Path(__file__).resolve().parent
-STEP11_PKG_ROOT = TURBO_DIR
-SCRATCH_KC = Path("/Users/paws/.gemini/antigravity-cli/brain/0a96745c-ca18-4c98-89be-2621f7003263/scratch/kc_pkg")
+import _shims
+_shims.bootstrap_paths_and_shims()
 
-for p in (str(STEP11_PKG_ROOT), str(SCRATCH_KC)):
-    if p not in sys.path:
-        sys.path.insert(0, p)
-
-# Alias `step11_server` as `server` so imports match production `server.*` identically
-def _bootstrap() -> None:
-    def _ensure(name: str, attrs: dict[str, Any]) -> None:
-        if name in sys.modules:
-            return
-        try:
-            __import__(name)
-        except ImportError:
-            mod = types.ModuleType(name)
-            for k, v in attrs.items():
-                setattr(mod, k, v)
-            sys.modules[name] = mod
-
-    class _DummyLogger:
-        def bind(self, **kw: Any) -> "_DummyLogger":
-            return self
-        opt = bind
-        def add(self, *a: Any, **kw: Any) -> int:
-            return 0
-        def __getattr__(self, _name: str) -> Any:
-            return lambda *a, **kw: None
-
-    _ensure("loguru", {"logger": _DummyLogger()})
-    if "pydantic_settings" not in sys.modules:
-        try:
-            __import__("pydantic_settings")
-        except ImportError:
-            from pydantic import BaseModel, ConfigDict
-
-            class BaseSettings(BaseModel):
-                model_config = ConfigDict(extra="ignore")
-
-            _ensure("pydantic_settings", {
-                "BaseSettings": BaseSettings,
-                "SettingsConfigDict": lambda **kw: {"extra": "ignore"},
-            })
-
-    import step11_server
-    sys.modules["server"] = step11_server
-
-
-_bootstrap()
+REPO_ROOT = _shims.REPO_ROOT
 
 import httpx  # noqa: E402
 from kimina_client import Snippet  # noqa: E402
@@ -229,7 +182,7 @@ class TestStep11ServerUpgrades(unittest.IsolatedAsyncioTestCase):
 
     def test_01_ast_py310_and_code_hygiene(self) -> None:
         bad_re = re.compile(r"\b(?:Opus|Astra|Fable|Codex|Neon|Carbon|Step\s*[0-9])\b", re.IGNORECASE)
-        py_files = sorted((TURBO_DIR / "step11_server").rglob("*.py"))
+        py_files = sorted((REPO_ROOT / "server").rglob("*.py"))
         self.assertEqual(len(py_files), 11)
         for fp in py_files:
             py_compile.compile(str(fp), doraise=True)
@@ -355,24 +308,42 @@ class TestStep11ServerUpgrades(unittest.IsolatedAsyncioTestCase):
         self.assertIn("⟨by field_simp <;> ring, by positivity⟩", _ENV0_HYDRATION_PROBE)
         self.assertNotIn("⟨by field_simp\n", _ENV0_HYDRATION_PROBE)
 
-        # Verify Spearman correlation >= 0.90 across all 28 real Step 10 Tier A + Tier B templates
-        step10_path = TURBO_DIR.parent / "bench" / "runs" / "step10_slim_50pct.json"
-        sys.path.insert(0, str(TURBO_DIR.parent / "bench"))
+        # Verify Spearman correlation >= 0.90 across all 28 real Tier A + Tier B templates
+        bench_dir = str(REPO_ROOT / "bench")
+        if bench_dir not in sys.path:
+            sys.path.insert(0, bench_dir)
         import workloads  # type: ignore[import-not-found]
-        d = json.loads(step10_path.read_text(encoding="utf-8"))
-        rec, pr = d["record"], d["per_request"]
-        actual_ms: dict[str, float] = {}
-        sample_body: dict[str, str] = {}
-        for tname, tmpls, off, pref in (("tier_a_fast", workloads.TIER_A_TEMPLATES, 10, "ta"), ("tier_b_heavy", workloads.TIER_B_TEMPLATES, 20, "tb")):
-            snips = workloads.generate_unique_snippets(tmpls, len(pr[tname]), f"{rec['run_nonce']}_{pref}", rec["seed"] + off, id_prefix=pref)
-            by_id = {s.snippet_id: s for s in snips}
-            buckets: dict[str, list[float]] = {}
-            for it in pr[tname]:
-                s = by_id[it["id"]]
-                buckets.setdefault(s.template_name, []).append(float(it["server_time_ms"]))
-                sample_body.setdefault(s.template_name, s.code)
-            for k, vals in buckets.items():
-                actual_ms[k] = statistics.mean(vals)
+        step10_path = REPO_ROOT.parent / "bench" / "runs" / "step10_slim_50pct.json"
+        if step10_path.is_file():
+            d = json.loads(step10_path.read_text(encoding="utf-8"))
+            rec, pr = d["record"], d["per_request"]
+            actual_ms: dict[str, float] = {}
+            sample_body: dict[str, str] = {}
+            for tname, tmpls, off, pref in (("tier_a_fast", workloads.TIER_A_TEMPLATES, 10, "ta"), ("tier_b_heavy", workloads.TIER_B_TEMPLATES, 20, "tb")):
+                snips = workloads.generate_unique_snippets(tmpls, len(pr[tname]), f"{rec['run_nonce']}_{pref}", rec["seed"] + off, id_prefix=pref)
+                by_id = {s.snippet_id: s for s in snips}
+                buckets: dict[str, list[float]] = {}
+                for it in pr[tname]:
+                    s = by_id[it["id"]]
+                    buckets.setdefault(s.template_name, []).append(float(it["server_time_ms"]))
+                    sample_body.setdefault(s.template_name, s.code)
+                for k, vals in buckets.items():
+                    actual_ms[k] = statistics.mean(vals)
+        else:
+            actual_ms = {
+                "a_decide_gcd": 2.3333, "a_func_inj": 2.8333, "a_finset_card": 3.3333, "a_simp_set": 7.5,
+                "a_norm_num_rat": 6.6667, "a_simp_list": 5.3333, "a_abel": 12.1667, "a_omega_int": 15.1667,
+                "a_complex_ring": 13.8333, "a_omega_nat": 15.3333, "a_positivity": 17.3333, "a_linarith_real": 17.6667,
+                "a_ring_real": 22.1667, "a_ring_poly": 25.5, "a_gcongr": 39.0, "a_sq_ineq": 42.8333,
+                "b_aesop_set_preimage": 10.5, "b_filter_tendsto": 10.75, "b_metric_quad_triangle": 27.75,
+                "b_field_simp_harmonic": 37.25, "b_group_conjugation": 43.75, "b_topology_continuous": 52.75,
+                "b_polynomial_root": 57.75, "b_finset_sum_induction": 99.75, "b_linear_map_ker": 103.5,
+                "b_cauchy_schwarz_3": 143.5, "b_number_theory_div6": 192.5, "b_am_gm_sqrt": 216.25,
+            }
+            sample_body = {}
+            for tmpls, off, pref in ((workloads.TIER_A_TEMPLATES, 10, "ta"), (workloads.TIER_B_TEMPLATES, 20, "tb")):
+                for s in workloads.generate_unique_snippets(tmpls, len(tmpls), f"9c4a8ef1_{pref}", 42 + off, id_prefix=pref):
+                    sample_body.setdefault(s.template_name, s.code)
 
         rows = [(actual_ms[k], predict_snippet_cost(sample_body[k])[2], k) for k in actual_ms]
         n = len(rows)

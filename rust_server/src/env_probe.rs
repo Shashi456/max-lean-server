@@ -13,43 +13,21 @@ use crate::lexer::{parse_lakefile_lean_options, OptionValue};
 const DEFAULT_HUGETEXT_DIR: &str = "/opt/leanhuge";
 
 const ALLOWED_BASE_ENV_KEYS: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LANG",
-    "LC_ALL",
-    "TMPDIR",
-    "ELAN_HOME",
-    "LEAN_PATH",
-    "LEAN_SRC_PATH",
-    "LEAN_SYSROOT",
-    "LEAN_GITHASH",
-    "LD_LIBRARY_PATH",
-    "DYLD_LIBRARY_PATH",
-    "LEAN_NUM_THREADS",
-    "LEAN_IMPORT_WORKERS",
-    "LEAN_REPL_PREFIX_CACHE_DOCS",
+    "PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "ELAN_HOME", "LEAN_PATH",
+    "LEAN_SRC_PATH", "LEAN_SYSROOT", "LEAN_GITHASH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH",
+    "LEAN_NUM_THREADS", "LEAN_IMPORT_WORKERS", "LEAN_REPL_PREFIX_CACHE_DOCS",
     "LEAN_REPL_PREFIX_CACHE_RSS_MB",
 ];
 
 const DEFAULT_MIMALLOC_ENV: &[(&str, &str)] = &[
-    ("MIMALLOC_ALLOW_THP", "1"),
-    ("MIMALLOC_ALLOW_LARGE_OS_PAGES", "1"),
-    ("MIMALLOC_EAGER_COMMIT", "1"),
-    ("MIMALLOC_ARENA_EAGER_COMMIT", "1"),
-    ("MIMALLOC_PURGE_DELAY", "-1"),
-    ("MIMALLOC_PURGE_DECOMMITS", "0"),
+    ("MIMALLOC_ALLOW_THP", "1"), ("MIMALLOC_ALLOW_LARGE_OS_PAGES", "1"),
+    ("MIMALLOC_EAGER_COMMIT", "1"), ("MIMALLOC_ARENA_EAGER_COMMIT", "1"),
+    ("MIMALLOC_PURGE_DELAY", "-1"), ("MIMALLOC_PURGE_DECOMMITS", "0"),
 ];
 
 const BLAKE2B_IV: [u64; 8] = [
-    0x6a09e667f3bcc908,
-    0xbb67ae8584caa73b,
-    0x3c6ef372fe94f82b,
-    0xa54ff53a5f1d36f1,
-    0x510e527fade682d1,
-    0x9b05688c2b3e6c1f,
-    0x1f83d9abfb41bd6b,
-    0x5be0cd19137e2179,
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+    0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
 ];
 
 const BLAKE2B_SIGMA: [[usize; 16]; 10] = [
@@ -78,38 +56,25 @@ fn blake2b_g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, 
 }
 
 fn blake2b_compress(h: &mut [u64; 8], block: &[u8; 128], t0: u64, t1: u64, last: bool) {
+    const MIX: [(usize, usize, usize, usize); 8] = [
+        (0, 4, 8, 12), (1, 5, 9, 13), (2, 6, 10, 14), (3, 7, 11, 15),
+        (0, 5, 10, 15), (1, 6, 11, 12), (2, 7, 8, 13), (3, 4, 9, 14),
+    ];
     let mut m = [0u64; 16];
-    for i in 0..16 {
-        let j = i * 8;
-        m[i] = u64::from_le_bytes([
-            block[j],
-            block[j + 1],
-            block[j + 2],
-            block[j + 3],
-            block[j + 4],
-            block[j + 5],
-            block[j + 6],
-            block[j + 7],
-        ]);
+    for (dst, chunk) in m.iter_mut().zip(block.chunks_exact(8)) {
+        *dst = u64::from_le_bytes(chunk.try_into().unwrap());
     }
     let mut v = [0u64; 16];
     v[..8].copy_from_slice(h);
     v[8..16].copy_from_slice(&BLAKE2B_IV);
     v[12] ^= t0;
     v[13] ^= t1;
-    if last {
-        v[14] = !v[14];
-    }
+    if last { v[14] = !v[14]; }
     for r in 0..12 {
         let s = &BLAKE2B_SIGMA[r % 10];
-        blake2b_g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
-        blake2b_g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
-        blake2b_g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
-        blake2b_g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
-        blake2b_g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
-        blake2b_g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
-        blake2b_g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
-        blake2b_g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+        for (k, &(a, b, c, d)) in MIX.iter().enumerate() {
+            blake2b_g(&mut v, a, b, c, d, m[s[2 * k]], m[s[2 * k + 1]]);
+        }
     }
     for i in 0..8 {
         h[i] ^= v[i] ^ v[i + 8];
@@ -130,24 +95,19 @@ impl Blake2bHasher {
         let out_len = out_len.clamp(1, 64);
         let mut h = BLAKE2B_IV;
         h[0] ^= 0x0101_0000 ^ (out_len as u64);
-        Self {
-            h,
-            buf: [0u8; 128],
-            buf_len: 0,
-            t0: 0,
-            t1: 0,
-            out_len,
-        }
+        Self { h, buf: [0u8; 128], buf_len: 0, t0: 0, t1: 0, out_len }
+    }
+
+    fn advance(&mut self, delta: u64) {
+        let (next, ov) = self.t0.overflowing_add(delta);
+        self.t0 = next;
+        if ov { self.t1 = self.t1.wrapping_add(1); }
     }
 
     pub fn update(&mut self, mut input: &[u8]) {
         while !input.is_empty() {
             if self.buf_len == 128 {
-                let (new_t0, overflow) = self.t0.overflowing_add(128);
-                self.t0 = new_t0;
-                if overflow {
-                    self.t1 = self.t1.wrapping_add(1);
-                }
+                self.advance(128);
                 blake2b_compress(&mut self.h, &self.buf, self.t0, self.t1, false);
                 self.buf_len = 0;
             }
@@ -159,19 +119,12 @@ impl Blake2bHasher {
     }
 
     pub fn finalize(mut self) -> Vec<u8> {
-        let (new_t0, overflow) = self.t0.overflowing_add(self.buf_len as u64);
-        self.t0 = new_t0;
-        if overflow {
-            self.t1 = self.t1.wrapping_add(1);
-        }
-        for b in &mut self.buf[self.buf_len..] {
-            *b = 0;
-        }
+        self.advance(self.buf_len as u64);
+        self.buf[self.buf_len..].fill(0);
         blake2b_compress(&mut self.h, &self.buf, self.t0, self.t1, true);
         let mut out = vec![0u8; self.out_len];
         for (i, chunk) in out.chunks_mut(8).enumerate() {
-            let bytes = self.h[i].to_le_bytes();
-            chunk.copy_from_slice(&bytes[..chunk.len()]);
+            chunk.copy_from_slice(&self.h[i].to_le_bytes()[..chunk.len()]);
         }
         out
     }
@@ -193,22 +146,100 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-pub fn blake2b_hex(data: &[u8], out_len: usize) -> String {
+fn blake2b_hex(data: &[u8], out_len: usize) -> String {
     hex_encode(&blake2b_bytes(data, out_len))
 }
 
-fn file_blake2b_hex(path: &Path, out_len: usize) -> Option<String> {
+fn hash_file_into(h: &mut Blake2bHasher, path: &Path, buf: &mut [u8]) -> Option<()> {
     let mut f = File::open(path).ok()?;
-    let mut h = Blake2bHasher::new(out_len);
-    let mut buf = vec![0u8; 1024 * 1024];
     loop {
-        let n = f.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
+        let n = f.read(buf).ok()?;
+        if n == 0 { return Some(()); }
         h.update(&buf[..n]);
     }
+}
+
+fn file_blake2b_hex(path: &Path, out_len: usize) -> Option<String> {
+    let (mut h, mut buf) = (Blake2bHasher::new(out_len), vec![0u8; 1024 * 1024]);
+    hash_file_into(&mut h, path, &mut buf)?;
     Some(hex_encode(&h.finalize()))
+}
+
+fn cmd_ok(bin: &str, arg: &str) -> bool {
+    Command::new(bin).arg(arg).stdout(Stdio::null()).stderr(Stdio::null()).status().map_or(false, |s| s.success())
+}
+
+fn canonical_or_self(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn abs_path(raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw);
+    fs::canonicalize(&p).unwrap_or_else(|_| {
+        if p.is_absolute() { p } else { std::env::current_dir().map(|cwd| cwd.join(&p)).unwrap_or(p) }
+    })
+}
+
+fn is_repro_str(s: &str) -> bool {
+    matches!(s.trim().to_ascii_lowercase().as_str(), "repro" | "reproducible" | "physical" | "strict")
+}
+
+fn is_falsy_str(s: &str) -> bool {
+    matches!(s.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no" | "none")
+}
+
+fn non_empty_or(s: String, fallback: &str) -> String {
+    if s.is_empty() { fallback.to_string() } else { s }
+}
+
+struct EnvSrc {
+    dotenv: HashMap<String, String>,
+    extra: HashMap<String, String>,
+}
+
+impl EnvSrc {
+    fn load() -> Self {
+        let (mut dotenv, mut extra) = (HashMap::new(), HashMap::new());
+        if let Ok(txt) = fs::read_to_string(".env") {
+            for line in txt.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
+                if let Some((k, v)) = line.split_once('=') {
+                    let (raw_key, val) = (k.trim().to_string(), v.trim().trim_matches('"').trim_matches('\'').to_string());
+                    let upper = raw_key.to_ascii_uppercase();
+                    dotenv.entry(upper.clone()).or_insert_with(|| val.clone());
+                    if upper.starts_with("MIMALLOC_")
+                        || matches!(
+                            upper.as_str(),
+                            "LEAN_WORKER_LD_PRELOAD" | "KIMINA_MIMALLOC_PRELOAD" | "LEAN_NUM_THREADS" | "LEAN_IMPORT_WORKERS"
+                        )
+                    {
+                        extra.entry(raw_key).or_insert(val);
+                    }
+                }
+            }
+        }
+        Self { dotenv, extra }
+    }
+
+    fn get(&self, suffix: &str) -> Option<String> {
+        let full = format!("LEAN_SERVER_{suffix}");
+        std::env::var(&full).ok().or_else(|| self.dotenv.get(&full).cloned())
+    }
+    fn any(&self, suffixes: &[&str]) -> Option<String> {
+        suffixes.iter().find_map(|s| self.get(s).filter(|v| !v.trim().is_empty()))
+    }
+    fn str(&self, s: &str, d: &str) -> String { self.get(s).unwrap_or_else(|| d.to_string()) }
+    fn bool(&self, s: &str, d: bool) -> bool {
+        self.get(s).map_or(d, |v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    }
+    fn usize(&self, suffixes: &[&str], d: usize) -> usize {
+        self.any(suffixes).and_then(|v| v.trim().parse().ok()).unwrap_or(d)
+    }
+    fn i64(&self, s: &str, d: i64) -> i64 {
+        self.get(s).and_then(|v| v.trim().parse().ok()).unwrap_or(d)
+    }
+    fn f64(&self, s: &str, d: f64) -> f64 {
+        self.get(s).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(d)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -219,11 +250,9 @@ pub struct Settings {
     pub lean_version: String,
     pub repl_path: PathBuf,
     pub project_dir: PathBuf,
-    pub environment: String,
     pub log_level: String,
     pub max_repls: usize,
     pub max_repl_uses: i64,
-    pub max_repl_mem_mb: usize,
     pub init_repls: HashMap<String, usize>,
     pub max_wait_s: f64,
     pub prewarm_concurrency: usize,
@@ -264,409 +293,197 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn is_repro_profile(&self) -> bool {
-        matches!(
-            self.profile.trim().to_ascii_lowercase().as_str(),
-            "repro" | "reproducible" | "physical" | "strict"
-        )
-    }
-
-    pub fn normalized_profile(&self) -> &'static str {
-        if self.is_repro_profile() {
-            "repro"
-        } else {
-            "throughput"
-        }
-    }
+    pub fn is_repro_profile(&self) -> bool { is_repro_str(&self.profile) }
+    pub fn normalized_profile(&self) -> &'static str { if self.is_repro_profile() { "repro" } else { "throughput" } }
 
     pub fn load() -> Self {
-        let mut dotenv: HashMap<String, String> = HashMap::new();
-        let mut extra_dotenv: HashMap<String, String> = HashMap::new();
-        if let Ok(txt) = fs::read_to_string(".env") {
-            for line in txt.lines() {
-                let s = line.trim();
-                if s.is_empty() || s.starts_with('#') {
-                    continue;
-                }
-                if let Some((k, v)) = s.split_once('=') {
-                    let raw_key = k.trim().to_string();
-                    let upper_key = raw_key.to_ascii_uppercase();
-                    let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
-                    dotenv.entry(upper_key.clone()).or_insert_with(|| val.clone());
-                    if upper_key.starts_with("MIMALLOC_")
-                        || matches!(
-                            upper_key.as_str(),
-                            "LEAN_WORKER_LD_PRELOAD"
-                                | "KIMINA_MIMALLOC_PRELOAD"
-                                | "LEAN_NUM_THREADS"
-                                | "LEAN_IMPORT_WORKERS"
-                        )
-                    {
-                        extra_dotenv.entry(raw_key).or_insert(val);
-                    }
-                }
-            }
-        }
-        let get = |suffix: &str| -> Option<String> {
-            let full = format!("LEAN_SERVER_{suffix}");
-            std::env::var(&full)
-                .ok()
-                .or_else(|| dotenv.get(&full).cloned())
-        };
-        let get_any = |suffixes: &[&str]| -> Option<String> {
-            for s in suffixes {
-                if let Some(v) = get(s) {
-                    if !v.trim().is_empty() {
-                        return Some(v);
-                    }
-                }
-            }
-            None
-        };
-        let get_str = |suffix: &str, default: &str| -> String {
-            get(suffix).unwrap_or_else(|| default.to_string())
-        };
-        let get_bool = |suffix: &str, default: bool| -> bool {
-            match get(suffix) {
-                Some(v) => matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                ),
-                None => default,
-            }
-        };
-        let get_usize_any = |suffixes: &[&str], default: usize| -> usize {
-            get_any(suffixes)
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(default)
-        };
-        let get_i64 = |suffix: &str, default: i64| -> i64 {
-            get(suffix)
-                .and_then(|v| v.trim().parse::<i64>().ok())
-                .unwrap_or(default)
-        };
-        let get_f64 = |suffix: &str, default: f64| -> f64 {
-            get(suffix)
-                .and_then(|v| v.trim().parse::<f64>().ok())
-                .filter(|v| v.is_finite())
-                .unwrap_or(default)
-        };
-
-        let profile = get_str("PROFILE", "throughput");
-        let is_repro = matches!(
-            profile.trim().to_ascii_lowercase().as_str(),
-            "repro" | "reproducible" | "physical" | "strict"
-        );
-        let allow_smt = get_bool("ALLOW_SMT", !is_repro);
-        let max_repls = get_usize_any(&["MAX_REPLS"], 0);
-        let max_repl_mem_mb = parse_mem_mb(&get_str("MAX_REPL_MEM", "8G")).unwrap_or(8192);
-        let init_repls: HashMap<String, usize> = get("INIT_REPLS")
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        let api_key = get("API_KEY")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let cache_max_bytes = if let Some(mb_s) = get("CACHE_MAX_MB") {
-            mb_s.trim()
-                .parse::<usize>()
-                .ok()
-                .map(|mb| mb.saturating_mul(1024 * 1024))
-                .unwrap_or(256 * 1024 * 1024)
-        } else {
-            get_usize_any(&["CACHE_MAX_BYTES"], 256 * 1024 * 1024)
-        };
-
-        let hugetext_dir_raw = get("HUGETEXT_DIR").unwrap_or_else(|| DEFAULT_HUGETEXT_DIR.to_string());
-        let hugetext_dir = if matches!(
-            hugetext_dir_raw.trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "off" | "false" | "no" | "none"
-        ) {
+        let env = EnvSrc::load();
+        let profile = env.str("PROFILE", "throughput");
+        let is_repro = is_repro_str(&profile);
+        let cache_max_bytes = env
+            .get("CACHE_MAX_MB")
+            .map(|mb| mb.trim().parse::<usize>().map_or(256 * 1024 * 1024, |m| m.saturating_mul(1024 * 1024)))
+            .unwrap_or_else(|| env.usize(&["CACHE_MAX_BYTES"], 256 * 1024 * 1024));
+        let ht_raw = env.str("HUGETEXT_DIR", DEFAULT_HUGETEXT_DIR);
+        let hugetext_dir = if is_falsy_str(&ht_raw) { String::new() } else { ht_raw.trim().to_string() };
+        let ht_repl_raw = env.str("HUGETEXT_REPL", "");
+        let hugetext_repl = if ht_repl_raw.trim().is_empty() {
             String::new()
         } else {
-            hugetext_dir_raw.trim().to_string()
+            abs_path(ht_repl_raw.trim()).to_string_lossy().into_owned()
         };
-
-        let abs_path = |raw: String| -> PathBuf {
-            let p = PathBuf::from(&raw);
-            if p.is_absolute() {
-                fs::canonicalize(&p).unwrap_or(p)
-            } else {
-                fs::canonicalize(&p).unwrap_or_else(|_| {
-                    std::env::current_dir()
-                        .map(|cwd| cwd.join(&p))
-                        .unwrap_or(p)
-                })
-            }
-        };
-
-        let hugetext_repl_raw = get_str("HUGETEXT_REPL", "");
-        let hugetext_repl = if hugetext_repl_raw.trim().is_empty() {
-            String::new()
-        } else {
-            abs_path(hugetext_repl_raw.trim().to_string())
-                .to_string_lossy()
-                .to_string()
-        };
+        let header_alias_mode = env.str("HEADER_ALIAS", "mathlib-first-closure").trim().to_ascii_lowercase();
+        let header_alias_enabled = !matches!(header_alias_mode.as_str(), "0" | "off" | "false" | "exact");
+        let sandbox_mode = env
+            .get("SANDBOX_MODE")
+            .filter(|v| !v.trim().is_empty())
+            .filter(|v| std::env::var("LEAN_SERVER_SANDBOX_MODE").is_ok() || !is_falsy_str(v))
+            .unwrap_or_else(|| if env.bool("USE_BWRAP", false) { "bwrap" } else { "off" }.to_string());
 
         Self {
-            host: get_str("HOST", "0.0.0.0"),
-            port: get_usize_any(&["PORT"], 8000) as u16,
-            api_key,
-            lean_version: get_str("LEAN_VERSION", "v4.34.0-rc1"),
-            repl_path: abs_path(get_str("REPL_PATH", "repl/.lake/build/bin/repl")),
-            project_dir: abs_path(get_str("PROJECT_DIR", "mathlib4")),
-            environment: get_str("ENVIRONMENT", "prod"),
-            log_level: get_str("LOG_LEVEL", "INFO"),
-            max_repls,
-            max_repl_uses: get_i64("MAX_REPL_USES", -1),
-            max_repl_mem_mb,
-            init_repls,
-            max_wait_s: get_f64("MAX_WAIT", 60.0),
-            prewarm_concurrency: get_usize_any(&["PREWARM_CONCURRENCY", "IMPORT_CONCURRENCY"], 0),
-            wave1_ready: get_usize_any(&["WAVE1_READY"], 0),
-            disable_prewarm: get_bool("DISABLE_PREWARM", false),
+            host: env.str("HOST", "127.0.0.1"),
+            port: env.usize(&["PORT"], 8000) as u16,
+            api_key: env.get("API_KEY").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            lean_version: env.str("LEAN_VERSION", "v4.34.0-rc1"),
+            repl_path: abs_path(&env.str("REPL_PATH", "repl/.lake/build/bin/repl")),
+            project_dir: abs_path(&env.str("PROJECT_DIR", "mathlib4")),
+            log_level: env.str("LOG_LEVEL", "INFO"),
+            max_repls: env.usize(&["MAX_REPLS"], 0),
+            max_repl_uses: env.i64("MAX_REPL_USES", -1),
+            init_repls: env.get("INIT_REPLS").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+            max_wait_s: env.f64("MAX_WAIT", 60.0),
+            prewarm_concurrency: env.usize(&["PREWARM_CONCURRENCY", "IMPORT_CONCURRENCY"], 0),
+            wave1_ready: env.usize(&["WAVE1_READY"], 0),
+            disable_prewarm: env.bool("DISABLE_PREWARM", false),
             profile,
-            allow_smt,
-            cpu_list: get_str("CPU_LIST", ""),
-            orchestrator_cpus: get_str("ORCHESTRATOR_CPUS", ""),
-            tier1_min: get_usize_any(&["TIER1_MIN", "MIN_REPLS"], 0),
-            tier1_max: get_usize_any(&["TIER1_MAX"], 0),
-            standby_count: get_i64("STANDBY_COUNT", -1),
-            idle_ttl_s: get_f64("IDLE_TTL_S", 600.0),
-            anon_rss_max_mb: get_usize_any(&["ANON_RSS_MAX_MB"], 2400),
-            max_queued_snippets: get_usize_any(&["MAX_QUEUED_SNIPPETS", "MAX_QUEUE_DEPTH"], 4096),
-            max_queued_bytes: get_usize_any(
-                &["MAX_QUEUED_BYTES", "MAX_QUEUE_BYTES"],
-                64 * 1024 * 1024,
-            ),
-            cache_max_entries: get_usize_any(&["CACHE_MAX_ENTRIES"], 65536),
+            allow_smt: env.bool("ALLOW_SMT", !is_repro),
+            cpu_list: env.str("CPU_LIST", ""),
+            orchestrator_cpus: env.str("ORCHESTRATOR_CPUS", ""),
+            tier1_min: env.usize(&["TIER1_MIN", "MIN_REPLS"], 0),
+            tier1_max: env.usize(&["TIER1_MAX"], 0),
+            standby_count: env.i64("STANDBY_COUNT", -1),
+            idle_ttl_s: env.f64("IDLE_TTL_S", 600.0),
+            anon_rss_max_mb: env.usize(&["ANON_RSS_MAX_MB"], 2400),
+            max_queued_snippets: env.usize(&["MAX_QUEUED_SNIPPETS", "MAX_QUEUE_DEPTH"], 4096),
+            max_queued_bytes: env.usize(&["MAX_QUEUED_BYTES", "MAX_QUEUE_BYTES"], 64 * 1024 * 1024),
+            cache_max_entries: env.usize(&["CACHE_MAX_ENTRIES"], 65536),
             cache_max_bytes,
-            native_tactics: get_bool("NATIVE_TACTICS", true),
-            precompiled_so: get_str("PRECOMPILED_SO", ""),
-            precompiled_so_dir: get_str("PRECOMPILED_SO_DIR", "native_tactics"),
+            native_tactics: env.bool("NATIVE_TACTICS", true),
+            precompiled_so: env.str("PRECOMPILED_SO", ""),
+            precompiled_so_dir: env.str("PRECOMPILED_SO_DIR", "native_tactics"),
             hugetext_dir,
             hugetext_repl,
-            prefix_cache: get_bool("PREFIX_CACHE", !is_repro),
-            prefix_affinity: get_bool("PREFIX_AFFINITY", false),
-            coop_cancel: get_bool("COOP_CANCEL", true),
-            default_options_raw: get_str("DEFAULT_OPTIONS", ""),
-            cancel_grace_ms: get_usize_any(&["CANCEL_GRACE_MS"], 250) as u64,
-            telemetry_jsonl_path: get_any(&["TELEMETRY_JSONL_PATH", "TELEMETRY_LOG"])
-                .unwrap_or_default(),
-            sandbox_mode: get_str("SANDBOX_MODE", "off"),
-            sandbox_extra_ro: get_str("SANDBOX_EXTRA_RO", ""),
-            fast_lane_reserve: get_usize_any(&["FAST_LANE_RESERVE"], 0),
-            header_alias_mode: {
-                let m = get_str("HEADER_ALIAS", "mathlib-first-closure")
-                    .trim()
-                    .to_ascii_lowercase();
-                m
-            },
-            header_alias_enabled: !matches!(
-                get_str("HEADER_ALIAS", "mathlib-first-closure")
-                    .trim()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "0" | "off" | "false" | "exact"
-            ),
-            prefix_batch_k: get_usize_any(&["PREFIX_BATCH_K"], 4).max(1),
-            allow_legacy_repl: get_bool("ALLOW_LEGACY_REPL", false),
-            extra_dotenv,
+            prefix_cache: env.bool("PREFIX_CACHE", !is_repro),
+            prefix_affinity: env.bool("PREFIX_AFFINITY", false),
+            coop_cancel: env.bool("COOP_CANCEL", true),
+            default_options_raw: env.str("DEFAULT_OPTIONS", ""),
+            cancel_grace_ms: env.usize(&["CANCEL_GRACE_MS"], 250) as u64,
+            telemetry_jsonl_path: env.any(&["TELEMETRY_JSONL_PATH", "TELEMETRY_LOG"]).unwrap_or_default(),
+            sandbox_mode,
+            sandbox_extra_ro: env.str("SANDBOX_EXTRA_RO", ""),
+            fast_lane_reserve: env.usize(&["FAST_LANE_RESERVE"], 0),
+            header_alias_mode,
+            header_alias_enabled,
+            prefix_batch_k: env.usize(&["PREFIX_BATCH_K"], 4).max(1),
+            allow_legacy_repl: env.bool("ALLOW_LEGACY_REPL", false),
+            extra_dotenv: env.extra,
         }
     }
 
     pub fn resolve_default_options(&self) -> BTreeMap<String, OptionValue> {
         let raw = self.default_options_raw.trim();
-        if raw.is_empty() {
-            return BTreeMap::new();
-        }
+        if raw.is_empty() { return BTreeMap::new(); }
         if raw.eq_ignore_ascii_case("from-lakefile") {
             return parse_lakefile_lean_options(&self.project_dir);
         }
-        let mut out = BTreeMap::new();
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) {
-            for (k, v) in map {
-                if let Ok(ov) = OptionValue::from_json(&v) {
-                    out.insert(k, ov);
-                }
-            }
-        }
-        out
+        serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .and_then(|v| match v {
+                serde_json::Value::Object(m) => Some(
+                    m.into_iter().filter_map(|(k, val)| OptionValue::from_json(&val).ok().map(|ov| (k, ov))).collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default()
     }
 }
 
-pub fn parse_mem_mb(raw: &str) -> Option<usize> {
-    let s = raw.trim().to_ascii_uppercase();
-    if s.is_empty() {
-        return None;
-    }
-    if let Some(num) = s.strip_suffix('G') {
-        num.trim().parse::<usize>().ok().map(|v| v * 1024)
-    } else if let Some(num) = s.strip_suffix('M') {
-        num.trim().parse::<usize>().ok()
-    } else {
-        s.parse::<usize>().ok()
-    }
-}
-
-pub fn parse_cpu_list(spec: &str) -> Vec<usize> {
-    let mut out: Vec<usize> = Vec::new();
-    let mut seen: HashSet<usize> = HashSet::new();
-    for raw in spec.split(',') {
-        let part = raw.trim();
-        if part.is_empty() {
-            continue;
-        }
+fn parse_cpu_list(spec: &str) -> Vec<usize> {
+    let mut seen = HashSet::new();
+    for part in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         if let Some((a_s, b_s)) = part.split_once('-') {
             if let (Ok(a), Ok(b)) = (a_s.trim().parse::<usize>(), b_s.trim().parse::<usize>()) {
-                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                for c in lo..=hi {
-                    if seen.insert(c) {
-                        out.push(c);
-                    }
-                }
+                seen.extend(a.min(b)..=a.max(b));
             }
         } else if let Ok(c) = part.parse::<usize>() {
-            if seen.insert(c) {
-                out.push(c);
-            }
+            seen.insert(c);
         }
     }
+    let mut out: Vec<usize> = seen.into_iter().collect();
     out.sort_unstable();
     out
 }
 
 #[derive(Debug, Clone)]
 pub struct CpuTopology {
-    pub allowed_cpus: Vec<usize>,
     pub physical_cpus: Vec<usize>,
     pub smt_cpus: Vec<usize>,
     pub orchestrator_cpus: Vec<usize>,
-    pub ccd_groups: Vec<Vec<usize>>,
 }
 
 #[cfg(target_os = "linux")]
+fn build_cpu_set(cpus: &[usize]) -> libc::cpu_set_t {
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for &c in cpus {
+            if c < 1024 { libc::CPU_SET(c, &mut set); }
+        }
+        set
+    }
+}
+
 fn process_allowed_cpus() -> Vec<usize> {
+    #[cfg(target_os = "linux")]
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
-            let mut out = Vec::new();
-            for cpu in 0..1024usize {
-                if libc::CPU_ISSET(cpu, &set) {
-                    out.push(cpu);
-                }
-            }
-            if !out.is_empty() {
-                return out;
-            }
+            let out: Vec<usize> = (0..1024usize).filter(|&c| libc::CPU_ISSET(c, &set)).collect();
+            if !out.is_empty() { return out; }
         }
     }
-    let cnt = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    (0..cnt).collect()
+    (0..std::thread::available_parallelism().map_or(4, |n| n.get())).collect()
 }
 
-#[cfg(not(target_os = "linux"))]
-fn process_allowed_cpus() -> Vec<usize> {
-    let cnt = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    (0..cnt).collect()
-}
-
-#[cfg(target_os = "linux")]
 pub fn set_current_process_affinity(cpus: &[usize]) -> bool {
-    if cpus.is_empty() {
-        return false;
+    #[cfg(target_os = "linux")]
+    {
+        if cpus.is_empty() { return false; }
+        let set = build_cpu_set(cpus);
+        unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0 }
     }
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        for &c in cpus {
-            if c < 1024 {
-                libc::CPU_SET(c, &mut set);
-            }
-        }
-        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
-    }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = cpus; false }
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn set_current_process_affinity(_cpus: &[usize]) -> bool {
-    false
-}
-
-#[cfg(target_os = "linux")]
 pub fn set_process_tree_affinity(pid: u32, cpus: &[usize]) {
-    if cpus.is_empty() {
-        return;
-    }
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        for &c in cpus {
-            if c < 1024 {
-                libc::CPU_SET(c, &mut set);
-            }
-        }
+    #[cfg(target_os = "linux")]
+    {
+        if cpus.is_empty() { return; }
+        let set = build_cpu_set(cpus);
         let mut tids: Vec<libc::pid_t> = fs::read_dir(format!("/proc/{pid}/task"))
-            .map(|rd| {
-                rd.flatten()
-                    .filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
-                    .collect()
-            })
+            .map(|rd| rd.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect())
             .unwrap_or_default();
-        if tids.is_empty() {
-            tids.push(pid as libc::pid_t);
-        }
+        if tids.is_empty() { tids.push(pid as libc::pid_t); }
         for tid in tids {
-            libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &set);
+            unsafe { libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &set); }
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = (pid, cpus); }
 }
-
-#[cfg(not(target_os = "linux"))]
-pub fn set_process_tree_affinity(_pid: u32, _cpus: &[usize]) {}
 
 pub fn discover_cpu_topology(
     explicit_cpu_list: &str,
     explicit_orch_cpus: &str,
     reserve_orchestrator: bool,
 ) -> CpuTopology {
-    let mut allowed = if !explicit_cpu_list.trim().is_empty() {
-        parse_cpu_list(explicit_cpu_list)
-    } else {
-        process_allowed_cpus()
-    };
+    let mut allowed = if !explicit_cpu_list.trim().is_empty() { parse_cpu_list(explicit_cpu_list) } else { process_allowed_cpus() };
     if allowed.is_empty() {
-        allowed = (0..std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4))
-            .collect();
+        allowed = (0..std::thread::available_parallelism().map_or(4, |n| n.get())).collect();
     }
     let allowed_set: HashSet<usize> = allowed.iter().copied().collect();
 
-    let mut core_groups: BTreeMap<Vec<usize>, Vec<usize>> = BTreeMap::new();
-    let mut sibling_of: HashMap<usize, Vec<usize>> = HashMap::new();
-
+    let (mut core_groups, mut sibling_of) = (BTreeMap::new(), HashMap::new());
     for &cpu in &allowed {
-        let sib_path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
-        let sibs: Vec<usize> = fs::read_to_string(&sib_path)
+        let sibs: Vec<usize> = fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"))
             .ok()
-            .map(|s| {
-                parse_cpu_list(&s)
-                    .into_iter()
-                    .filter(|c| allowed_set.contains(c))
-                    .collect::<Vec<_>>()
-            })
+            .map(|s| parse_cpu_list(&s).into_iter().filter(|c| allowed_set.contains(c)).collect::<Vec<_>>())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| vec![cpu]);
         sibling_of.insert(cpu, sibs.clone());
         core_groups.entry(sibs.clone()).or_insert(sibs);
     }
-
     let mut phys_cores: Vec<Vec<usize>> = core_groups.into_values().collect();
     phys_cores.sort_by_key(|g| g[0]);
 
@@ -675,11 +492,7 @@ pub fn discover_cpu_topology(
     } else if reserve_orchestrator && phys_cores.len() > 2 {
         let c0 = phys_cores[0][0];
         let mut r = vec![c0];
-        if let Some(sibs) = sibling_of.get(&c0) {
-            if sibs.len() > 1 {
-                r.push(sibs[1]);
-            }
-        }
+        if let Some(s1) = sibling_of.get(&c0).and_then(|s| s.get(1).copied()) { r.push(s1); }
         r
     } else {
         Vec::new()
@@ -687,18 +500,9 @@ pub fn discover_cpu_topology(
     orch_cpus.retain(|c| allowed_set.contains(c));
     let orch_set: HashSet<usize> = orch_cpus.iter().copied().collect();
 
-    let worker_cores: Vec<Vec<usize>> = phys_cores
-        .into_iter()
-        .filter(|g| !g.iter().any(|c| orch_set.contains(c)))
-        .collect();
-
     let mut ccd_map: BTreeMap<Vec<usize>, Vec<Vec<usize>>> = BTreeMap::new();
-    for core in worker_cores {
-        let l3_path = format!(
-            "/sys/devices/system/cpu/cpu{}/cache/index3/shared_cpu_list",
-            core[0]
-        );
-        let group = fs::read_to_string(&l3_path)
+    for core in phys_cores.into_iter().filter(|g| !g.iter().any(|c| orch_set.contains(c))) {
+        let group = fs::read_to_string(format!("/sys/devices/system/cpu/cpu{}/cache/index3/shared_cpu_list", core[0]))
             .ok()
             .map(|s| parse_cpu_list(&s))
             .filter(|v| !v.is_empty())
@@ -707,134 +511,64 @@ pub fn discover_cpu_topology(
     }
     let ordered: Vec<Vec<Vec<usize>>> = ccd_map
         .into_values()
-        .map(|mut v| {
-            v.sort_by_key(|c| c[0]);
-            v
-        })
+        .map(|mut v| { v.sort_by_key(|c| c[0]); v })
         .collect();
     let max_len = ordered.iter().map(Vec::len).max().unwrap_or(0);
-    let mut striped_cores: Vec<Vec<usize>> = Vec::new();
+    let mut striped = Vec::new();
     for i in 0..max_len {
         for b in &ordered {
-            if let Some(core) = b.get(i) {
-                striped_cores.push(core.clone());
-            }
+            if let Some(core) = b.get(i) { striped.push(core); }
         }
     }
-
-    let physical_cpus: Vec<usize> = striped_cores.iter().map(|c| c[0]).collect();
-    let smt_cpus: Vec<usize> = striped_cores
-        .iter()
-        .flat_map(|c| c.iter().skip(1).copied())
-        .collect();
-    let ccd_groups: Vec<Vec<usize>> = ordered
-        .iter()
-        .map(|b| b.iter().map(|c| c[0]).collect())
-        .collect();
-
     CpuTopology {
-        allowed_cpus: allowed,
-        physical_cpus,
-        smt_cpus,
+        physical_cpus: striped.iter().map(|c| c[0]).collect(),
+        smt_cpus: striped.iter().flat_map(|c| c.iter().skip(1).copied()).collect(),
         orchestrator_cpus: orch_cpus,
-        ccd_groups,
     }
 }
 
-pub fn read_lean_toolchain_raw(project_dir: &Path) -> String {
-    let p = project_dir.join("lean-toolchain");
-    fs::read_to_string(p)
-        .map(|s| s.trim().to_string())
+fn read_manifest_mathlib_rev(project_dir: &Path) -> String {
+    fs::read_to_string(project_dir.join("lake-manifest.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| {
+            v.get("packages")?.as_array()?.iter().find_map(|pkg| {
+                (pkg.get("name")?.as_str() == Some("mathlib"))
+                    .then(|| pkg.get("rev").and_then(serde_json::Value::as_str).map(str::to_string))
+                    .flatten()
+            })
+        })
         .unwrap_or_default()
 }
 
-pub fn read_lean_toolchain(project_dir: &Path) -> String {
-    let raw = read_lean_toolchain_raw(project_dir);
-    if let Some((_, ver)) = raw.rsplit_once(':') {
-        ver.trim().to_string()
-    } else {
-        raw
-    }
-}
-
-pub fn read_manifest_mathlib_rev(project_dir: &Path) -> String {
-    let p = project_dir.join("lake-manifest.json");
-    let Ok(txt) = fs::read_to_string(p) else {
-        return String::new();
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else {
-        return String::new();
-    };
-    if let Some(pkgs) = val.get("packages").and_then(|v| v.as_array()) {
-        for pkg in pkgs {
-            if pkg.get("name").and_then(|v| v.as_str()) == Some("mathlib") {
-                if let Some(rev) = pkg.get("rev").and_then(|v| v.as_str()) {
-                    return rev.to_string();
-                }
-            }
-        }
-    }
-    String::new()
-}
-
-pub fn read_git_head_sha(dir: &Path) -> String {
-    let search_dir = if dir.is_file() {
-        dir.parent().unwrap_or(dir)
-    } else {
-        dir
-    };
-    let out = Command::new("git")
+fn read_git_head_sha(dir: &Path) -> String {
+    let cwd = if dir.is_file() { dir.parent().unwrap_or(dir) } else { dir };
+    Command::new("git")
         .args(["rev-parse", "--short=12", "HEAD"])
-        .current_dir(search_dir)
+        .current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
-        _ => String::new(),
-    }
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
 }
 
-pub fn compute_workspace_fingerprint(
-    project_dir: &Path,
-    repl_path: &Path,
-    lean_version: &str,
-) -> String {
+fn compute_workspace_fingerprint(project_dir: &Path, repl_path: &Path, lean_version: &str) -> String {
     let mut h = Blake2bHasher::new(12);
-    let proj_canon = project_dir
-        .canonicalize()
-        .unwrap_or_else(|_| project_dir.to_path_buf());
-    let proj_name = proj_canon
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    let repl_canon = repl_path
-        .canonicalize()
-        .unwrap_or_else(|_| repl_path.to_path_buf());
-
-    h.update(b"proj=");
-    h.update(proj_name.as_bytes());
-    h.update(b"\n");
-    h.update(b"ver=");
-    h.update(lean_version.as_bytes());
-    h.update(b"\n");
-    h.update(b"repl=");
-    h.update(repl_canon.to_string_lossy().as_bytes());
-    h.update(b"\n");
-
-    for rel in [
-        "lean-toolchain",
-        "lake-manifest.json",
-        "lakefile.toml",
-        "lakefile.lean",
-    ] {
-        let p = project_dir.join(rel);
-        if let Ok(data) = fs::read(&p) {
-            h.update(b"f:");
-            h.update(rel.as_bytes());
-            h.update(b":");
-            h.update(data.len().to_string().as_bytes());
-            h.update(b"\n");
+    let proj_canon = canonical_or_self(project_dir);
+    let proj_name = proj_canon.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let repl_canon = canonical_or_self(repl_path);
+    let repl_s = repl_canon.to_string_lossy();
+    for (k, v) in [("proj=", proj_name), ("ver=", lean_version), ("repl=", repl_s.as_ref())] {
+        h.update(k.as_bytes());
+        h.update(v.as_bytes());
+        h.update(b"\n");
+    }
+    for rel in ["lean-toolchain", "lake-manifest.json", "lakefile.toml", "lakefile.lean"] {
+        if let Ok(data) = fs::read(project_dir.join(rel)) {
+            h.update(format!("f:{rel}:{}\n", data.len()).as_bytes());
             h.update(&data);
             h.update(b"\n");
         }
@@ -842,56 +576,31 @@ pub fn compute_workspace_fingerprint(
     format!("b2b96:{}", hex_encode(&h.finalize()))
 }
 
-pub fn compute_dynlib_fingerprint(dynlib_paths: &[PathBuf]) -> Option<String> {
-    let existing: Vec<PathBuf> = dynlib_paths
-        .iter()
-        .filter(|p| p.is_file())
-        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
-        .collect();
-    if existing.is_empty() {
-        return None;
-    }
-    let mut h = Blake2bHasher::new(12);
-    let mut chunk = vec![0u8; 1024 * 1024];
+fn compute_dynlib_fingerprint(dynlib_paths: &[PathBuf]) -> Option<String> {
+    let existing: Vec<PathBuf> = dynlib_paths.iter().filter(|p| p.is_file()).map(|p| canonical_or_self(p)).collect();
+    if existing.is_empty() { return None; }
+    let (mut h, mut chunk) = (Blake2bHasher::new(12), vec![0u8; 1024 * 1024]);
     for p in existing {
-        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        h.update(name.as_bytes());
-        let mut f = File::open(&p).ok()?;
-        loop {
-            let n = f.read(&mut chunk).ok()?;
-            if n == 0 {
-                break;
-            }
-            h.update(&chunk[..n]);
-        }
+        h.update(p.file_name().and_then(|s| s.to_str()).unwrap_or("").as_bytes());
+        hash_file_into(&mut h, &p, &mut chunk)?;
     }
     Some(hex_encode(&h.finalize()))
 }
 
-pub fn resolve_dynlib_paths(
-    settings: &Settings,
-    expected_githash: Option<&str>,
-) -> Vec<PathBuf> {
+fn resolve_dynlib_paths(settings: &Settings, expected_githash: Option<&str>) -> Vec<PathBuf> {
     if !settings.native_tactics || settings.is_repro_profile() {
         return Vec::new();
     }
     let mathlib_rev = read_manifest_mathlib_rev(&settings.project_dir);
-    let mut raw_candidates: Vec<PathBuf> = Vec::new();
-
+    let mut cands = Vec::new();
     if !settings.precompiled_so.trim().is_empty() {
-        for raw in settings.precompiled_so.split(':') {
-            let s = raw.trim();
-            if s.is_empty() {
-                continue;
-            }
+        for s in settings.precompiled_so.split(':').map(str::trim).filter(|s| !s.is_empty()) {
             let p = PathBuf::from(s);
             if p.is_file() {
-                raw_candidates.push(p);
+                cands.push(p);
             } else if !p.is_absolute() {
                 let alt = settings.project_dir.join(s);
-                if alt.is_file() {
-                    raw_candidates.push(alt);
-                }
+                if alt.is_file() { cands.push(alt); }
             }
         }
     } else {
@@ -899,11 +608,7 @@ pub fn resolve_dynlib_paths(
         let dir = if dir_cand.is_dir() {
             dir_cand
         } else {
-            settings
-                .project_dir
-                .parent()
-                .map(|p| p.join(&settings.precompiled_so_dir))
-                .unwrap_or(dir_cand)
+            settings.project_dir.parent().map(|p| p.join(&settings.precompiled_so_dir)).unwrap_or(dir_cand)
         };
         if let Ok(rd) = fs::read_dir(&dir) {
             let mut found: Vec<PathBuf> = rd
@@ -912,46 +617,28 @@ pub fn resolve_dynlib_paths(
                 .filter(|p| {
                     p.is_file()
                         && p.extension().and_then(|e| e.to_str()) == Some("so")
-                        && p.file_name()
-                            .and_then(|n| n.to_str())
-                            .map_or(false, |n| n.starts_with("libmathlib_tactics_"))
+                        && p.file_name().and_then(|n| n.to_str()).map_or(false, |n| n.starts_with("libmathlib_tactics_"))
                 })
                 .collect();
             found.sort();
-            raw_candidates.extend(found);
+            cands.extend(found);
         }
     }
 
-    let mut out = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    for so in raw_candidates {
-        let canon = so.canonicalize().unwrap_or(so);
-        if !seen.insert(canon.clone()) {
-            continue;
-        }
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
+    for so in cands {
+        let canon = canonical_or_self(&so);
+        if !seen.insert(canon.clone()) { continue; }
         let meta_path = PathBuf::from(format!("{}.meta.json", canon.display()));
         if meta_path.is_file() {
-            let Ok(txt) = fs::read_to_string(&meta_path) else {
+            let Some(val) = fs::read_to_string(&meta_path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else {
                 continue;
             };
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else {
-                continue;
+            let mismatch = |field: &str, exp: &str| {
+                !exp.is_empty() && val.get(field).and_then(serde_json::Value::as_str).map_or(false, |m| !m.is_empty() && m != exp)
             };
-            if let Some(exp_gh) = expected_githash {
-                if !exp_gh.is_empty() {
-                    if let Some(m_gh) = val.get("lean_githash").and_then(|v| v.as_str()) {
-                        if !m_gh.is_empty() && m_gh != exp_gh {
-                            continue;
-                        }
-                    }
-                }
-            }
-            if !mathlib_rev.is_empty() {
-                if let Some(m_rev) = val.get("mathlib_rev").and_then(|v| v.as_str()) {
-                    if !m_rev.is_empty() && m_rev != mathlib_rev {
-                        continue;
-                    }
-                }
+            if expected_githash.map_or(false, |gh| mismatch("lean_githash", gh)) || mismatch("mathlib_rev", &mathlib_rev) {
+                continue;
             }
         }
         out.push(canon);
@@ -960,169 +647,100 @@ pub fn resolve_dynlib_paths(
 }
 
 fn is_executable_file(p: &Path) -> bool {
-    if !p.is_file() {
-        return false;
-    }
+    if !p.is_file() { return false; }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::metadata(p)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
+        fs::metadata(p).map_or(false, |m| m.permissions().mode() & 0o111 != 0)
     }
     #[cfg(not(unix))]
-    {
-        true
-    }
+    { true }
 }
 
-pub fn resolve_hugetext_path(
-    source_path: &Path,
-    hugetext_dir: &str,
-    explicit_override: &str,
-    require_exec: bool,
-) -> (PathBuf, bool) {
+fn resolve_hugetext_path(source: &Path, hugetext_dir: &str, explicit_override: &str, require_exec: bool) -> (PathBuf, bool) {
+    let ok_file = |p: &Path| p.is_file() && (!require_exec || is_executable_file(p));
     let ov = explicit_override.trim();
-    if !ov.is_empty() {
-        let ov_p = PathBuf::from(ov);
-        if ov_p.is_file() && (!require_exec || is_executable_file(&ov_p)) {
-            return (ov_p, true);
-        }
+    if !ov.is_empty() && ok_file(Path::new(ov)) {
+        return (PathBuf::from(ov), true);
     }
-
-    let dir_s = hugetext_dir.trim();
-    if dir_s.is_empty() {
-        return (source_path.to_path_buf(), false);
+    let dir = Path::new(hugetext_dir.trim());
+    if hugetext_dir.trim().is_empty() || !dir.is_dir() {
+        return (source.to_path_buf(), false);
     }
-    let dir = Path::new(dir_s);
-    if !dir.is_dir() {
-        return (source_path.to_path_buf(), false);
+    if source.starts_with(dir) && source.is_file() {
+        return (source.to_path_buf(), true);
     }
-    if source_path.starts_with(dir) && source_path.is_file() {
-        return (source_path.to_path_buf(), true);
-    }
-
-    let Some(fname) = source_path.file_name() else {
-        return (source_path.to_path_buf(), false);
+    let (Some(fname), Ok(src_meta)) = (source.file_name(), fs::metadata(source)) else {
+        return (source.to_path_buf(), false);
     };
     let dst = dir.join(fname);
-    let src_meta = match fs::metadata(source_path) {
-        Ok(m) => m,
-        Err(_) => return (source_path.to_path_buf(), false),
-    };
-    let src_b2b = file_blake2b_hex(source_path, 16);
-
-    if dst.is_file() && (!require_exec || is_executable_file(&dst)) {
-        let sidecar = PathBuf::from(format!("{}.src_b2b", dst.display()));
-        if let (Ok(sc_txt), Some(ref sb)) = (fs::read_to_string(&sidecar), &src_b2b) {
-            if sc_txt.trim() == sb.as_str() {
+    if ok_file(&dst) {
+        if let Some(sb) = file_blake2b_hex(source, 16) {
+            let sidecar_ok = fs::read_to_string(format!("{}.src_b2b", dst.display())).ok().map_or(false, |t| t.trim() == sb);
+            if sidecar_ok
+                || (fs::metadata(&dst).ok().map_or(false, |m| m.len() == src_meta.len())
+                    && file_blake2b_hex(&dst, 16).as_deref() == Some(sb.as_str()))
+            {
                 return (dst, true);
             }
         }
-        if let (Ok(dst_meta), Some(ref sb)) = (fs::metadata(&dst), &src_b2b) {
-            if dst_meta.len() == src_meta.len() {
-                if let Some(db) = file_blake2b_hex(&dst, 16) {
-                    if db == *sb {
-                        return (dst, true);
-                    }
-                }
-            }
-        }
     }
-
-    let tmp_dst = PathBuf::from(format!("{}.{}.tmp", dst.display(), std::process::id()));
-    if fs::copy(source_path, &tmp_dst).is_ok() {
+    let tmp = PathBuf::from(format!("{}.{}.tmp", dst.display(), std::process::id()));
+    if fs::copy(source, &tmp).is_ok() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = if require_exec { 0o755 } else { 0o644 };
-            let _ = fs::set_permissions(&tmp_dst, fs::Permissions::from_mode(mode));
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(if require_exec { 0o755 } else { 0o644 }));
         }
-        if fs::rename(&tmp_dst, &dst).is_ok() {
-            return (dst, true);
-        }
-        let _ = fs::remove_file(&tmp_dst);
+        if fs::rename(&tmp, &dst).is_ok() { return (dst, true); }
+        let _ = fs::remove_file(&tmp);
     }
-    (source_path.to_path_buf(), false)
+    (source.to_path_buf(), false)
 }
 
 fn resolve_lean_sysroot(project_dir: &Path, env: &HashMap<String, String>) -> String {
-    if let Some(existing) = env.get("LEAN_SYSROOT") {
-        let p = Path::new(existing);
-        if p.is_dir() {
-            return p
-                .canonicalize()
-                .unwrap_or_else(|_| p.to_path_buf())
-                .to_string_lossy()
-                .to_string();
-        }
+    let dir_str = |s: &str| {
+        let p = Path::new(s);
+        p.is_dir().then(|| canonical_or_self(p).to_string_lossy().into_owned())
+    };
+    if let Some(s) = env.get("LEAN_SYSROOT").and_then(|s| dir_str(s)) {
+        return s;
     }
-    let out = Command::new("lean")
+    Command::new("lean")
         .arg("--print-prefix")
         .current_dir(project_dir)
         .envs(env)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output();
-    if let Ok(o) = out {
-        if o.status.success() {
-            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            let p = Path::new(&s);
-            if p.is_dir() {
-                return p
-                    .canonicalize()
-                    .unwrap_or_else(|_| p.to_path_buf())
-                    .to_string_lossy()
-                    .to_string();
-            }
-        }
-    }
-    String::new()
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| dir_str(String::from_utf8_lossy(&o.stdout).trim()))
+        .unwrap_or_default()
 }
 
-pub fn resolve_lake_env_once(
-    project_dir: &Path,
-    extra_dotenv: &HashMap<String, String>,
-) -> HashMap<String, String> {
+fn dedup_colon(items: impl IntoIterator<Item = String>) -> String {
+    let mut seen = HashSet::new();
+    items.into_iter().filter(|s| !s.is_empty() && seen.insert(s.clone())).collect::<Vec<_>>().join(":")
+}
+
+fn resolve_lake_env_once(project_dir: &Path, extra_dotenv: &HashMap<String, String>) -> HashMap<String, String> {
     let mut raw_env: HashMap<String, String> = std::env::vars().collect();
-    let mut lake_bins: Vec<PathBuf> = vec![PathBuf::from("lake")];
+    let mut lake_bins = vec![PathBuf::from("lake")];
     if let Ok(home) = std::env::var("HOME") {
-        let elan_lake = PathBuf::from(home).join(".elan/bin/lake");
-        if elan_lake.is_file() {
-            lake_bins.push(elan_lake);
-        }
+        let elan = PathBuf::from(home).join(".elan/bin/lake");
+        if elan.is_file() { lake_bins.push(elan); }
     }
     'outer: for lake_bin in &lake_bins {
-        for cmd_args in [&["env", "env", "-0"][..], &["env", "printenv"][..]] {
-            let out = Command::new(lake_bin)
-                .args(cmd_args)
-                .current_dir(project_dir)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output();
-            let Ok(o) = out else {
+        for (cmd_args, sep) in [(&["env", "env", "-0"][..], '\0'), (&["env", "printenv"][..], '\n')] {
+            let Ok(o) = Command::new(lake_bin).args(cmd_args).current_dir(project_dir).stdout(Stdio::piped()).stderr(Stdio::null()).output() else {
                 continue;
             };
-            if !o.status.success() || o.stdout.is_empty() {
-                continue;
-            }
-            let mut parsed = HashMap::new();
-            if cmd_args.contains(&"-0") {
-                for entry in o.stdout.split(|&b| b == 0) {
-                    if let Ok(s) = std::str::from_utf8(entry) {
-                        if let Some((k, v)) = s.split_once('=') {
-                            parsed.insert(k.to_string(), v.to_string());
-                        }
-                    }
-                }
-            } else {
-                let txt = String::from_utf8_lossy(&o.stdout);
-                for line in txt.lines() {
-                    if let Some((k, v)) = line.split_once('=') {
-                        parsed.insert(k.to_string(), v.to_string());
-                    }
-                }
-            }
+            if !o.status.success() || o.stdout.is_empty() { continue; }
+            let parsed: HashMap<String, String> = String::from_utf8_lossy(&o.stdout)
+                .split(sep)
+                .filter_map(|s| s.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+                .collect();
             if !parsed.is_empty() {
                 raw_env = parsed;
                 break 'outer;
@@ -1136,23 +754,11 @@ pub fn resolve_lake_env_once(
         .collect();
 
     if let Some(lp) = env.get("LEAN_PATH").cloned() {
-        let mut seen = HashSet::new();
-        let mut parts = Vec::new();
-        for entry in lp.split(':') {
-            if entry.is_empty() {
-                continue;
-            }
-            let p = if Path::new(entry).is_absolute() {
-                PathBuf::from(entry)
-            } else {
-                project_dir.join(entry)
-            };
-            let canon = p.canonicalize().unwrap_or(p).to_string_lossy().to_string();
-            if seen.insert(canon.clone()) {
-                parts.push(canon);
-            }
-        }
-        env.insert("LEAN_PATH".to_string(), parts.join(":"));
+        let joined = dedup_colon(lp.split(':').filter(|e| !e.is_empty()).map(|e| {
+            let p = if Path::new(e).is_absolute() { PathBuf::from(e) } else { project_dir.join(e) };
+            canonical_or_self(&p).to_string_lossy().into_owned()
+        }));
+        env.insert("LEAN_PATH".to_string(), joined);
     }
 
     let sysroot = resolve_lean_sysroot(project_dir, &env);
@@ -1160,15 +766,11 @@ pub fn resolve_lake_env_once(
         env.insert("LEAN_SYSROOT".to_string(), sysroot.clone());
         let tc_bin = Path::new(&sysroot).join("bin");
         if tc_bin.is_dir() {
-            let tc_s = tc_bin.to_string_lossy().to_string();
-            let old_path = env.get("PATH").cloned().unwrap_or_default();
-            let mut parts = vec![tc_s];
-            for p in old_path.split(':') {
-                if !p.is_empty() && !parts.iter().any(|x| x == p) {
-                    parts.push(p.to_string());
-                }
-            }
-            env.insert("PATH".to_string(), parts.join(":"));
+            let old = env.get("PATH").cloned().unwrap_or_default();
+            let path = dedup_colon(
+                std::iter::once(tc_bin.to_string_lossy().into_owned()).chain(old.split(':').map(str::to_string)),
+            );
+            env.insert("PATH".to_string(), path);
         }
     }
 
@@ -1177,19 +779,15 @@ pub fn resolve_lake_env_once(
             env.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
-
-    let preload = std::env::var("LEAN_WORKER_LD_PRELOAD")
-        .ok()
-        .or_else(|| std::env::var("KIMINA_MIMALLOC_PRELOAD").ok())
-        .or_else(|| extra_dotenv.get("LEAN_WORKER_LD_PRELOAD").cloned())
-        .or_else(|| extra_dotenv.get("KIMINA_MIMALLOC_PRELOAD").cloned())
+    let preload = ["LEAN_WORKER_LD_PRELOAD", "KIMINA_MIMALLOC_PRELOAD"]
+        .into_iter()
+        .find_map(|k| std::env::var(k).ok())
+        .or_else(|| ["LEAN_WORKER_LD_PRELOAD", "KIMINA_MIMALLOC_PRELOAD"].into_iter().find_map(|k| extra_dotenv.get(k).cloned()))
         .unwrap_or_default();
     if !preload.trim().is_empty() {
         env.insert("LD_PRELOAD".to_string(), preload.trim().to_string());
     }
-
-    env.entry("LEAN_NUM_THREADS".to_string())
-        .or_insert_with(|| "1".to_string());
+    env.entry("LEAN_NUM_THREADS".to_string()).or_insert_with(|| "1".to_string());
     env
 }
 
@@ -1222,93 +820,63 @@ pub struct ReplCapabilities {
     pub infotree: Vec<&'static str>,
 }
 
-impl ReplCapabilities {
-    pub fn with_server_defaults(mut self) -> Self {
-        self.failure_goals = true;
-        self.lpt_batch_scheduling = true;
-        self.group_cancel = true;
-        self.per_request_options = true;
-        self.cache_enabled = true;
-        self.singleflight_enabled = true;
-        self.elastic_pool = true;
-        self.import_policy = vec!["exact", "promote_mathlib"];
-        self.infotree = vec!["full", "tactics", "original", "substantive", "failure_goals"];
-        self
-    }
-}
-
-pub fn probe_repl_capabilities(
+fn probe_repl_capabilities(
     repl_path: &Path,
     project_dir: &Path,
     env: &HashMap<String, String>,
     settings: &Settings,
     initial_dynlibs: &[PathBuf],
 ) -> (ReplCapabilities, Vec<PathBuf>) {
-    let mut caps = ReplCapabilities::default().with_server_defaults();
-    let repro = settings.is_repro_profile();
-    let mut active_dynlibs: Vec<PathBuf> = if repro {
-        Vec::new()
-    } else {
-        initial_dynlibs.to_vec()
+    let mut caps = ReplCapabilities {
+        failure_goals: true,
+        lpt_batch_scheduling: true,
+        group_cancel: true,
+        per_request_options: true,
+        cache_enabled: true,
+        singleflight_enabled: true,
+        elastic_pool: true,
+        import_policy: vec!["exact", "promote_mathlib"],
+        infotree: vec!["full", "tactics", "original", "substantive", "failure_goals"],
+        ..Default::default()
     };
+    let repro = settings.is_repro_profile();
+    let mut active_dynlibs = if repro { Vec::new() } else { initial_dynlibs.to_vec() };
 
-    let run_cap_probe = |dynlibs: &[PathBuf]| -> Option<serde_json::Value> {
+    let run_probe = |dynlibs: &[PathBuf]| -> Option<serde_json::Value> {
         let mut cmd = Command::new(repl_path);
         cmd.arg("--capabilities");
-        for so in dynlibs {
-            cmd.arg("--load-dynlib").arg(so);
-        }
-        let o = cmd
-            .current_dir(project_dir)
-            .env_clear()
-            .envs(env)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        if !o.status.success() {
-            return None;
-        }
-        serde_json::from_slice::<serde_json::Value>(&o.stdout).ok()
+        for so in dynlibs { cmd.arg("--load-dynlib").arg(so); }
+        let o = cmd.current_dir(project_dir).env_clear().envs(env).stdout(Stdio::piped()).stderr(Stdio::null()).output().ok()?;
+        o.status.success().then(|| serde_json::from_slice(&o.stdout).ok()).flatten()
     };
 
-    let mut cap_val = run_cap_probe(&active_dynlibs);
+    let mut cap_val = run_probe(&active_dynlibs);
     if cap_val.is_none() && !active_dynlibs.is_empty() {
         active_dynlibs.clear();
-        cap_val = run_cap_probe(&[]);
+        cap_val = run_probe(&[]);
     }
 
     if let Some(val) = cap_val {
-        let flag = |k: &str| val.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
-        caps.ndjson = flag("ndjson");
-        caps.ephemeral = flag("ephemeral");
-        caps.leak_env = flag("leak_env") || flag("leakEnv");
-        caps.rid_echo = flag("rid") || flag("rid_echo") || flag("ridEcho");
-        caps.heartbeats = flag("heartbeats");
-        caps.failure_goals_native =
-            flag("failure_goals") || flag("infotree_failure_goals") || flag("failureGoals");
-        caps.cancel_fd = flag("cancel_fd") || flag("cancelFd");
-        caps.load_dynlib = flag("load_dynlib") || flag("loadDynlib");
-        caps.fast_sorry_scan = flag("fast_sorry_scan") || flag("fast_sorry_prefilter");
-        caps.prefix_cache = flag("prefix_cache") || flag("prefixCache");
-        caps.sync_elab = flag("sync_elab") || flag("syncElab");
-        caps.deferred_drop = flag("deferred_drop") || flag("deferredDrop");
+        let any = |ks: &[&str]| ks.iter().any(|k| val.get(*k).and_then(serde_json::Value::as_bool).unwrap_or(false));
+        caps.ndjson = any(&["ndjson"]);
+        caps.ephemeral = any(&["ephemeral"]);
+        caps.leak_env = any(&["leak_env", "leakEnv"]);
+        caps.rid_echo = any(&["rid", "rid_echo", "ridEcho"]);
+        caps.heartbeats = any(&["heartbeats"]);
+        caps.failure_goals_native = any(&["failure_goals", "infotree_failure_goals", "failureGoals"]);
+        caps.cancel_fd = any(&["cancel_fd", "cancelFd"]);
+        caps.load_dynlib = any(&["load_dynlib", "loadDynlib"]);
+        caps.fast_sorry_scan = any(&["fast_sorry_scan", "fast_sorry_prefilter"]);
+        caps.prefix_cache = any(&["prefix_cache", "prefixCache"]);
+        caps.sync_elab = any(&["sync_elab", "syncElab"]);
+        caps.deferred_drop = any(&["deferred_drop", "deferredDrop"]);
 
         if !repro && caps.load_dynlib && !active_dynlibs.is_empty() {
-            let githash = val.get("lean_githash").and_then(|v| v.as_str());
-            if let Some(gh) = githash {
-                if !gh.is_empty() {
-                    active_dynlibs = resolve_dynlib_paths(settings, Some(gh));
-                }
+            if let Some(gh) = val.get("lean_githash").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()) {
+                active_dynlibs = resolve_dynlib_paths(settings, Some(gh));
             }
-            let failed_empty = val
-                .get("failed_dynlibs")
-                .and_then(|v| v.as_array())
-                .map_or(true, Vec::is_empty);
-            let loaded_ok = val
-                .get("loaded_dynlibs")
-                .and_then(|v| v.as_array())
-                .map_or(false, |a| !a.is_empty());
+            let failed_empty = val.get("failed_dynlibs").and_then(serde_json::Value::as_array).map_or(true, Vec::is_empty);
+            let loaded_ok = val.get("loaded_dynlibs").and_then(serde_json::Value::as_array).map_or(false, |a| !a.is_empty());
             if failed_empty && loaded_ok && !active_dynlibs.is_empty() {
                 if let Some(sha) = compute_dynlib_fingerprint(&active_dynlibs) {
                     caps.native_tactics = true;
@@ -1320,31 +888,12 @@ pub fn probe_repl_capabilities(
         } else {
             active_dynlibs.clear();
         }
-
-        caps.bwrap_available = Command::new("bwrap")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        caps.bwrap_available = cmd_ok("bwrap", "--version");
         return (caps, active_dynlibs);
     }
 
-    let help = Command::new(repl_path)
-        .arg("--help")
-        .current_dir(project_dir)
-        .env_clear()
-        .envs(env)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output();
-    if let Ok(o) = help {
-        let txt = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&o.stdout),
-            String::from_utf8_lossy(&o.stderr)
-        );
+    if let Ok(o) = Command::new(repl_path).arg("--help").current_dir(project_dir).env_clear().envs(env).stdout(Stdio::piped()).stderr(Stdio::piped()).output() {
+        let txt = format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
         caps.ndjson = txt.contains("--ndjson");
         caps.leak_env = txt.contains("--leak-env");
         caps.load_dynlib = txt.contains("--load-dynlib");
@@ -1356,7 +905,7 @@ pub fn probe_repl_capabilities(
     (caps, active_dynlibs)
 }
 
-pub fn build_bwrap_prefix(
+fn build_bwrap_prefix(
     settings: &Settings,
     project_dir: &Path,
     repl_path: &Path,
@@ -1364,74 +913,36 @@ pub fn build_bwrap_prefix(
     env: &HashMap<String, String>,
 ) -> Vec<String> {
     let mode = settings.sandbox_mode.trim().to_ascii_lowercase();
-    if mode.is_empty() || mode == "off" || mode == "none" || mode == "false" {
+    if matches!(mode.as_str(), "" | "off" | "none" | "false") {
         return Vec::new();
     }
-    if Command::new("bwrap")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_or(true, |s| !s.success())
-    {
+    if !cmd_ok("bwrap", "--version") {
         panic!("LEAN_SERVER_SANDBOX_MODE={mode:?} requested, but `bwrap` binary is unavailable");
     }
-    let mut args: Vec<String> = vec![
-        "bwrap".to_string(),
-        "--die-with-parent".to_string(),
-        "--unshare-net".to_string(),
-        "--unshare-ipc".to_string(),
-        "--unshare-uts".to_string(),
-        "--proc".to_string(),
-        "/proc".to_string(),
-        "--dev".to_string(),
-        "/dev".to_string(),
-        "--tmpfs".to_string(),
-        "/tmp".to_string(),
-    ];
-    let mut ro_binds: Vec<PathBuf> = vec![
-        PathBuf::from("/usr"),
-        PathBuf::from("/lib"),
-        PathBuf::from("/lib64"),
-        PathBuf::from("/bin"),
-        PathBuf::from("/etc/alternatives"),
-        project_dir.to_path_buf(),
-    ];
-    if let Some(p) = repl_path.parent() {
-        ro_binds.push(p.to_path_buf());
-    }
-    for so in dynlib_paths {
-        if let Some(p) = so.parent() {
-            ro_binds.push(p.to_path_buf());
-        }
-    }
-    if let Some(sys) = env.get("LEAN_SYSROOT") {
-        ro_binds.push(PathBuf::from(sys));
-    }
+    let mut args: Vec<String> = [
+        "bwrap", "--die-with-parent", "--unshare-net", "--unshare-ipc", "--unshare-uts",
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+    ].into_iter().map(String::from).collect();
+
+    let mut ro_binds: Vec<PathBuf> = ["/usr", "/lib", "/lib64", "/bin", "/etc/alternatives"].into_iter().map(PathBuf::from).collect();
+    ro_binds.push(project_dir.to_path_buf());
+    ro_binds.extend(repl_path.parent().map(Path::to_path_buf));
+    ro_binds.extend(dynlib_paths.iter().filter_map(|so| so.parent().map(Path::to_path_buf)));
+    ro_binds.extend(env.get("LEAN_SYSROOT").map(PathBuf::from));
     if let Ok(home) = std::env::var("HOME") {
         let elan = PathBuf::from(home).join(".elan");
-        if elan.is_dir() {
-            ro_binds.push(elan);
-        }
+        if elan.is_dir() { ro_binds.push(elan); }
     }
-    for extra in settings.sandbox_extra_ro.split(':') {
-        let s = extra.trim();
-        if !s.is_empty() {
-            ro_binds.push(PathBuf::from(s));
-        }
-    }
-    let mut seen: HashSet<PathBuf> = HashSet::new();
+    ro_binds.extend(settings.sandbox_extra_ro.split(':').map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from));
+
+    let mut seen = HashSet::new();
     for p in ro_binds {
         if p.exists() && seen.insert(p.clone()) {
-            let s = p.to_string_lossy().to_string();
-            args.push("--ro-bind".to_string());
-            args.push(s.clone());
-            args.push(s);
+            let s = p.to_string_lossy().into_owned();
+            args.extend(["--ro-bind".to_string(), s.clone(), s]);
         }
     }
-    args.push("--chdir".to_string());
-    args.push(project_dir.to_string_lossy().to_string());
-    args.push("--".to_string());
+    args.extend(["--chdir".to_string(), project_dir.to_string_lossy().into_owned(), "--".to_string()]);
     args
 }
 
@@ -1456,73 +967,38 @@ impl ReplLaunchSpec {
         let mut env = resolve_lake_env_once(&settings.project_dir, &settings.extra_dotenv);
         if !repro {
             for &(k, v) in DEFAULT_MIMALLOC_ENV {
-                let effective = std::env::var(k)
-                    .ok()
-                    .or_else(|| settings.extra_dotenv.get(k).cloned())
-                    .unwrap_or_else(|| v.to_string());
-                env.entry(k.to_string()).or_insert(effective);
+                let eff = std::env::var(k).ok().or_else(|| settings.extra_dotenv.get(k).cloned()).unwrap_or_else(|| v.to_string());
+                env.entry(k.to_string()).or_insert(eff);
             }
         }
 
-        let canonical_repl = settings
-            .repl_path
-            .canonicalize()
-            .unwrap_or_else(|_| settings.repl_path.clone());
+        let canonical_repl = canonical_or_self(&settings.repl_path);
         let (mut exec_repl, mut repl_huge) = if repro {
             (canonical_repl.clone(), false)
         } else {
-            resolve_hugetext_path(
-                &canonical_repl,
-                &settings.hugetext_dir,
-                &settings.hugetext_repl,
-                true,
-            )
+            resolve_hugetext_path(&canonical_repl, &settings.hugetext_dir, &settings.hugetext_repl, true)
         };
 
         let cand_dynlibs = resolve_dynlib_paths(settings, None);
-        let (mut caps, mut active_dynlibs) =
-            probe_repl_capabilities(&exec_repl, &settings.project_dir, &env, settings, &cand_dynlibs);
+        let (mut caps, mut active_dynlibs) = probe_repl_capabilities(&exec_repl, &settings.project_dir, &env, settings, &cand_dynlibs);
         if exec_repl != canonical_repl && !caps.ndjson {
             exec_repl = canonical_repl.clone();
             repl_huge = false;
-            let (fallback_caps, fallback_libs) = probe_repl_capabilities(
-                &exec_repl,
-                &settings.project_dir,
-                &env,
-                settings,
-                &cand_dynlibs,
-            );
-            caps = fallback_caps;
-            active_dynlibs = fallback_libs;
+            (caps, active_dynlibs) = probe_repl_capabilities(&exec_repl, &settings.project_dir, &env, settings, &cand_dynlibs);
         }
 
-        let mut any_lib_huge = false;
-        let mut final_dynlibs = Vec::with_capacity(active_dynlibs.len());
+        let (mut any_lib_huge, mut final_dynlibs) = (false, Vec::with_capacity(active_dynlibs.len()));
         if !repro && caps.native_tactics {
             for so in active_dynlibs {
-                let (staged, huge) =
-                    resolve_hugetext_path(&so, &settings.hugetext_dir, "", false);
+                let (staged, huge) = resolve_hugetext_path(&so, &settings.hugetext_dir, "", false);
                 any_lib_huge |= huge;
                 final_dynlibs.push(staged);
             }
         }
         caps.hugetext_active = !repro && (repl_huge || any_lib_huge);
 
-        let bwrap_prefix = build_bwrap_prefix(
-            settings,
-            &settings.project_dir,
-            &exec_repl,
-            &final_dynlibs,
-            &env,
-        );
-        let use_taskset = cfg!(target_os = "linux")
-            && Command::new("taskset")
-                .arg("--version")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
+        let bwrap_prefix = build_bwrap_prefix(settings, &settings.project_dir, &exec_repl, &final_dynlibs, &env);
+        let use_taskset = cfg!(target_os = "linux") && cmd_ok("taskset", "--version");
         let use_prefix_cache = settings.prefix_cache && caps.prefix_cache && !repro;
         if repro || !use_prefix_cache {
             env.insert("LEAN_REPL_PREFIX_CACHE_DOCS".to_string(), "0".to_string());
@@ -1530,16 +1006,10 @@ impl ReplLaunchSpec {
         if repro {
             env.insert("LEAN_SERVER_PROFILE".to_string(), "repro".to_string());
         }
-        let protocol = if caps.ndjson {
-            "ndjson"
-        } else {
-            "pretty_double_newline"
-        };
         let mut worker_cpus = topology.physical_cpus.clone();
-        if settings.allow_smt {
-            worker_cpus.extend_from_slice(&topology.smt_cpus);
-        }
+        if settings.allow_smt { worker_cpus.extend_from_slice(&topology.smt_cpus); }
 
+        let protocol = if caps.ndjson { "ndjson" } else { "pretty_double_newline" };
         Self {
             repl_path: exec_repl,
             canonical_repl_path: canonical_repl,
@@ -1547,8 +1017,8 @@ impl ReplLaunchSpec {
             env,
             dynlib_paths: final_dynlibs,
             bwrap_prefix,
-            caps,
             protocol,
+            caps,
             worker_cpus,
             use_taskset,
             use_prefix_cache,
@@ -1556,47 +1026,38 @@ impl ReplLaunchSpec {
     }
 }
 
-pub fn format_python_sorted_json(v: &serde_json::Value) -> String {
-    let mut out = String::new();
-    write_python_json(v, &mut out);
-    out
-}
-
-fn write_python_json(v: &serde_json::Value, out: &mut String) {
-    match v {
-        serde_json::Value::Null => out.push_str("null"),
-        serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        serde_json::Value::Number(n) => out.push_str(&n.to_string()),
-        serde_json::Value::String(s) => {
-            out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()));
-        }
-        serde_json::Value::Array(arr) => {
-            out.push('[');
-            for (idx, item) in arr.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
+fn format_python_sorted_json(v: &serde_json::Value) -> String {
+    fn write(v: &serde_json::Value, out: &mut String) {
+        match v {
+            serde_json::Value::Null => out.push_str("null"),
+            serde_json::Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            serde_json::Value::Number(n) => out.push_str(&n.to_string()),
+            serde_json::Value::String(s) => out.push_str(&serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())),
+            serde_json::Value::Array(arr) => {
+                out.push('[');
+                for (i, item) in arr.iter().enumerate() {
+                    if i > 0 { out.push_str(", "); }
+                    write(item, out);
                 }
-                write_python_json(item, out);
+                out.push(']');
             }
-            out.push(']');
-        }
-        serde_json::Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            out.push('{');
-            for (idx, k) in keys.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(", ");
+            serde_json::Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (i, k) in keys.iter().enumerate() {
+                    if i > 0 { out.push_str(", "); }
+                    out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string()));
+                    out.push_str(": ");
+                    if let Some(val) = map.get(*k) { write(val, out); }
                 }
-                out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string()));
-                out.push_str(": ");
-                if let Some(val) = map.get(*k) {
-                    write_python_json(val, out);
-                }
+                out.push('}');
             }
-            out.push('}');
         }
     }
+    let mut out = String::new();
+    write(v, &mut out);
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -1619,82 +1080,53 @@ pub struct HealthPins {
 }
 
 fn options_to_json(opts: &BTreeMap<String, OptionValue>) -> serde_json::Value {
-    let mut map = serde_json::Map::new();
-    for (k, v) in opts {
-        let jv = match v {
-            OptionValue::Bool(b) => serde_json::Value::Bool(*b),
-            OptionValue::Int(u) => serde_json::Value::from(*u),
-            OptionValue::Str(s) => serde_json::Value::String(s.clone()),
-        };
-        map.insert(k.clone(), jv);
-    }
-    serde_json::Value::Object(map)
+    serde_json::Value::Object(
+        opts.iter()
+            .map(|(k, v)| {
+                let jv = match v {
+                    OptionValue::Bool(b) => serde_json::Value::Bool(*b),
+                    OptionValue::Int(u) => serde_json::Value::from(*u),
+                    OptionValue::Str(s) => serde_json::Value::String(s.clone()),
+                };
+                (k.clone(), jv)
+            })
+            .collect(),
+    )
 }
 
 pub fn resolve_static_health_pins(
     settings: &Settings,
     launch_spec: &ReplLaunchSpec,
 ) -> (HealthPins, BTreeMap<String, OptionValue>, String) {
-    let raw_tc = read_lean_toolchain_raw(&settings.project_dir);
-    let lean_toolchain = if raw_tc.is_empty() {
-        settings.lean_version.clone()
-    } else {
-        raw_tc
-    };
-    let lean_version = if let Some((_, ver)) = lean_toolchain.rsplit_once(':') {
-        ver.trim().to_string()
-    } else {
-        lean_toolchain.clone()
-    };
-
-    let project_git_sha_raw = read_git_head_sha(&settings.project_dir);
-    let project_git_sha = if project_git_sha_raw.is_empty() {
-        "unknown".to_string()
-    } else {
-        project_git_sha_raw
-    };
-    let manifest_rev = read_manifest_mathlib_rev(&settings.project_dir);
-    let mathlib_rev = if !manifest_rev.is_empty() {
-        manifest_rev
-    } else if settings.project_dir.join("Mathlib.lean").is_file() {
-        project_git_sha.clone()
-    } else {
-        "unknown".to_string()
-    };
-
-    let mut repl_git_sha = settings
-        .repl_path
-        .ancestors()
-        .find(|p| p.join(".git").exists())
-        .map(read_git_head_sha)
+    let raw_tc = fs::read_to_string(settings.project_dir.join("lean-toolchain"))
+        .map(|s| s.trim().to_string())
         .unwrap_or_default();
+    let lean_toolchain = non_empty_or(raw_tc, &settings.lean_version);
+    let lean_version = lean_toolchain.rsplit_once(':').map_or_else(|| lean_toolchain.clone(), |(_, v)| v.trim().to_string());
+
+    let project_git_sha = non_empty_or(read_git_head_sha(&settings.project_dir), "unknown");
+    let manifest_rev = read_manifest_mathlib_rev(&settings.project_dir);
+    let is_mathlib = settings.project_dir.join("Mathlib.lean").is_file();
+    let mathlib_rev = if !manifest_rev.is_empty() { manifest_rev }
+    else if is_mathlib { project_git_sha.clone() }
+    else { "unknown".to_string() };
+
+    let mut repl_git_sha = settings.repl_path.ancestors().find(|p| p.join(".git").exists()).map(read_git_head_sha).unwrap_or_default();
     if repl_git_sha.is_empty() {
-        if let Some(sibling_repl) = settings.project_dir.parent().map(|p| p.join("repl")) {
-            if sibling_repl.is_dir() {
-                repl_git_sha = read_git_head_sha(&sibling_repl);
-            }
+        if let Some(sib) = settings.project_dir.parent().map(|p| p.join("repl")).filter(|p| p.is_dir()) {
+            repl_git_sha = read_git_head_sha(&sib);
         }
     }
-    if repl_git_sha.is_empty() {
-        repl_git_sha = "unknown".to_string();
-    }
+    let repl_git_sha = non_empty_or(repl_git_sha, "unknown");
 
-    let base_ws_fp = compute_workspace_fingerprint(
-        &settings.project_dir,
-        &launch_spec.canonical_repl_path,
-        &lean_version,
-    );
+    let base_ws_fp = compute_workspace_fingerprint(&settings.project_dir, &launch_spec.canonical_repl_path, &lean_version);
     let norm_profile = settings.normalized_profile().to_string();
     let native_tactics_sha = if launch_spec.caps.native_tactics && norm_profile != "repro" {
         launch_spec.caps.native_tactics_sha.clone()
     } else {
         String::new()
     };
-    let effective_cache_ws_fp = if !native_tactics_sha.is_empty() {
-        format!("{base_ws_fp}|nt={native_tactics_sha}")
-    } else {
-        base_ws_fp.clone()
-    };
+    let effective_cache_ws_fp = if native_tactics_sha.is_empty() { base_ws_fp.clone() } else { format!("{base_ws_fp}|nt={native_tactics_sha}") };
 
     let lake_opts_json = options_to_json(&parse_lakefile_lean_options(&settings.project_dir));
     let default_options = settings.resolve_default_options();
@@ -1702,23 +1134,12 @@ pub fn resolve_static_health_pins(
 
     let caps = &launch_spec.caps;
     let cap_tags: Vec<&str> = [
-        ("ndjson", caps.ndjson),
-        ("ephemeral", caps.ephemeral),
-        ("leak_env", caps.leak_env),
-        ("rid_echo", caps.rid_echo),
-        ("heartbeats", caps.heartbeats),
-        ("failure_goals", caps.failure_goals_native),
-        ("cancel_fd", caps.cancel_fd),
+        ("ndjson", caps.ndjson), ("ephemeral", caps.ephemeral), ("leak_env", caps.leak_env),
+        ("rid_echo", caps.rid_echo), ("heartbeats", caps.heartbeats),
+        ("failure_goals", caps.failure_goals_native), ("cancel_fd", caps.cancel_fd),
         ("native_tactics", caps.native_tactics),
-    ]
-    .into_iter()
-    .filter_map(|(k, on)| on.then_some(k))
-    .collect();
-    let repl_mode = if cap_tags.is_empty() {
-        "stock".to_string()
-    } else {
-        cap_tags.join("+")
-    };
+    ].into_iter().filter_map(|(k, on)| on.then_some(k)).collect();
+    let repl_mode = if cap_tags.is_empty() { "stock".to_string() } else { cap_tags.join("+") };
     let repl_version = if repl_git_sha != "unknown" {
         format!("{} ({repl_mode})", &repl_git_sha[..repl_git_sha.len().min(12)])
     } else {
@@ -1726,77 +1147,38 @@ pub fn resolve_static_health_pins(
     };
     let server_version = env!("CARGO_PKG_VERSION").to_string();
     let verifier_version = format!("kimina-rs-{server_version}");
-    let proj_name = settings
-        .project_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("workspace");
-    let proj_kind = if settings.project_dir.join("Mathlib.lean").is_file() {
-        "mathlib"
-    } else {
-        "lake-project"
-    };
+    let proj_name = settings.project_dir.file_name().and_then(|s| s.to_str()).unwrap_or("workspace");
 
     let pins_core = serde_json::json!({
         "semantics_version": SEMANTICS_VERSION,
-        "server": {
-            "name": "leanpool",
-            "version": server_version,
-            "verifier_version": verifier_version,
-            "api": ["kimina-v2", "kimina-v1-verify"],
-        },
-        "lean": {
-            "version": lean_version,
-            "toolchain": lean_toolchain,
-        },
+        "server": { "name": "leanpool", "version": server_version, "verifier_version": verifier_version, "api": ["kimina-v2", "kimina-v1-verify"] },
+        "lean": { "version": lean_version, "toolchain": lean_toolchain },
         "project": {
-            "name": proj_name,
-            "kind": proj_kind,
-            "git_sha": project_git_sha,
-            "mathlib_rev": mathlib_rev,
-            "workspace_fingerprint": base_ws_fp,
-            "lake_lean_options": lake_opts_json,
+            "name": proj_name, "kind": if is_mathlib { "mathlib" } else { "lake-project" },
+            "git_sha": project_git_sha, "mathlib_rev": mathlib_rev,
+            "workspace_fingerprint": base_ws_fp, "lake_lean_options": lake_opts_json,
         },
         "repl": {
             "kind": if cap_tags.is_empty() { "stock-repl" } else { "patched-repl" },
-            "git_sha": repl_git_sha,
-            "protocol": launch_spec.protocol,
-            "native_tactics_sha": native_tactics_sha,
+            "git_sha": repl_git_sha, "protocol": launch_spec.protocol, "native_tactics_sha": native_tactics_sha,
         },
         "defaults": {
-            "profile": norm_profile,
-            "options": default_opts_json,
-            "import_policy": "exact",
+            "profile": norm_profile, "options": default_opts_json, "import_policy": "exact",
             "header_alias": if settings.header_alias_enabled { settings.header_alias_mode.as_str() } else { "exact" },
             "strict_imports": true,
         },
     });
 
-    let canon = format_python_sorted_json(&pins_core);
-    let fp = format!("b2b128:{}", blake2b_hex(canon.as_bytes(), 16));
-
-    let mut pins_full = match pins_core {
-        serde_json::Value::Object(m) => m,
-        _ => serde_json::Map::new(),
-    };
+    let fp = format!("b2b128:{}", blake2b_hex(format_python_sorted_json(&pins_core).as_bytes(), 16));
+    let mut pins_full = match pins_core { serde_json::Value::Object(m) => m, _ => serde_json::Map::new() };
     pins_full.insert("fingerprint".to_string(), serde_json::Value::String(fp.clone()));
 
     let pins = HealthPins {
-        fingerprint: fp,
-        verifier_version,
-        server_version,
-        lean_version,
-        lean_toolchain,
-        mathlib_rev,
-        project_dir: settings.project_dir.to_string_lossy().to_string(),
-        project_git_sha,
-        repl_bin: launch_spec.repl_path.to_string_lossy().to_string(),
-        repl_version,
-        workspace_fingerprint: base_ws_fp,
-        profile: norm_profile,
-        protocol: launch_spec.protocol.to_string(),
-        lake_lean_options: lake_opts_json,
-        pins_obj: serde_json::Value::Object(pins_full),
+        fingerprint: fp, verifier_version, server_version, lean_version, lean_toolchain, mathlib_rev,
+        project_dir: settings.project_dir.to_string_lossy().into_owned(),
+        project_git_sha, repl_bin: launch_spec.repl_path.to_string_lossy().into_owned(), repl_version,
+        workspace_fingerprint: base_ws_fp, profile: norm_profile, protocol: launch_spec.protocol.to_string(),
+        lake_lean_options: lake_opts_json, pins_obj: serde_json::Value::Object(pins_full),
     };
     (pins, default_options, effective_cache_ws_fp)
 }
@@ -1813,10 +1195,7 @@ pub fn random_hex(n_bytes: usize) -> String {
 }
 
 pub fn now_unix_s() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_secs_f64()
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs_f64()
 }
 
 #[cfg(test)]
@@ -1832,15 +1211,11 @@ mod tests {
 
     #[test]
     fn test_python_sorted_json_and_cpu_list() {
-        let mut m = serde_json::Map::new();
-        m.insert("b".to_string(), serde_json::Value::Null);
-        m.insert("a".to_string(), serde_json::Value::String("x".to_string()));
-        assert_eq!(
-            format_python_sorted_json(&serde_json::Value::Object(m)),
-            "{\"a\": \"x\", \"b\": null}"
-        );
+        let m = serde_json::Map::from_iter([
+            ("b".to_string(), serde_json::Value::Null),
+            ("a".to_string(), serde_json::Value::String("x".to_string())),
+        ]);
+        assert_eq!(format_python_sorted_json(&serde_json::Value::Object(m)), "{\"a\": \"x\", \"b\": null}");
         assert_eq!(parse_cpu_list("0-2,5,4-5"), vec![0, 1, 2, 4, 5]);
-        assert_eq!(parse_mem_mb("8G"), Some(8192));
-        assert_eq!(parse_mem_mb("2400M"), Some(2400));
     }
 }

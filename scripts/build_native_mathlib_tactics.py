@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Build a self-contained curated native Mathlib tactics `.so` (`Lean.loadDynlib`) + optional A/B check."""
+"""Build a self-contained curated native Mathlib tactics `.so` (`Lean.loadDynlib`) + optional A/B benchmark."""
 
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import concurrent.futures
 import ctypes
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import shlex
 import statistics
@@ -16,19 +18,16 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import deque
-from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO_ROOT / "server"))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 DEFAULT_TACTIC_ROOTS = (
-    "Mathlib.Tactic.Ring", "Mathlib.Tactic.Linarith", "Mathlib.Tactic.FieldSimp",
-    "Mathlib.Tactic.GCongr", "Mathlib.Tactic.Positivity", "Mathlib.Tactic.NormNum",
-    "Mathlib.Tactic.Abel", "Mathlib.Tactic.LinearCombination", "Mathlib.Tactic.Group",
-    "Mathlib.Tactic.Tauto", "Mathlib.Tactic.Zify", "Mathlib.Tactic.Qify",
-    "Mathlib.Tactic.Rify", "Mathlib.Tactic.CancelDenoms", "Aesop",
+    "Mathlib.Tactic.Ring", "Mathlib.Tactic.Linarith", "Mathlib.Tactic.FieldSimp", "Mathlib.Tactic.GCongr", "Mathlib.Tactic.Positivity",
+    "Mathlib.Tactic.NormNum", "Mathlib.Tactic.Abel", "Mathlib.Tactic.LinearCombination", "Mathlib.Tactic.Group", "Mathlib.Tactic.Tauto",
+    "Mathlib.Tactic.Zify", "Mathlib.Tactic.Qify", "Mathlib.Tactic.Rify", "Mathlib.Tactic.CancelDenoms", "Aesop",
 )
 _EXPORT_INIT_RE = re.compile(rb"LEAN_EXPORT\s+lean_object\*\s+initialize_([A-Za-z0-9_]+)\(")
 _DEP_INIT_RE = re.compile(rb"lean_object\*\s+(?:runtime_|meta_)?initialize_([A-Za-z0-9_]+)\(uint8_t")
@@ -53,9 +52,7 @@ def _read_exported_init_sym(c_file: Path) -> tuple[str | None, Path]:
         with open(c_file, "rb") as f:
             if sz > 16384:
                 f.seek(sz - 16384)
-            m = _EXPORT_INIT_RE.search(f.read())
-        if not m and sz > 16384:
-            m = _EXPORT_INIT_RE.search(c_file.read_bytes())
+            m = _EXPORT_INIT_RE.search(f.read()) or (_EXPORT_INIT_RE.search(c_file.read_bytes()) if sz > 16384 else None)
         return (m.group(1).decode("ascii"), c_file) if m else (None, c_file)
     except OSError:
         return None, c_file
@@ -65,14 +62,8 @@ def compute_c_level_closure(project_dir: Path, roots: list[str], *, jobs: int = 
     bases = [b for b in (project_dir / ".lake/build/ir",) if b.is_dir()]
     if (pkgs := project_dir / ".lake/packages").is_dir():
         bases.extend(p / ".lake/build/ir" for p in sorted(pkgs.iterdir()) if (p / ".lake/build/ir").is_dir())
-    mod_to_c: dict[str, Path] = {}
-    all_c: list[Path] = []
-    for base in bases:
-        for cf in base.rglob("*.c"):
-            mod_to_c.setdefault(".".join(cf.relative_to(base).with_suffix("").parts), cf)
-            all_c.append(cf)
-
-    sym_to_c: dict[str, Path] = {}
+    mod_to_c, sym_to_c = {}, {}
+    all_c = [cf for base in bases for cf in base.rglob("*.c") if mod_to_c.setdefault(".".join(cf.relative_to(base).with_suffix("").parts), cf)]
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, max(4, jobs))) as pool:
         for sym, cf in pool.map(_read_exported_init_sym, all_c):
             if sym:
@@ -86,24 +77,14 @@ def compute_c_level_closure(project_dir: Path, roots: list[str], *, jobs: int = 
         elif (s := c_to_sym[cf]) not in visited:
             q.append(s)
     while q:
-        if (sym := q.popleft()) in visited or sym not in sym_to_c:
-            continue
-        visited.add(sym)
-        ordered.append((sym, cf := sym_to_c[sym]))
-        try:
-            data = cf.read_bytes()
-        except OSError:
-            continue
-        q.extend(d for m in _DEP_INIT_RE.finditer(data) if (d := m.group(1).decode("ascii")) not in visited and d in sym_to_c)
+        if (sym := q.popleft()) not in visited and sym in sym_to_c:
+            visited.add(sym)
+            ordered.append((sym, cf := sym_to_c[sym]))
+            try:
+                q.extend(d for m in _DEP_INIT_RE.finditer(cf.read_bytes()) if (d := m.group(1).decode("ascii")) not in visited and d in sym_to_c)
+            except OSError:
+                continue
     return ordered, missing
-
-
-def probe_supported_opt_flags(leanc: Path, env: dict[str, str], requested_flags: list[str]) -> list[str]:
-    with tempfile.TemporaryDirectory(prefix="leanc_probe_") as td:
-        c_file, o_file = Path(td) / "probe.c", Path(td) / "probe.o"
-        c_file.write_text("int _probe_opt(int x) { return x + 1; }\n", encoding="utf-8")
-        r = subprocess.run([str(leanc), "-c", "-fPIC", *requested_flags, str(c_file), "-o", str(o_file)], env=env, capture_output=True)
-        return list(requested_flags) if r.returncode == 0 and o_file.is_file() else ["-O3"]
 
 
 def verify_rtld_now(so_path: Path, lean_sysroot: Path) -> tuple[bool, str]:
@@ -118,18 +99,7 @@ def verify_rtld_now(so_path: Path, lean_sysroot: Path) -> tuple[bool, str]:
         return False, str(exc)
 
 
-def _git_head(project_dir: Path) -> str:
-    try:
-        r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=project_dir, capture_output=True, text=True, timeout=5)
-        return r.stdout.strip() if r.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError):
-        return ""
-
-
-def build_shared_library(
-    project_dir: Path, repl_bin: Path, roots: list[str], output_dir: Path,
-    *, opt_flags: list[str], jobs: int = 32, dry_run: bool = False,
-) -> dict[str, Any]:
+def build_shared_library(project_dir: Path, repl_bin: Path, roots: list[str], output_dir: Path, *, opt_flags: list[str], jobs: int = 16, dry_run: bool = False) -> dict[str, Any]:
     t0 = time.monotonic()
     project_dir, repl_bin, output_dir = project_dir.resolve(), repl_bin.resolve(), output_dir.resolve()
     closure, missing = compute_c_level_closure(project_dir, roots, jobs=jobs)
@@ -138,12 +108,16 @@ def build_shared_library(
     if dry_run:
         return {"dry_run": True, "roots": roots, "closure_count": len(closure), "sample_syms": [s for s, _ in closure[:15]]}
 
-    from lean_env import compute_workspace_fingerprint, read_manifest_mathlib_rev, resolve_lake_env_once
+    from server.lean_env import compute_workspace_fingerprint, read_manifest_mathlib_rev, resolve_lake_env_once
 
     env = resolve_lake_env_once(str(project_dir))
-    sysroot = Path(env["LEAN_SYSROOT"])
-    leanc = sysroot / "bin/leanc"
-    effective_flags = probe_supported_opt_flags(leanc, env, opt_flags)
+    sysroot, leanc = Path(env["LEAN_SYSROOT"]), Path(env["LEAN_SYSROOT"]) / "bin/leanc"
+    with tempfile.TemporaryDirectory(prefix="leanc_probe_") as td:
+        c_file, o_file = Path(td) / "probe.c", Path(td) / "probe.o"
+        c_file.write_text("int _probe_opt(int x) { return x + 1; }\n", encoding="utf-8")
+        r = subprocess.run([str(leanc), "-c", "-fPIC", *opt_flags, str(c_file), "-o", str(o_file)], env=env, capture_output=True)
+        effective_flags = list(opt_flags) if r.returncode == 0 and o_file.is_file() else ["-O3"]
+
     obj_root = output_dir / "obj"
     obj_root.mkdir(parents=True, exist_ok=True)
     t_c0 = time.monotonic()
@@ -151,20 +125,16 @@ def build_shared_library(
     def compile_one(item: tuple[str, Path]) -> Path:
         sym, cf = item
         out_o = obj_root / f"{sym}.o"
-        if out_o.is_file() and out_o.stat().st_mtime >= cf.stat().st_mtime:
-            return out_o
-        r = subprocess.run([str(leanc), "-c", "-fPIC", "-DLEAN_EXPORTING", *effective_flags, str(cf), "-o", str(out_o)], cwd=project_dir, env=env, capture_output=True, text=True)
-        if r.returncode != 0:
-            raise RuntimeError(f"leanc failed on {sym}: {r.stderr[:400]}")
+        if not (out_o.is_file() and out_o.stat().st_mtime >= cf.stat().st_mtime):
+            res = subprocess.run([str(leanc), "-c", "-fPIC", "-DLEAN_EXPORTING", *effective_flags, str(cf), "-o", str(out_o)], cwd=project_dir, env=env, capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError(f"leanc failed on {sym}: {res.stderr[:400]}")
         return out_o
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         objs = list(pool.map(compile_one, closure))
-    compile_s = time.monotonic() - t_c0
-
-    fp = compute_workspace_fingerprint(str(project_dir), str(repl_bin))
-    so_path, rsp_path = output_dir / f"libmathlib_tactics_{fp}.so", output_dir / f".link_{fp}.rsp"
-    t_l0 = time.monotonic()
+    compile_s, fp = time.monotonic() - t_c0, compute_workspace_fingerprint(str(project_dir), str(repl_bin))
+    so_path, rsp_path, t_l0 = output_dir / f"libmathlib_tactics_{fp}.so", output_dir / f".link_{fp}.rsp", time.monotonic()
     try:
         rsp_path.write_text("\n".join(str(o) for o in objs) + "\n", encoding="utf-8")
         subprocess.run([str(leanc), "-shared", "-o", str(so_path), f"@{rsp_path}", f"-Wl,-rpath,{sysroot / 'lib/lean'}"], cwd=project_dir, env=env, check=True)
@@ -175,20 +145,15 @@ def build_shared_library(
     ok, msg = verify_rtld_now(so_path, sysroot)
     if not ok:
         raise RuntimeError(f"RTLD_NOW failed on {so_path}: {msg}")
-
     caps = json.loads(subprocess.run([str(repl_bin), "--load-dynlib", str(so_path), "--capabilities"], cwd=project_dir, env=env, input="", capture_output=True, text=True, timeout=15, check=True).stdout.strip())
     if str(so_path.resolve()) not in (caps.get("loaded_dynlibs") or []) or caps.get("failed_dynlibs"):
         raise RuntimeError(f"REPL --capabilities failed to attest {so_path}: {caps}")
 
-    with open(so_path, "rb") as f:
-        so_sha = hashlib.file_digest(f, "sha256").hexdigest()
+    git_rev = subprocess.run(["git", "rev-parse", "HEAD"], cwd=project_dir, capture_output=True, text=True)
     meta = {
-        "lean_githash": str(caps.get("lean_githash") or ""),
-        "mathlib_rev": read_manifest_mathlib_rev(str(project_dir)) or _git_head(project_dir),
-        "workspace_fingerprint": fp, "opt_flags": effective_flags, "roots": roots,
-        "modules_count": len(closure), "so_bytes": so_path.stat().st_size,
-        "sha256": so_sha, "rtld_now_verified": True,
-        "compile_s": round(compile_s, 2), "link_s": round(link_s, 2), "total_s": round(time.monotonic() - t0, 2),
+        "lean_githash": str(caps.get("lean_githash") or ""), "mathlib_rev": read_manifest_mathlib_rev(str(project_dir)) or (git_rev.stdout.strip() if git_rev.returncode == 0 else ""),
+        "workspace_fingerprint": fp, "opt_flags": effective_flags, "roots": roots, "modules_count": len(closure), "so_bytes": so_path.stat().st_size,
+        "sha256": hashlib.sha256(so_path.read_bytes()).hexdigest(), "rtld_now_verified": True, "compile_s": round(compile_s, 2), "link_s": round(link_s, 2), "total_s": round(time.monotonic() - t0, 2),
     }
     meta_path = Path(f"{so_path}.meta.json")
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
@@ -196,11 +161,10 @@ def build_shared_library(
 
 
 def run_ab_benchmark(project_dir: Path, repl_bin: Path, so_path: Path, *, iters_per_tactic: int = 8, cpu_core: int | None = None) -> dict[str, Any]:
-    from lean_env import read_proc_smaps_kb, resolve_lake_env_once
+    from server.lean_env import read_proc_smaps_kb, resolve_lake_env_once
 
     project_dir, repl_bin, so_path = project_dir.resolve(), repl_bin.resolve(), so_path.resolve()
-    env = {k: v for k, v in resolve_lake_env_once(str(project_dir)).items() if k not in ("LEAN_REPL_CANCEL_FD", "LEAN_SERVER_PRECOMPILED_SO")}
-    env["LEAN_NUM_THREADS"] = "1"
+    env = {**{k: v for k, v in resolve_lake_env_once(str(project_dir)).items() if k not in ("LEAN_REPL_CANCEL_FD", "LEAN_SERVER_PRECOMPILED_SO")}, "LEAN_NUM_THREADS": "1"}
     pin = ["taskset", "-c", str(cpu_core)] if cpu_core is not None and sys.platform.startswith("linux") else []
 
     def run_mode(label: str, extra_args: list[str]) -> dict[str, Any]:
@@ -211,8 +175,7 @@ def run_ab_benchmark(project_dir: Path, repl_bin: Path, so_path: Path, *, iters_
                 t0 = time.perf_counter()
                 p.stdin.write(json.dumps(obj) + "\n")
                 p.stdin.flush()
-                ln = p.stdout.readline()
-                assert ln, f"{label} EOF: {p.stderr.read() if p.stderr else ''}"
+                assert (ln := p.stdout.readline()), f"{label} EOF: {p.stderr.read() if p.stderr else ''}"
                 return json.loads(ln), (time.perf_counter() - t0) * 1000.0
 
             r0, import_ms = call({"cmd": "import Mathlib", "rid": f"{label}-hdr"})
@@ -225,49 +188,35 @@ def run_ab_benchmark(project_dir: Path, repl_bin: Path, so_path: Path, *, iters_
                     if it >= 0:
                         per_tactic[name].append(ms)
             all_ms, smaps = [x for xs in per_tactic.values() for x in xs], read_proc_smaps_kb(p.pid)
-            return {
-                "label": label, "import_ms": round(import_ms, 1),
-                "overall_mean_ms": round(statistics.mean(all_ms), 2), "overall_p50_ms": round(statistics.median(all_ms), 2),
-                "private_dirty_mib": round(smaps.get("Private_Dirty", 0) / 1024.0, 1), "pss_mib": round(smaps.get("Pss", 0) / 1024.0, 1),
-                "per_tactic_p50_ms": {k: round(statistics.median(v), 2) for k, v in per_tactic.items()},
-            }
+            return {"label": label, "import_ms": round(import_ms, 1), "overall_mean_ms": round(statistics.mean(all_ms), 2), "overall_p50_ms": round(statistics.median(all_ms), 2), "private_dirty_mib": round(smaps.get("Private_Dirty", 0) / 1024.0, 1), "pss_mib": round(smaps.get("Pss", 0) / 1024.0, 1), "per_tactic_p50_ms": {k: round(statistics.median(v), 2) for k, v in per_tactic.items()}}
         finally:
-            try:
-                p.stdin.close()
-            except OSError:
-                pass
-            try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait(timeout=2)
-            for s in (p.stdout, p.stderr):
+            for s in (p.stdin, p.stdout, p.stderr):
                 if s is not None:
                     try:
                         s.close()
                     except OSError:
                         pass
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(timeout=2)
 
     interp, native = run_mode("interpreted", []), run_mode("native_so", ["--load-dynlib", str(so_path)])
-    return {
-        "interpreted": interp, "native_so": native,
-        "overall_mean_speedup": round(interp["overall_mean_ms"] / max(0.01, native["overall_mean_ms"]), 3),
-        "overall_p50_speedup": round(interp["overall_p50_ms"] / max(0.01, native["overall_p50_ms"]), 3),
-        "per_tactic_speedup": {k: round(interp["per_tactic_p50_ms"][k] / max(0.01, native["per_tactic_p50_ms"][k]), 3) for k in interp["per_tactic_p50_ms"]},
-    }
+    return {"interpreted": interp, "native_so": native, "overall_mean_speedup": round(interp["overall_mean_ms"] / max(0.01, native["overall_mean_ms"]), 3), "overall_p50_speedup": round(interp["overall_p50_ms"] / max(0.01, native["overall_p50_ms"]), 3), "per_tactic_speedup": {k: round(interp["per_tactic_p50_ms"][k] / max(0.01, native["per_tactic_p50_ms"][k]), 3) for k in interp["per_tactic_p50_ms"]}}
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Build curated native Mathlib tactics .so and optional A/B benchmark")
     for flag, kw in (
-        ("--project-dir", {"default": str(REPO_ROOT / "mathlib4")}), ("--repl-bin", {"default": str(REPO_ROOT / "repl/.lake/build/bin/repl")}),
+        ("--project-dir", {"default": os.environ.get("LEAN_SERVER_PROJECT_DIR", str(REPO_ROOT / "mathlib4"))}),
+        ("--repl-bin", {"default": os.environ.get("LEAN_SERVER_REPL_PATH", str(REPO_ROOT / "repl/.lake/build/bin/repl"))}),
         ("--output-dir", {"default": str(REPO_ROOT / "native_tactics")}), ("--roots", {"nargs": "*", "default": list(DEFAULT_TACTIC_ROOTS)}),
-        ("--opt-flags", {"default": "-O3 -march=native"}), ("--jobs", {"type": int, "default": 32}),
-        ("--dry-run", {"action": "store_true"}), ("--benchmark-ab", {"action": "store_true"}),
-        ("--so-path", {"default": ""}), ("--iters", {"type": int, "default": 8}),
-        ("--cpu-core", {"type": int, "default": None}), ("--out-json", {"default": ""}),
+        ("--opt-flags", {"default": "-O3 -march=native"}), ("--jobs", {"type": int, "default": min(32, max(4, os.cpu_count() or 8))}),
+        ("--dry-run", {"action": "store_true"}), ("--benchmark-ab", {"action": "store_true"}), ("--so-path", {"default": ""}),
+        ("--iters", {"type": int, "default": 8}), ("--cpu-core", {"type": int, "default": None}), ("--out-json", {"default": ""}),
     ):
-        ap.add_argument(flag, **kw)
+        ap.add_argument(flag, **kw)  # type: ignore[arg-type]
     args = ap.parse_args()
 
     project_dir, repl_bin, result = Path(args.project_dir), Path(args.repl_bin), {}

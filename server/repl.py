@@ -18,7 +18,7 @@ from uuid import UUID, uuid4
 from kimina_client import CommandResponse, Diagnostics, Error, Infotree
 from loguru import logger
 
-from .lean_env import ALLOWED_BASE_ENV_KEYS, build_bwrap_prefix, is_repro_profile, set_process_tree_affinity
+from .lean_env import ALLOWED_BASE_ENV_KEYS, build_bwrap_prefix, close_fd, is_repro_profile, set_process_tree_affinity
 from .settings import LeanError, ReplError, StaleWorkerFrameError, dumps_bytes, dumps_newline_frame, loads_bytes, settings
 
 DEFAULT_STREAM_LIMIT = 16 * 1024 * 1024
@@ -29,26 +29,7 @@ _CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 _PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
 _TASKSET_BIN = shutil.which("taskset") if os.name == "posix" and hasattr(os, "sched_setaffinity") else None
 _SOFT_CANCEL_UNSAFE_RE = re.compile(r"(?:#eval\b|\brun_elab\b|\brun_cmd\b|\bIO\.Process\b|\bIO\.FS\b|\bunsafe\b|\bextern\b|\binitialize\b|\bbuiltin_initialize\b)")
-
-
-def _close_fd(fd: int | None) -> None:
-    if fd is not None:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-
-def _strip_dynlib_args(args: list[str]) -> list[str]:
-    out, skip = [], False
-    for arg in args:
-        if skip:
-            skip = False
-        elif arg == "--load-dynlib":
-            skip = True
-        elif not arg.startswith("--load-dynlib="):
-            out.append(arg)
-    return out
+_utf8_truncate = lambda text, max_b: (text, False) if len(enc := text.encode("utf-8")) <= max_b else (("" if max_b <= 3 else enc[: max_b - 3].decode("utf-8", errors="ignore") + "..."), True)
 
 
 def _sample_proc_ticks_and_rss(pid: int) -> tuple[int, int]:
@@ -60,38 +41,6 @@ def _sample_proc_ticks_and_rss(pid: int) -> tuple[int, int]:
         except (OSError, IndexError, ValueError):
             pass
     return 0, 0
-
-
-async def _verify_linux_proc_quiescent(pid: int | None, window_s: float = 0.04) -> bool:
-    if sys.platform != "linux" or pid is None:
-        return True
-    t0 = _sample_proc_ticks_and_rss(pid)[0]
-    await asyncio.sleep(window_s)
-    if (_sample_proc_ticks_and_rss(pid)[0] - t0) > 1:
-        return False
-    if (task_dir := Path(f"/proc/{pid}/task")).is_dir():
-        try:
-            for entry in task_dir.iterdir():
-                if entry.name.isdigit() and (rp := (raw := (entry / "stat").read_bytes()).rfind(b")")) != -1 and raw[rp + 2 : rp + 3] == b"R":
-                    return False
-        except OSError:
-            return False
-    return True
-
-
-def sample_proc_anon_rss_kb(pid: int) -> int:
-    if sys.platform == "linux":
-        try:
-            if len(parts := Path(f"/proc/{pid}/statm").read_bytes().split()) > 2:
-                return (max(0, int(parts[1]) - int(parts[2])) * _PAGE_SIZE) // 1024
-        except (OSError, ValueError):
-            pass
-    return 0
-
-
-def _utf8_truncate(text: str, max_bytes: int) -> tuple[str, bool]:
-    encoded = text.encode("utf-8")
-    return (text, False) if len(encoded) <= max_bytes else (("" if max_bytes <= 3 else encoded[: max_bytes - 3].decode("utf-8", errors="ignore") + "..."), True)
 
 
 def project_failure_goals_from_infotree(resp: dict[str, Any], max_bytes: int | None = None) -> list[dict[str, Any]]:
@@ -108,10 +57,7 @@ def project_failure_goals_from_infotree(resp: dict[str, Any], max_bytes: int | N
 
     selected, seen_spans, used_bytes = [], set(), 2
     for err_idx, (err_line, err_col) in enumerate(err_pts):
-        best_span: tuple[int, int] | None = None
-        best_node: dict[str, Any] | None = None
-        best_key: tuple[int, int, int, int] | None = None
-        stack = list(reversed(trees))
+        best_span, best_node, best_key, stack = None, None, None, list(reversed(trees))
         while stack:
             if not isinstance(entry := stack.pop(), dict):
                 continue
@@ -132,58 +78,48 @@ def project_failure_goals_from_infotree(resp: dict[str, Any], max_bytes: int | N
         seen_spans.add(best_key)
         full_entry: dict[str, Any] = {"node": {"stx": {"range": {"start": best_node["start"], "finish": best_node["finish"]}, "pp": best_node["pp"]}, "goalsBefore": list(best_node["goalsBefore"]), "goalsAfter": []}, "children": []}
         entry_sz = len(dumps_bytes(full_entry)) + 1
-        if used_bytes + entry_sz <= budget:
-            selected.append(full_entry)
-            used_bytes += entry_sz
-            continue
-        if err_idx > 0 and selected:
-            break
-        rem = max(256, budget - used_bytes)
-        pp_txt, pp_trunc = _utf8_truncate(best_node["pp"], max(64, rem // 4))
-        kept = best_node["goalsBefore"][:8]
-        list_trunc = len(best_node["goalsBefore"]) > len(kept)
-        per_goal = max(32, (rem - len(pp_txt.encode("utf-8")) - 220) // max(1, len(kept)))
-        while True:
-            capped = [_utf8_truncate(g, per_goal) for g in kept]
-            full_entry["node"]["stx"]["pp"], full_entry["node"]["goalsBefore"] = pp_txt, [c[0] for c in capped]
-            if pp_trunc or list_trunc or any(c[1] for c in capped):
-                full_entry["node"]["truncated"] = True
-            entry_sz = len(dumps_bytes(full_entry)) + 1
-            if used_bytes + entry_sz <= budget:
+        if used_bytes + entry_sz > budget:
+            if err_idx > 0 and selected:
                 break
-            if per_goal <= 16:
-                if len(kept) <= 1:
+            rem = max(256, budget - used_bytes)
+            pp_txt, pp_trunc = _utf8_truncate(best_node["pp"], max(64, rem // 4))
+            kept = best_node["goalsBefore"][:8]
+            list_trunc = len(best_node["goalsBefore"]) > len(kept)
+            per_goal = max(32, (rem - len(pp_txt.encode("utf-8")) - 220) // max(1, len(kept)))
+            while True:
+                capped = [_utf8_truncate(g, per_goal) for g in kept]
+                full_entry["node"]["stx"]["pp"], full_entry["node"]["goalsBefore"] = pp_txt, [c[0] for c in capped]
+                if pp_trunc or list_trunc or any(c[1] for c in capped):
+                    full_entry["node"]["truncated"] = True
+                if used_bytes + (entry_sz := len(dumps_bytes(full_entry)) + 1) <= budget:
                     break
-                kept, list_trunc = kept[: max(1, len(kept) // 2)], True
-                continue
-            per_goal = max(16, int(per_goal * 0.7))
+                if per_goal <= 16:
+                    if len(kept) <= 1:
+                        break
+                    kept, list_trunc = kept[: max(1, len(kept) // 2)], True
+                else:
+                    per_goal = max(16, int(per_goal * 0.7))
         selected.append(full_entry)
         used_bytes += entry_sz
     return selected
 
 
 class Repl:
-    def __init__(
-        self, *, header: str = "", max_repl_uses: int = -1, launch_spec: Any | None = None, tier: str = "fallback",
-        core_rank: int | None = None, cpu_core: int | None = None, anon_rss_max_kb: int = DEFAULT_ANON_RSS_MAX_MB * 1024, uuid: UUID | None = None,
-    ) -> None:
-        self.uuid, self.header, self.tier = uuid or uuid4(), header, tier
-        self.core_rank, self.cpu_core = core_rank, cpu_core
+    def __init__(self, *, header: str = "", max_repl_uses: int = -1, launch_spec: Any | None = None, tier: str = "fallback", core_rank: int | None = None, cpu_core: int | None = None, anon_rss_max_kb: int = DEFAULT_ANON_RSS_MAX_MB * 1024, uuid: UUID | None = None) -> None:
+        self.uuid, self.header, self.tier, self.core_rank, self.cpu_core = uuid or uuid4(), header, tier, core_rank, cpu_core
         self.anon_rss_max_kb, self.max_repl_uses, self.launch_spec = anon_rss_max_kb, max_repl_uses, launch_spec
         self.user_queries = self.last_anon_rss_kb = self.consecutive_soft_cancels = self.base_env_id = 0
         self.busy_since = self.idle_since = 0.0
         self.proc: Process | None = None
         self.pid = self._cancel_w_fd = self._inflight_rid = None
         self._stdin = self._stdout = self._stderr = self._inflight_read_task = self._stderr_task = None
-        self._closed = self.retire_requested = self.protocol_violation = self.base_initialized = False
-        self._inflight_ephemeral_user = self._inflight_soft_safe = False
+        self._closed = self.retire_requested = self.protocol_violation = self.base_initialized = self._inflight_ephemeral_user = self._inflight_soft_safe = False
         self._stderr_chunks: deque[bytes] = deque(maxlen=32)
 
         self.protocol = str(getattr(launch_spec, "protocol", "pretty_double_newline")) if launch_spec else "pretty_double_newline"
         caps = getattr(launch_spec, "capabilities", None) if launch_spec else None
         self.supports_ephemeral, self.supports_leak_env = bool(getattr(caps, "ephemeral", False)), bool(getattr(caps, "leak_env", False))
-        self.supports_rid_echo = bool(getattr(caps, "rid_echo", False) or getattr(caps, "rid", False))
-        self.supports_failure_goals = bool(getattr(caps, "failure_goals", False))
+        self.supports_rid_echo, self.supports_failure_goals = bool(getattr(caps, "rid_echo", False) or getattr(caps, "rid", False)), bool(getattr(caps, "failure_goals", False))
         self.supports_cancel_fd = bool(getattr(caps, "cancel_fd", False) and os.environ.get("LEAN_SERVER_COOP_CANCEL", "1") != "0")
         self._rid_salt, self._rid_seq, self._recent_rids = os.urandom(6).hex(), 0, deque(maxlen=8)
         self.stream_limit = int(getattr(launch_spec, "stream_limit", DEFAULT_STREAM_LIMIT)) if launch_spec else DEFAULT_STREAM_LIMIT
@@ -210,20 +146,22 @@ class Repl:
         self._inflight_read_task = self._inflight_rid = None
         self._inflight_ephemeral_user = self._inflight_soft_safe = False
 
+    def _has_unread_stdout(self) -> bool:
+        return bool(self._stdout is not None and bytes(getattr(self._stdout, "_buffer", b"")).strip())
+
     def _maybe_sample_anon_rss(self, elapsed: float) -> None:
-        if self.pid is not None and (elapsed > 0.20 or (self.user_queries & 7) == 0 or self.last_anon_rss_kb == 0):
-            if (anon_kb := sample_proc_anon_rss_kb(self.pid)) > 0:
-                self.last_anon_rss_kb = anon_kb
-                if self.anon_rss_max_kb > 0 and anon_kb > self.anon_rss_max_kb:
-                    self.retire_requested = True
+        if sys.platform == "linux" and self.pid is not None and (elapsed > 0.20 or (self.user_queries & 7) == 0 or self.last_anon_rss_kb == 0):
+            try:
+                if len(parts := Path(f"/proc/{self.pid}/statm").read_bytes().split()) > 2 and (anon_kb := (max(0, int(parts[1]) - int(parts[2])) * _PAGE_SIZE) // 1024) > 0:
+                    self.last_anon_rss_kb = anon_kb
+                    if self.anon_rss_max_kb > 0 and anon_kb > self.anon_rss_max_kb:
+                        self.retire_requested = True
+            except (OSError, ValueError):
+                pass
 
     def can_attempt_soft_cancel(self) -> bool:
         t = self._inflight_read_task
-        return bool(
-            t is not None and (self._cancel_w_fd is not None or t.done()) and self._inflight_ephemeral_user
-            and self._inflight_soft_safe and self.consecutive_soft_cancels < 2 and self._inflight_rid is not None
-            and self.supports_ephemeral and self.base_initialized and self.is_running and not self.exhausted and not self.protocol_violation
-        )
+        return bool(t is not None and (self._cancel_w_fd is not None or t.done()) and self._inflight_ephemeral_user and self._inflight_soft_safe and self.consecutive_soft_cancels < 2 and self._inflight_rid is not None and self.supports_ephemeral and self.base_initialized and self.is_running and not self.exhausted and not self.protocol_violation)
 
     def send_cancel_signal(self) -> bool:
         if self._inflight_read_task is not None and self._inflight_read_task.done():
@@ -249,10 +187,19 @@ class Repl:
         self._clear_inflight()
         if not isinstance(resp, dict) or not self.is_running or self.protocol_violation or resp.get("dirty") is True:
             return False
-        if not (resp.get("cancelled") is True or (resp.get("env") == self.base_env_id and "message" not in resp)):
+        if not (resp.get("cancelled") is True or (resp.get("env") == self.base_env_id and "message" not in resp)) or self._has_unread_stdout():
             return False
-        if (self._stdout is not None and bytes(getattr(self._stdout, "_buffer", b"")).strip()) or not await _verify_linux_proc_quiescent(self.pid, window_s=min(0.04, grace_s * 0.25)):
-            return False
+        if sys.platform == "linux" and self.pid is not None:
+            t0 = _sample_proc_ticks_and_rss(self.pid)[0]
+            await asyncio.sleep(min(0.04, grace_s * 0.25))
+            if (_sample_proc_ticks_and_rss(self.pid)[0] - t0) > 1:
+                return False
+            if (task_dir := Path(f"/proc/{self.pid}/task")).is_dir():
+                try:
+                    if any(e.name.isdigit() and (rp := (raw := (e / "stat").read_bytes()).rfind(b")")) != -1 and raw[rp + 2 : rp + 3] == b"R" for e in task_dir.iterdir()):
+                        return False
+                except OSError:
+                    return False
         next_csc, saved_q = self.consecutive_soft_cancels + 1, self.user_queries
         try:
             ping_resp, _, _ = await self.send_raw_dict("quiesce", "example : True := trivial", min(0.15, max(0.08, grace_s)))
@@ -260,9 +207,7 @@ class Repl:
             return False
         finally:
             self.user_queries, self.consecutive_soft_cancels = saved_q, next_csc
-        if not isinstance(ping_resp, dict) or "message" in ping_resp or any(isinstance(m, dict) and m.get("severity") == "error" for m in (ping_resp.get("messages") or [])):
-            return False
-        if self._stdout is not None and bytes(getattr(self._stdout, "_buffer", b"")).strip():
+        if not isinstance(ping_resp, dict) or "message" in ping_resp or self._has_unread_stdout() or any(isinstance(m, dict) and m.get("severity") == "error" for m in (ping_resp.get("messages") or [])):
             return False
         self.user_queries += 1
         self._maybe_sample_anon_rss(elapsed)
@@ -273,24 +218,18 @@ class Repl:
         self._closed = False
         self._stderr_chunks.clear()
         if self.launch_spec is not None:
-            raw_args = _strip_dynlib_args(list(self.launch_spec.args)) if self._is_repro_profile else list(self.launch_spec.args)
+            sa = list(self.launch_spec.args)
+            raw_args = [a for i, a in enumerate(sa) if not (a == "--load-dynlib" or a.startswith("--load-dynlib=") or (i > 0 and sa[i - 1] == "--load-dynlib"))] if self._is_repro_profile else sa
             cmd = [self.launch_spec.repl_bin, *raw_args]
             if self.tier in ("mathlib", "standby") and self.supports_leak_env and "--leak-env" not in cmd and os.environ.get("LEAN_SERVER_LEAK_ENV", "1") != "0":
                 cmd.append("--leak-env")
             cwd, child_env = self.launch_spec.project_dir, dict(self.launch_spec.env)
             if self._is_repro_profile:
                 child_env.pop("LEAN_SERVER_PRECOMPILED_SO", None)
-            if os.environ.get("LEAN_SERVER_USE_BWRAP", "0") == "1":
-                dynlib_ro = tuple([
-                    *(raw_args[i + 1] for i, a in enumerate(raw_args[:-1]) if a == "--load-dynlib"),
-                    *(a.split("=", 1)[1] for a in raw_args if a.startswith("--load-dynlib=") and a.split("=", 1)[1]),
-                ])
-                bwrap = build_bwrap_prefix(
-                    project_dir=self.launch_spec.project_dir, repl_bin=self.launch_spec.repl_bin,
-                    lean_sysroot=getattr(self.launch_spec, "lean_sysroot", ""), lean_path=child_env.get("LEAN_PATH", ""),
-                    ld_library_path=child_env.get("LD_LIBRARY_PATH", ""), extra_ro_paths=dynlib_ro, unshare_pid=False,
-                )
-                if bwrap:
+            if os.environ.get("LEAN_SERVER_USE_BWRAP", "0") == "1" or os.environ.get("LEAN_SERVER_SANDBOX_MODE", "").strip().lower() == "bwrap":
+                dynlib_ro = [*(raw_args[i + 1] for i, a in enumerate(raw_args[:-1]) if a == "--load-dynlib"), *(a.split("=", 1)[1] for a in raw_args if a.startswith("--load-dynlib=") and a.split("=", 1)[1])]
+                extra_ro = (*dynlib_ro, *(p for p in os.environ.get("LEAN_SERVER_SANDBOX_EXTRA_RO", "").split(":") if p))
+                if bwrap := build_bwrap_prefix(project_dir=self.launch_spec.project_dir, repl_bin=self.launch_spec.repl_bin, lean_sysroot=getattr(self.launch_spec, "lean_sysroot", ""), lean_path=child_env.get("LEAN_PATH", ""), ld_library_path=child_env.get("LD_LIBRARY_PATH", ""), extra_ro_paths=extra_ro, unshare_pid=False):
                     cmd = [*bwrap, *cmd]
         else:
             child_env = {k: v for k, v in os.environ.items() if k in ALLOWED_BASE_ENV_KEYS or k.startswith("MIMALLOC_")}
@@ -308,61 +247,53 @@ class Repl:
             try:
                 cancel_r, cancel_w = os.pipe()
                 os.set_blocking(cancel_w, False)
-                child_env["LEAN_REPL_CANCEL_FD"] = str(cancel_r)
-                pass_fds = (cancel_r,)
+                child_env["LEAN_REPL_CANCEL_FD"], pass_fds = str(cancel_r), (cancel_r,)
             except OSError:
-                _close_fd(cancel_r)
-                _close_fd(cancel_w)
+                close_fd(cancel_r)
+                close_fd(cancel_w)
                 cancel_r = cancel_w = None
         try:
-            self.proc = await asyncio.create_subprocess_exec(
-                *cmd, cwd=cwd, env=child_env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, start_new_session=True, pass_fds=pass_fds, limit=self.stream_limit,
-            )
+            self.proc = await asyncio.create_subprocess_exec(*cmd, cwd=cwd, env=child_env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True, pass_fds=pass_fds, limit=self.stream_limit)
         except BaseException:
-            _close_fd(cancel_w)
+            close_fd(cancel_w)
             raise
         finally:
-            _close_fd(cancel_r)
+            close_fd(cancel_r)
 
         self._cancel_w_fd, self.pid = cancel_w, self.proc.pid
         self._stdin, self._stdout, self._stderr = self.proc.stdin, self.proc.stdout, self.proc.stderr
         if sys.platform == "linux":
             tr = getattr(self._stdout, "_transport", None)
             pipe_obj = tr.get_extra_info("pipe") if hasattr(tr, "get_extra_info") else None
-            if hasattr(pipe_obj, "fileno"):
-                for sz in (262144, 131072):
-                    try:
-                        fcntl.fcntl(pipe_obj.fileno(), _F_SETPIPE_SZ, sz)
-                        break
-                    except OSError:
-                        continue
+            for sz in ((262144, 131072) if hasattr(pipe_obj, "fileno") else ()):
+                try:
+                    fcntl.fcntl(pipe_obj.fileno(), _F_SETPIPE_SZ, sz)
+                    break
+                except OSError:
+                    continue
             try:
                 Path(f"/proc/{self.proc.pid}/oom_score_adj").write_bytes(b"500\n")
             except OSError:
                 pass
-        if self.cpu_core is not None:
-            set_process_tree_affinity(self.proc.pid, {self.cpu_core})
-        elif self.worker_cpus:
-            set_process_tree_affinity(self.proc.pid, set(self.worker_cpus))
-        self._stderr_task = loop.create_task(self._drain_stderr())
+        if self.cpu_core is not None or self.worker_cpus:
+            set_process_tree_affinity(self.proc.pid, {self.cpu_core} if self.cpu_core is not None else set(self.worker_cpus))
 
-    async def _drain_stderr(self) -> None:
-        if self._stderr is not None:
-            try:
-                while chunk := await self._stderr.read(4096):
-                    self._stderr_chunks.append(chunk)
-            except (asyncio.CancelledError, Exception):
-                pass
+        async def _drain_stderr() -> None:
+            if self._stderr is not None:
+                try:
+                    while chunk := await self._stderr.read(4096):
+                        self._stderr_chunks.append(chunk)
+                except (asyncio.CancelledError, Exception):
+                    pass
+
+        self._stderr_task = loop.create_task(_drain_stderr())
 
     def _eof_error(self, prefix: str) -> LeanError:
         tail = b"".join(self._stderr_chunks).decode("utf-8", errors="replace").strip()[-4096:] if self._stderr_chunks else ""
-        return LeanError(f"{prefix} (rc={self.proc.returncode if self.proc else None}){f': {tail}' if tail else ''}")
+        suffix = f": {tail}" if tail else ""
+        return LeanError(f"{prefix} (rc={self.proc.returncode if self.proc else None}){suffix}")
 
-    async def send_raw_dict(
-        self, snippet_id: str, code: str, timeout: float, *, is_header: bool = False,
-        infotree: Infotree | str | None = None, debug: bool = False, force_no_env: bool = False,
-    ) -> tuple[CommandResponse | Error, float, Diagnostics | None]:
+    async def send_raw_dict(self, snippet_id: str, code: str, timeout: float, *, is_header: bool = False, infotree: Infotree | str | None = None, debug: bool = False, force_no_env: bool = False) -> tuple[CommandResponse | Error, float, Diagnostics | None]:
         it_val = infotree.value if isinstance(infotree, Infotree) else (str(infotree) if infotree else None)
         if it_val == "failure_goals" and not self.supports_failure_goals and not is_header and os.environ.get("LEAN_SERVER_STOCK_FG_TWO_STEP") == "1":
             t0 = asyncio.get_running_loop().time()
@@ -380,7 +311,27 @@ class Repl:
         return await asyncio.wait_for(self._send_core(code=code, is_header=is_header, infotree=infotree, debug=debug, force_no_env=force_no_env), timeout=timeout)
 
     async def _read_and_decode_frame(self, stdout: asyncio.StreamReader, expected_rid: str | None, start_time: float, loop: asyncio.AbstractEventLoop) -> tuple[CommandResponse | Error, float]:
-        raw = await self._read_response(stdout)
+        try:
+            while True:
+                chunk = (await stdout.readline()) if self.protocol == "ndjson" else (await stdout.readuntil(b"\n\n"))
+                if self.protocol == "ndjson" and not chunk:
+                    raise self._eof_error("Lean REPL EOF")
+                if raw := chunk.strip():
+                    if self.protocol == "ndjson" and not chunk.endswith(b"\n") and not (raw.startswith(b"{") and raw.endswith(b"}")):
+                        raise self._eof_error("Lean REPL terminated mid-response")
+                    break
+        except asyncio.IncompleteReadError as exc:
+            if not ((raw := exc.partial.strip()).startswith(b"{") and raw.endswith(b"}")):
+                raise self._eof_error("Lean REPL terminated mid-response") from exc
+        except (asyncio.LimitOverrunError, ValueError) as exc:
+            if isinstance(exc, asyncio.LimitOverrunError) or "exceed the limit" in str(exc):
+                raise LeanError(f"Lean REPL output exceeded StreamReader limit ({self.stream_limit} bytes)") from exc
+            raise LeanError(f"Failed to read from REPL stdout: {exc}") from exc
+        except LeanError:
+            raise
+        except Exception as exc:
+            raise LeanError(f"Failed to read from REPL stdout: {exc}") from exc
+
         elapsed = loop.time() - start_time
         try:
             resp: CommandResponse | Error = loads_bytes(raw)
@@ -444,79 +395,45 @@ class Repl:
             self.retire_requested = True
             raise StaleWorkerFrameError("Unexpected cancelled or dirty frame on active request")
         if requested_fg and isinstance(resp, dict) and "message" not in resp:
-            if self.supports_failure_goals:
-                if not isinstance(resp.get("infotree"), list):
-                    resp["infotree"] = []
-            else:
+            if not self.supports_failure_goals:
                 resp["infotree"] = project_failure_goals_from_infotree(resp)  # type: ignore[typeddict-item]
+            elif not isinstance(resp.get("infotree"), list):
+                resp["infotree"] = []
         if is_header and isinstance(resp, dict) and isinstance(resp.get("env"), int):
             self.base_env_id, self.base_initialized = resp["env"], True
         if not is_header:
-            self.consecutive_soft_cancels = 0
-            self.user_queries += 1
+            self.consecutive_soft_cancels, self.user_queries = 0, self.user_queries + 1
             self._maybe_sample_anon_rss(elapsed)
 
         diagnostics: Diagnostics | None = None
         if debug:
             ticks_after, rss_after = _sample_proc_ticks_and_rss(pid)
             cpu_delta = max(0.0, (ticks_after - ticks_before) / _CLK_TCK)
-            diagnostics = {
-                "repl_uuid": str(self.uuid), "cpu_max": round((cpu_delta / elapsed * 100.0) if elapsed > 1e-6 else 0.0, 2),
-                "cpu_ms": round(cpu_delta * 1000.0, 3), "memory_max": rss_after,
-                **({"heartbeats": resp["heartbeats"]} if (isinstance(resp, dict) and isinstance(resp.get("heartbeats"), int)) else {}),
-            }  # type: ignore[assignment]
+            diagnostics = {"repl_uuid": str(self.uuid), "cpu_max": round((cpu_delta / elapsed * 100.0) if elapsed > 1e-6 else 0.0, 2), "cpu_ms": round(cpu_delta * 1000.0, 3), "memory_max": rss_after, **({"heartbeats": resp["heartbeats"]} if (isinstance(resp, dict) and isinstance(resp.get("heartbeats"), int)) else {})}  # type: ignore[assignment]
         return resp, round(elapsed, 6), diagnostics
-
-    async def _read_response(self, stdout: asyncio.StreamReader) -> bytes:
-        try:
-            if self.protocol == "ndjson":
-                while True:
-                    if not (line := await stdout.readline()):
-                        raise self._eof_error("Lean REPL EOF")
-                    if stripped := line.strip():
-                        if not line.endswith(b"\n") and not (stripped.startswith(b"{") and stripped.endswith(b"}")):
-                            raise self._eof_error("Lean REPL terminated mid-response")
-                        return stripped
-            while True:
-                if stripped := (await stdout.readuntil(b"\n\n")).strip():
-                    return stripped
-        except asyncio.IncompleteReadError as exc:
-            if (stripped := exc.partial.strip()).startswith(b"{") and stripped.endswith(b"}"):
-                return stripped
-            raise self._eof_error("Lean REPL terminated mid-response") from exc
-        except (asyncio.LimitOverrunError, ValueError) as exc:
-            if isinstance(exc, asyncio.LimitOverrunError) or "exceed the limit" in str(exc):
-                raise LeanError(f"Lean REPL output exceeded StreamReader limit ({self.stream_limit} bytes)") from exc
-            raise LeanError(f"Failed to read from REPL stdout: {exc}") from exc
-        except LeanError:
-            raise
-        except Exception as exc:
-            raise LeanError(f"Failed to read from REPL stdout: {exc}") from exc
 
     async def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        if self._inflight_read_task is not None and not self._inflight_read_task.done():
-            self._inflight_read_task.cancel()
+        for t in (self._inflight_read_task, self._stderr_task):
+            if t is not None and not t.done():
+                t.cancel()
+        self._stderr_task = None
         self._clear_inflight()
-        _close_fd(self._cancel_w_fd)
+        close_fd(self._cancel_w_fd)
         self._cancel_w_fd = None
-        if self._stderr_task is not None:
-            self._stderr_task.cancel()
-            self._stderr_task = None
         if self._stdin is not None:
             try:
                 self._stdin.close()
             except Exception:
                 pass
-        if self.pid is not None:
-            for killer in (lambda p: os.killpg(p, signal.SIGKILL), lambda p: os.kill(p, signal.SIGKILL)):
-                try:
-                    killer(self.pid)
-                    break
-                except OSError:
-                    continue
+        for sig_fn in ((os.killpg, os.kill) if self.pid is not None else ()):
+            try:
+                sig_fn(self.pid, signal.SIGKILL)  # type: ignore[arg-type]
+                break
+            except OSError:
+                continue
         if self.proc is not None:
             try:
                 await self.proc.wait()

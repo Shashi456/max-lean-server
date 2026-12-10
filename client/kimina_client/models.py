@@ -18,6 +18,7 @@ else:
 from pydantic import BaseModel, Field, model_validator
 
 logger = logging.getLogger("kimina-client")
+_SORRY_WARN_TEXTS = ("declaration uses 'sorry'", "declaration uses `sorry`", "using '#exit' to interrupt Lean", "using 'exit' to interrupt Lean")
 
 
 class SnippetStatus(str, Enum):
@@ -48,8 +49,7 @@ class Code(BaseModel):
     code: str | None = None
 
     def get_proof_content(self) -> str:
-        content = self.proof if self.proof is not None else self.code
-        if content is None:
+        if (content := self.proof if self.proof is not None else self.code) is None:
             raise ValueError(f"Snippet {self.custom_id!r} has no proof/code content")
         return content
 
@@ -108,11 +108,6 @@ class Message(TypedDict):
     data: str
 
 
-class ProofStep(TypedDict):
-    proofState: int
-    tactic: str
-
-
 class Tactic(TypedDict):
     pos: int
     endPos: int
@@ -138,18 +133,19 @@ class CommandResponse(TypedDict):
     infotree: NotRequired[Any]
 
 
+class ExtendedCommandResponse(CommandResponse):
+    time: float | None
+
+
 def is_error(response: CommandResponse) -> bool:
-    messages = response.get("messages")
-    return bool(messages and any(m["severity"] == "error" for m in messages))
-
-
-_SORRY_WARN_TEXTS = ("declaration uses 'sorry'", "declaration uses `sorry`", "using '#exit' to interrupt Lean")
+    return bool((messages := response.get("messages")) and any(m["severity"] == "error" for m in messages))
 
 
 def has_sorry(response: CommandResponse) -> bool:
-    if response.get("sorries"):
-        return True
-    return any(any(w in str(m.get("data") or "") for w in _SORRY_WARN_TEXTS) for m in (response.get("messages") or []) if isinstance(m, dict))
+    return bool(response.get("sorries")) or any(
+        any(w in str(m.get("data") or "") for w in _SORRY_WARN_TEXTS)
+        for m in (response.get("messages") or []) if isinstance(m, dict)
+    )
 
 
 def is_valid(response: CommandResponse) -> bool:
@@ -158,10 +154,6 @@ def is_valid(response: CommandResponse) -> bool:
 
 def is_sorry(response: CommandResponse) -> bool:
     return not is_error(response) and has_sorry(response)
-
-
-class ExtendedCommandResponse(CommandResponse):
-    time: float | None
 
 
 U = TypeVar("U", bound="ReplResponse")
@@ -196,19 +188,14 @@ class ReplResponse(BaseModel):
 
     def analyze(self) -> SnippetAnalysis:
         if self.error is not None:
-            st = SnippetStatus.timeout_error if "timed out" in self.error else SnippetStatus.server_error
-            return SnippetAnalysis(status=st)
+            return SnippetAnalysis(status=SnippetStatus.timeout_error if "timed out" in self.error else SnippetStatus.server_error)
         if self.response is None:
             raise ValueError(f"`ReplResponse` for ID {self.id!r} has no response or error")
         if "message" in self.response:
             return SnippetAnalysis(status=SnippetStatus.repl_error, time=self.time)
         if is_error(self.response):
             return SnippetAnalysis(status=SnippetStatus.lean_error, time=self.time)
-        if is_valid(self.response):
-            return SnippetAnalysis(status=SnippetStatus.valid, time=self.time)
-        if is_sorry(self.response):
-            return SnippetAnalysis(status=SnippetStatus.sorry, time=self.time)
-        raise ValueError(f"Unclassified `CommandResponse` for ID {self.id!r}")
+        return SnippetAnalysis(status=SnippetStatus.valid if is_valid(self.response) else SnippetStatus.sorry, time=self.time)
 
 
 class CheckRequest(BaseRequest):
@@ -235,20 +222,11 @@ class CheckResponse(BaseModel):
         counts = Counter(a.status for a in analyses)
         cpu_times = [a.time for a in analyses if a.time is not None]
         tot_cpu = sum(cpu_times)
-        avg_cpu = (tot_cpu / len(cpu_times)) if cpu_times else 0.0
-        n = len(self.results)
         logger.info(
             "Total=%d | Valid=%d | Sorry=%d | LeanErr=%d | Timeout=%d | ReplErr=%d | ServerErr=%d | CPU=%.2fs (%.2fs/snip) | Wall=%.2fs",
-            n,
-            counts[SnippetStatus.valid],
-            counts[SnippetStatus.sorry],
-            counts[SnippetStatus.lean_error],
-            counts[SnippetStatus.timeout_error],
-            counts[SnippetStatus.repl_error],
-            counts[SnippetStatus.server_error],
-            tot_cpu,
-            avg_cpu,
-            elapsed,
+            len(self.results), counts[SnippetStatus.valid], counts[SnippetStatus.sorry], counts[SnippetStatus.lean_error],
+            counts[SnippetStatus.timeout_error], counts[SnippetStatus.repl_error], counts[SnippetStatus.server_error],
+            tot_cpu, (tot_cpu / len(cpu_times)) if cpu_times else 0.0, elapsed,
         )
 
 
@@ -256,25 +234,6 @@ class BackwardResponse(TypedDict):
     custom_id: str
     error: NotRequired[str | None]
     response: NotRequired[ExtendedCommandResponse | ExtendedError | None]
-
-
-def extend(
-    response: CommandResponse | Error | None, time: float | None = None
-) -> ExtendedCommandResponse | ExtendedError | None:
-    if response is None:
-        return None
-    if "message" in response:
-        return ExtendedError(**response, time=time)  # type: ignore[typeddict-item]
-    return ExtendedCommandResponse(**response, time=time)
-
-
-def backward_response_from_repl(repl_response: ReplResponse) -> BackwardResponse:
-    data = BackwardResponse(custom_id=repl_response.id)
-    if repl_response.error is not None:
-        data["error"] = repl_response.error
-    if repl_response.response is not None:
-        data["response"] = extend(repl_response.response, time=repl_response.time)
-    return data
 
 
 class VerifyResponse(BaseModel):

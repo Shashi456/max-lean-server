@@ -1,4 +1,4 @@
-"""Server configuration, auth, custom exceptions, and fast JSON serialization."""
+"""Server configuration, authentication, custom exceptions, and fast JSON serialization."""
 
 from __future__ import annotations
 
@@ -27,21 +27,18 @@ HAS_ORJSON_FRAGMENT: bool = _orjson is not None and hasattr(_orjson, "Fragment")
 _auth_header = APIKeyHeader(name="Authorization", auto_error=False)
 
 
-class LeanError(Exception):
-    pass
+def is_valid_env_id(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
-class ReplError(Exception):
-    pass
 
-class NoAvailableReplError(Exception):
-    pass
+class LeanError(Exception): pass
+class ReplError(Exception): pass
+class NoAvailableReplError(Exception): pass
+class StaleWorkerFrameError(ReplError): pass
 
-class StaleWorkerFrameError(ReplError):
-    pass
 
 class Environment(str, Enum):
-    dev = "dev"
-    prod = "prod"
+    dev, prod = "dev", "prod"
 
 
 class Settings(BaseSettings):
@@ -58,7 +55,6 @@ class Settings(BaseSettings):
     max_repl_mem: int = 12
     max_wait: int = 60
     init_repls: dict[str, int] = {}
-
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", env_prefix="LEAN_SERVER_", extra="ignore")
 
     @field_validator("max_repl_mem", mode="before")
@@ -101,18 +97,17 @@ def loads_bytes(data: bytes | bytearray | memoryview | str) -> Any:
 def wrap_raw_json_fragment(raw_bytes: bytes) -> Any:
     return _orjson.Fragment(raw_bytes) if (HAS_ORJSON_FRAGMENT and _orjson is not None) else loads_bytes(raw_bytes)
 
+
 def splice_json_object_field(raw_bytes: bytes, key: str, value: Any) -> Any:
     trimmed = raw_bytes.strip()
     if len(trimmed) >= 2 and trimmed[0] == 0x7B and trimmed[-1] == 0x7D:
-        inner, field_bytes = trimmed[1:-1].strip(), dumps_bytes(key) + b":" + dumps_bytes(value)
-        return wrap_raw_json_fragment((b"{" + inner + b"," + field_bytes + b"}") if inner else (b"{" + field_bytes + b"}"))
+        inner, field_b = trimmed[1:-1].strip(), dumps_bytes(key) + b":" + dumps_bytes(value)
+        return wrap_raw_json_fragment((b"{" + inner + b"," + field_b + b"}") if inner else (b"{" + field_b + b"}"))
     try:
-        parsed = loads_bytes(raw_bytes)
-        if isinstance(parsed, dict):
-            parsed[key] = value
-        return parsed
+        return {**parsed, key: value} if isinstance(parsed := loads_bytes(raw_bytes), dict) else parsed
     except Exception:
         return {key: value}
+
 
 def fast_json_response(payload: Any, status_code: int = 200, headers: Mapping[str, str] | None = None) -> Response:
     return Response(content=dumps_bytes(payload), status_code=status_code, media_type="application/json", headers=headers)

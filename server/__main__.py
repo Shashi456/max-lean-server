@@ -1,4 +1,4 @@
-"""Single-process `uvloop` + `httptools` Uvicorn entrypoint."""
+"""Single-process Uvicorn entrypoint preferring uvloop and httptools."""
 
 from __future__ import annotations
 
@@ -15,15 +15,7 @@ if __name__ == "__main__":
     http_impl = "httptools" if importlib.util.find_spec("httptools") else "auto"
     logger.info("Launching Uvicorn on {}:{} (loop={}, http={})", settings.host, settings.port, loop_impl, http_impl)
     uvicorn.run(
-        app,
-        host=settings.host,
-        port=settings.port,
-        workers=1,
-        loop=loop_impl,  # type: ignore[arg-type]
-        http=http_impl,  # type: ignore[arg-type]
-        backlog=4096,
-        timeout_keep_alive=75,
-        access_log=False,
-        use_colors=False,
-        log_config=None,
+        app, host=settings.host, port=settings.port, workers=1,
+        loop=loop_impl, http=http_impl, backlog=4096, timeout_keep_alive=75,  # type: ignore[arg-type]
+        access_log=False, use_colors=False, log_config=None,
     )

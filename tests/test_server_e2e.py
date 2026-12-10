@@ -151,7 +151,10 @@ class TestStep7S6S7Server(unittest.IsolatedAsyncioTestCase):
                 # 8. Uncacheable REPL {"message": ...} error must not double-wrap
                 r_err = await client.post("/api/check", json={"snippets": [{"id": "e1", "code": "import Mathlib\nTRIGGER_REPL_MESSAGE_ERR"}], "timeout": 5})
                 r_verr = await client.post("/verify", json={"codes": [{"custom_id": "ve1", "proof": "import Mathlib\nTRIGGER_REPL_MESSAGE_ERR"}], "timeout": 5})
-                self.assertEqual(r_err.json()["results"][0]["response"], {"message": "Could not parse JSON: unexpected token"})
+                err_resp = r_err.json()["results"][0]["response"]
+                self.assertEqual(err_resp["message"], "Could not parse JSON: unexpected token")
+                self.assertEqual(err_resp["messages"], [{"severity": "error", "data": "Could not parse JSON: unexpected token"}])
+                self.assertNotIn("response", err_resp)
                 self.assertEqual(r_verr.json()["results"][0]["response"]["message"], "Could not parse JSON: unexpected token")
                 self.assertNotIn("response", r_verr.json()["results"][0]["response"])
 

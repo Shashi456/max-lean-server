@@ -15,9 +15,11 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 #[cfg(unix)]
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 
-use crate::env_probe::{random_hex, set_process_tree_affinity, ReplLaunchSpec};
+#[cfg(target_os = "linux")]
+use crate::env_probe::set_process_tree_affinity;
+use crate::env_probe::{random_hex, ReplLaunchSpec};
 
-pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const FAILURE_GOALS_BUDGET_BYTES: usize = 65_536;
 
 fn soft_cancel_unsafe_re() -> &'static Regex {
@@ -26,6 +28,10 @@ fn soft_cancel_unsafe_re() -> &'static Regex {
         Regex::new(r"(?:#eval\b|\brun_elab\b|\brun_cmd\b|\bIO\.Process\b|\bIO\.FS\b|\bunsafe\b|\bextern\b|\binitialize\b|\bbuiltin_initialize\b)")
             .expect("valid soft-cancel regex")
     })
+}
+
+fn format_stderr(tail: &Mutex<VecDeque<String>>) -> String {
+    tail.lock().iter().cloned().collect::<Vec<_>>().join(" | ")
 }
 
 #[derive(Debug)]
@@ -41,48 +47,31 @@ pub enum ReplError {
 impl fmt::Display for ReplError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Timeout(s)
-            | Self::LimitOverrun(s)
-            | Self::StaleFrame(s)
-            | Self::ProtocolViolation(s)
-            | Self::ProcessDied(s)
-            | Self::Io(s) => f.write_str(s),
+            Self::Timeout(s) | Self::LimitOverrun(s) | Self::StaleFrame(s)
+            | Self::ProtocolViolation(s) | Self::ProcessDied(s) | Self::Io(s) => f.write_str(s),
         }
     }
 }
 
 impl std::error::Error for ReplError {}
 
-#[derive(Debug)]
-pub struct TopLevelRawObject {
-    pub fields: Vec<(String, Box<RawValue>)>,
-}
+struct TopLevelRawObject(Vec<(String, Box<RawValue>)>);
 
 impl<'de> Deserialize<'de> for TopLevelRawObject {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct ObjVisitor;
-        impl<'de> Visitor<'de> for ObjVisitor {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
             type Value = TopLevelRawObject;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("a JSON object") }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut fields = Vec::with_capacity(map.size_hint().unwrap_or(6));
-                while let Some((k, v)) = map.next_entry::<String, Box<RawValue>>()? {
-                    fields.push((k, v));
+                while let Some(pair) = map.next_entry::<String, Box<RawValue>>()? {
+                    fields.push(pair);
                 }
-                Ok(TopLevelRawObject { fields })
+                Ok(TopLevelRawObject(fields))
             }
         }
-        deserializer.deserialize_map(ObjVisitor)
+        deserializer.deserialize_map(V)
     }
 }
 
@@ -95,41 +84,24 @@ struct ParsedFrame {
 }
 
 fn parse_and_strip_frame(raw_line: &[u8]) -> Result<ParsedFrame, ReplError> {
-    let obj: TopLevelRawObject = serde_json::from_slice(raw_line)
+    let TopLevelRawObject(fields) = serde_json::from_slice(raw_line)
         .map_err(|e| ReplError::ProtocolViolation(format!("Malformed JSON from REPL: {e}")))?;
 
-    let mut rid: Option<String> = None;
-    let mut env: Option<i64> = None;
-    let mut cancelled = false;
-    let mut dirty = false;
-
+    let (mut rid, mut env, mut cancelled, mut dirty) = (None, None, false, false);
     let mut out = Vec::with_capacity(raw_line.len());
     out.push(b'{');
     let mut first = true;
 
-    for (k, v) in &obj.fields {
+    for (k, v) in &fields {
         let raw = v.get();
         match k.as_str() {
-            "rid" => {
-                rid = serde_json::from_str::<String>(raw).ok();
-                continue;
-            }
-            "env" => {
-                env = serde_json::from_str::<u64>(raw)
-                    .ok()
-                    .and_then(|u| i64::try_from(u).ok());
-            }
-            "cancelled" => {
-                cancelled |= raw.trim() == "true";
-            }
-            "dirty" => {
-                dirty |= raw.trim() == "true";
-            }
+            "rid" => { rid = serde_json::from_str::<String>(raw).ok(); continue; }
+            "env" => env = serde_json::from_str::<u64>(raw).ok().and_then(|u| i64::try_from(u).ok()),
+            "cancelled" => cancelled |= raw.trim() == "true",
+            "dirty" => dirty |= raw.trim() == "true",
             _ => {}
         }
-        if !first {
-            out.push(b',');
-        }
+        if !first { out.push(b','); }
         first = false;
         let key_json = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string());
         out.extend_from_slice(key_json.as_bytes());
@@ -137,54 +109,27 @@ fn parse_and_strip_frame(raw_line: &[u8]) -> Result<ParsedFrame, ReplError> {
         out.extend_from_slice(raw.as_bytes());
     }
     out.push(b'}');
-
-    Ok(ParsedFrame {
-        rid,
-        env,
-        cancelled,
-        dirty,
-        stripped_json: out,
-    })
+    Ok(ParsedFrame { rid, env, cancelled, dirty, stripped_json: out })
 }
 
-pub fn project_failure_goals_from_infotree(raw_json: &[u8]) -> Vec<u8> {
-    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(raw_json) else {
-        return raw_json.to_vec();
-    };
-    let Some(obj) = val.as_object_mut() else {
-        return raw_json.to_vec();
-    };
-
-    let mut err_lines: Vec<i64> = Vec::new();
-    if let Some(msgs) = obj.get("messages").and_then(|v| v.as_array()) {
-        for m in msgs {
-            if m.get("severity")
-                .and_then(|v| v.as_str())
-                .map_or(false, |s| s.eq_ignore_ascii_case("error"))
-            {
-                if let Some(ln) = m
-                    .get("pos")
-                    .and_then(|p| p.get("line"))
-                    .and_then(|l| l.as_i64())
-                {
-                    err_lines.push(ln);
-                }
-            }
+fn project_failure_goals_from_infotree(raw_json: &[u8]) -> Vec<u8> {
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(raw_json) else { return raw_json.to_vec() };
+    let Some(obj) = val.as_object_mut() else { return raw_json.to_vec() };
+    let err_lines: Vec<i64> = obj
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|m| m.get("severity").and_then(serde_json::Value::as_str).map_or(false, |s| s.eq_ignore_ascii_case("error")))
+        .filter_map(|m| m.get("pos")?.get("line")?.as_i64())
+        .collect();
+    let mut collected = Vec::new();
+    if !err_lines.is_empty() {
+        let mut budget = FAILURE_GOALS_BUDGET_BYTES;
+        if let Some(tree) = obj.get("infotree") {
+            collect_tactic_nodes(tree, &err_lines, &mut collected, &mut budget);
         }
     }
-
-    if err_lines.is_empty() {
-        obj.insert("infotree".to_string(), serde_json::Value::Array(Vec::new()));
-        return serde_json::to_vec(&val).unwrap_or_else(|_| raw_json.to_vec());
-    }
-
-    let mut collected: Vec<serde_json::Value> = Vec::new();
-    let mut budget = FAILURE_GOALS_BUDGET_BYTES;
-
-    if let Some(tree) = obj.get("infotree") {
-        collect_tactic_nodes(tree, &err_lines, &mut collected, &mut budget);
-    }
-
     obj.insert("infotree".to_string(), serde_json::Value::Array(collected));
     serde_json::to_vec(&val).unwrap_or_else(|_| raw_json.to_vec())
 }
@@ -195,50 +140,29 @@ fn collect_tactic_nodes(
     out: &mut Vec<serde_json::Value>,
     budget: &mut usize,
 ) {
-    if *budget == 0 || out.len() >= 16 {
-        return;
-    }
+    if *budget == 0 || out.len() >= 16 { return; }
     match node {
         serde_json::Value::Array(arr) => {
             for item in arr {
                 collect_tactic_nodes(item, err_lines, out, budget);
-                if *budget == 0 || out.len() >= 16 {
-                    break;
-                }
+                if *budget == 0 || out.len() >= 16 { break; }
             }
         }
         serde_json::Value::Object(map) => {
-            let inner = map.get("node").unwrap_or(node);
-            if let Some(in_obj) = inner.as_object() {
+            if let Some(in_obj) = map.get("node").unwrap_or(node).as_object() {
                 if in_obj.contains_key("goalsBefore") || in_obj.contains_key("goalsAfter") {
                     let stx_line = in_obj
-                        .get("stx")
-                        .and_then(|s| s.get("range"))
-                        .and_then(|r| r.get("start"))
-                        .and_then(|p| p.get("line"))
-                        .and_then(|l| l.as_i64());
-                    let matches_line = match stx_line {
-                        Some(ln) => err_lines.iter().any(|&el| (el - ln).abs() <= 3),
-                        None => true,
-                    };
-                    if matches_line {
-                        let mut slim = serde_json::Map::new();
-                        if let Some(k) = map.get("kind") {
-                            slim.insert("kind".to_string(), k.clone());
-                        } else {
-                            slim.insert(
-                                "kind".to_string(),
-                                serde_json::Value::String("TacticInfo".to_string()),
-                            );
-                        }
-                        let mut node_slim = serde_json::Map::new();
-                        for key in ["goalsBefore", "goalsAfter", "stx"] {
-                            if let Some(v) = in_obj.get(key) {
-                                node_slim.insert(key.to_string(), truncate_json_strings(v, 4096));
-                            }
-                        }
-                        slim.insert("node".to_string(), serde_json::Value::Object(node_slim));
-                        let candidate = serde_json::Value::Object(slim);
+                        .get("stx").and_then(|s| s.get("range")).and_then(|r| r.get("start"))
+                        .and_then(|p| p.get("line")).and_then(serde_json::Value::as_i64);
+                    if stx_line.map_or(true, |ln| err_lines.iter().any(|&el| (el - ln).abs() <= 3)) {
+                        let node_slim: serde_json::Map<String, serde_json::Value> = ["goalsBefore", "goalsAfter", "stx"]
+                            .into_iter()
+                            .filter_map(|k| in_obj.get(k).map(|v| (k.to_string(), truncate_json_strings(v, 4096))))
+                            .collect();
+                        let candidate = serde_json::json!({
+                            "kind": map.get("kind").cloned().unwrap_or_else(|| serde_json::Value::String("TacticInfo".to_string())),
+                            "node": node_slim,
+                        });
                         let sz = serde_json::to_vec(&candidate).map_or(0, |b| b.len());
                         if sz <= *budget {
                             *budget -= sz;
@@ -257,31 +181,40 @@ fn collect_tactic_nodes(
 
 fn truncate_json_strings(v: &serde_json::Value, max_bytes: usize) -> serde_json::Value {
     match v {
-        serde_json::Value::String(s) => {
-            if s.len() <= max_bytes {
-                serde_json::Value::String(s.clone())
-            } else {
-                let mut cut = max_bytes;
-                while cut > 0 && !s.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                serde_json::Value::String(format!("{}...", &s[..cut]))
-            }
+        serde_json::Value::String(s) if s.len() > max_bytes => {
+            let mut cut = max_bytes;
+            while cut > 0 && !s.is_char_boundary(cut) { cut -= 1; }
+            serde_json::Value::String(format!("{}...", &s[..cut]))
         }
         serde_json::Value::Array(arr) => serde_json::Value::Array(
-            arr.iter()
-                .take(16)
-                .map(|x| truncate_json_strings(x, max_bytes))
-                .collect(),
+            arr.iter().take(16).map(|x| truncate_json_strings(x, max_bytes)).collect(),
         ),
-        serde_json::Value::Object(m) => {
-            let mut nm = serde_json::Map::new();
-            for (k, val) in m {
-                nm.insert(k.clone(), truncate_json_strings(val, max_bytes));
-            }
-            serde_json::Value::Object(nm)
-        }
+        serde_json::Value::Object(m) => serde_json::Value::Object(
+            m.iter().map(|(k, val)| (k.clone(), truncate_json_strings(val, max_bytes))).collect(),
+        ),
         _ => v.clone(),
+    }
+}
+
+#[cfg(unix)]
+fn make_cancel_pipe() -> Option<(OwnedFd, OwnedFd)> {
+    let mut fds = [0i32; 2];
+    #[cfg(target_os = "linux")]
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(target_os = "linux"))]
+    let rc = unsafe {
+        let rc = libc::pipe(fds.as_mut_ptr());
+        if rc == 0 {
+            libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        rc
+    };
+    if rc != 0 { return None; }
+    unsafe {
+        let flags = libc::fcntl(fds[1], libc::F_GETFL, 0);
+        if flags >= 0 { libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK); }
+        Some((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])))
     }
 }
 
@@ -293,15 +226,15 @@ pub struct ReplWorker {
     pub cpu_core: Option<usize>,
     pub max_repl_uses: i64,
     pub user_queries: i64,
-    pub anon_rss_max_kb: usize,
+    anon_rss_max_kb: usize,
     pub last_anon_rss_kb: usize,
     pub retire_requested: bool,
     pub protocol_violation: bool,
     pub base_env_id: Option<i64>,
     pub busy_since: Option<Instant>,
     pub last_used: Instant,
-    pub warm_prefixes: VecDeque<u64>,
-    pub launch_spec: Arc<ReplLaunchSpec>,
+    warm_prefixes: VecDeque<u64>,
+    launch_spec: Arc<ReplLaunchSpec>,
     child: Option<Child>,
     pub pid: Option<u32>,
     stdin: Option<ChildStdin>,
@@ -333,53 +266,23 @@ impl ReplWorker {
         coop_cancel_enabled: bool,
     ) -> Self {
         Self {
-            uuid: random_hex(6),
-            header,
-            tier,
-            core_rank,
-            cpu_core,
-            max_repl_uses,
-            user_queries: 0,
-            anon_rss_max_kb,
-            last_anon_rss_kb: 0,
-            retire_requested: false,
-            protocol_violation: false,
-            base_env_id: None,
-            busy_since: None,
-            last_used: Instant::now(),
-            warm_prefixes: VecDeque::with_capacity(256),
-            launch_spec,
-            child: None,
-            pid: None,
-            stdin: None,
-            stdout: None,
+            uuid: random_hex(6), header, tier, core_rank, cpu_core, max_repl_uses,
+            user_queries: 0, anon_rss_max_kb, last_anon_rss_kb: 0,
+            retire_requested: false, protocol_violation: false, base_env_id: None,
+            busy_since: None, last_used: Instant::now(), warm_prefixes: VecDeque::with_capacity(256),
+            launch_spec, child: None, pid: None, stdin: None, stdout: None,
             #[cfg(unix)]
             cancel_write_fd: None,
             stderr_tail: Arc::new(Mutex::new(VecDeque::with_capacity(64))),
-            stderr_task: None,
-            rid_salt: random_hex(6),
-            rid_seq: 0,
-            recent_rids: VecDeque::with_capacity(64),
-            last_sent_rid: None,
-            rx_partial: Vec::with_capacity(4096),
-            cancel_signalled: false,
-            inflight_soft_safe: false,
-            consecutive_soft_cancels: 0,
-            coop_cancel_enabled,
+            stderr_task: None, rid_salt: random_hex(6), rid_seq: 0,
+            recent_rids: VecDeque::with_capacity(64), last_sent_rid: None,
+            rx_partial: Vec::with_capacity(4096), cancel_signalled: false,
+            inflight_soft_safe: false, consecutive_soft_cancels: 0, coop_cancel_enabled,
         }
     }
 
     pub fn is_running(&mut self) -> bool {
-        if self.protocol_violation {
-            return false;
-        }
-        let Some(child) = self.child.as_mut() else {
-            return false;
-        };
-        match child.try_wait() {
-            Ok(None) => true,
-            _ => false,
-        }
+        !self.protocol_violation && self.child.as_mut().map_or(false, |c| matches!(c.try_wait(), Ok(None)))
     }
 
     pub fn is_exhausted(&self) -> bool {
@@ -390,165 +293,98 @@ impl ReplWorker {
 
     pub fn record_warm_prefix(&mut self, h_root: u64, h_full: u64) {
         for h in [h_root, h_full] {
-            if h == 0 {
-                continue;
-            }
-            if !self.warm_prefixes.contains(&h) {
-                if self.warm_prefixes.len() >= 256 {
-                    self.warm_prefixes.pop_front();
-                }
+            if h != 0 && !self.warm_prefixes.contains(&h) {
+                if self.warm_prefixes.len() >= 256 { self.warm_prefixes.pop_front(); }
                 self.warm_prefixes.push_back(h);
             }
         }
     }
 
-    pub fn has_warm_prefix(&self, h: u64) -> bool {
-        h != 0 && self.warm_prefixes.contains(&h)
-    }
+    pub fn has_warm_prefix(&self, h: u64) -> bool { h != 0 && self.warm_prefixes.contains(&h) }
 
     pub fn sample_anon_rss_kb(&mut self) -> usize {
         #[cfg(target_os = "linux")]
         if let Some(pid) = self.pid {
             if let Ok(txt) = std::fs::read_to_string(format!("/proc/{pid}/statm")) {
                 let mut parts = txt.split_whitespace();
-                let _size = parts.next();
-                let rss_pages = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-                let shared_pages = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+                let _ = parts.next();
+                let rss = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+                let shared = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
                 let page_kb = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize) / 1024;
-                let anon_kb = rss_pages.saturating_sub(shared_pages) * page_kb;
-                self.last_anon_rss_kb = anon_kb;
-                if self.anon_rss_max_kb > 0 && anon_kb >= self.anon_rss_max_kb {
+                self.last_anon_rss_kb = rss.saturating_sub(shared) * page_kb;
+                if self.anon_rss_max_kb > 0 && self.last_anon_rss_kb >= self.anon_rss_max_kb {
                     self.retire_requested = true;
                 }
-                return anon_kb;
             }
         }
         self.last_anon_rss_kb
     }
 
-    pub fn stderr_snapshot(&self) -> String {
-        let g = self.stderr_tail.lock();
-        g.iter().cloned().collect::<Vec<_>>().join(" | ")
-    }
-
     pub async fn start(&mut self) -> Result<(), ReplError> {
         let spec = &self.launch_spec;
-        let mut repl_args: Vec<String> = Vec::new();
-        if spec.caps.ndjson {
-            repl_args.push("--ndjson".to_string());
-        }
-        let is_long_lived_mathlib =
-            matches!(self.tier.as_str(), "mathlib" | "standby" | "burst_mathlib");
-        if spec.caps.leak_env && is_long_lived_mathlib {
+        let mut repl_args = Vec::new();
+        if spec.caps.ndjson { repl_args.push("--ndjson".to_string()); }
+        if spec.caps.leak_env && matches!(self.tier.as_str(), "mathlib" | "standby" | "burst_mathlib") {
             repl_args.push("--leak-env".to_string());
         }
         if spec.caps.prefix_cache && !spec.use_prefix_cache {
-            repl_args.push("--prefix-cache-docs".to_string());
-            repl_args.push("0".to_string());
+            repl_args.extend(["--prefix-cache-docs".to_string(), "0".to_string()]);
         }
         if spec.caps.native_tactics {
             for so in &spec.dynlib_paths {
-                repl_args.push("--load-dynlib".to_string());
-                repl_args.push(so.to_string_lossy().to_string());
+                repl_args.extend(["--load-dynlib".to_string(), so.to_string_lossy().into_owned()]);
             }
         }
 
         let mut cmd = if !spec.bwrap_prefix.is_empty() {
             let mut c = Command::new(&spec.bwrap_prefix[0]);
-            c.args(&spec.bwrap_prefix[1..]);
-            c.arg(&spec.repl_path);
-            c.args(&repl_args);
+            c.args(&spec.bwrap_prefix[1..]).arg(&spec.repl_path);
             c
         } else if spec.use_taskset && self.cpu_core.is_some() {
-            let core = self.cpu_core.unwrap_or(0);
             let mut c = Command::new("taskset");
-            c.arg("-c").arg(core.to_string());
-            c.arg(&spec.repl_path);
-            c.args(&repl_args);
+            c.arg("-c").arg(self.cpu_core.unwrap_or(0).to_string()).arg(&spec.repl_path);
             c
         } else {
-            let mut c = Command::new(&spec.repl_path);
-            c.args(&repl_args);
-            c
+            Command::new(&spec.repl_path)
         };
-
-        cmd.current_dir(&spec.project_dir);
-        cmd.env_clear();
-        cmd.envs(&spec.env);
-        cmd.stdin(Stdio::piped());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-        cmd.kill_on_drop(true);
+        cmd.args(&repl_args)
+            .current_dir(&spec.project_dir)
+            .env_clear()
+            .envs(&spec.env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         #[cfg(unix)]
-        {
-            cmd.process_group(0);
-        }
-
-        #[cfg(unix)]
-        let mut cancel_pipe_pair: Option<(OwnedFd, OwnedFd)> = None;
-
-        #[cfg(unix)]
-        if spec.caps.cancel_fd && spec.bwrap_prefix.is_empty() && self.coop_cancel_enabled {
-            let mut fds = [0i32; 2];
-            #[cfg(target_os = "linux")]
-            let pipe_rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-            #[cfg(not(target_os = "linux"))]
-            let pipe_rc = unsafe {
-                let rc = libc::pipe(fds.as_mut_ptr());
-                if rc == 0 {
-                    libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
-                    libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
-                }
-                rc
-            };
-            if pipe_rc == 0 {
-                unsafe {
-                    let flags = libc::fcntl(fds[1], libc::F_GETFL, 0);
-                    if flags >= 0 {
-                        libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK);
-                    }
-                }
-                let r_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-                let w_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let cancel_pair = if spec.caps.cancel_fd && spec.bwrap_prefix.is_empty() && self.coop_cancel_enabled {
+            make_cancel_pipe().map(|(r_fd, w_fd)| {
                 let r_raw = r_fd.as_raw_fd();
                 cmd.env("LEAN_REPL_CANCEL_FD", "3");
                 unsafe {
                     cmd.pre_exec(move || {
-                        if r_raw == 3 {
-                            if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
-                                return Err(std::io::Error::last_os_error());
-                            }
-                        } else if libc::dup2(r_raw, 3) < 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        Ok(())
+                        let rc = if r_raw == 3 { libc::fcntl(3, libc::F_SETFD, 0) } else { libc::dup2(r_raw, 3) };
+                        if rc < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
                     });
                 }
-                cancel_pipe_pair = Some((r_fd, w_fd));
-            }
-        }
+                (r_fd, w_fd)
+            })
+        } else {
+            None
+        };
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| ReplError::Io(format!("Failed to spawn REPL: {e}")))?;
-
+        let mut child = cmd.spawn().map_err(|e| ReplError::Io(format!("Failed to spawn REPL: {e}")))?;
         #[cfg(unix)]
-        if let Some((r_fd, w_fd)) = cancel_pipe_pair {
+        if let Some((r_fd, w_fd)) = cancel_pair {
             drop(r_fd);
             self.cancel_write_fd = Some(w_fd);
         }
 
         self.pid = child.id();
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| ReplError::Io("Missing child stdin".to_string()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| ReplError::Io("Missing child stdout".to_string()))?;
-        let stderr = child.stderr.take();
+        let stdin = child.stdin.take().ok_or_else(|| ReplError::Io("Missing child stdin".to_string()))?;
+        let stdout = child.stdout.take().ok_or_else(|| ReplError::Io("Missing child stdout".to_string()))?;
 
         #[cfg(target_os = "linux")]
         {
@@ -569,45 +405,26 @@ impl ReplWorker {
             }
         }
 
-        if let Some(mut se) = stderr {
+        if let Some(mut se) = child.stderr.take() {
             let tail = Arc::clone(&self.stderr_tail);
             self.stderr_task = Some(tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let mut carry = Vec::with_capacity(512);
-                loop {
-                    match se.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            for &b in &buf[..n] {
-                                if b == b'\n' || carry.len() >= 512 {
-                                    let s = String::from_utf8_lossy(&carry);
-                                    let trimmed = s.trim();
-                                    if !trimmed.is_empty() {
-                                        let mut g = tail.lock();
-                                        if g.len() >= 64 {
-                                            g.pop_front();
-                                        }
-                                        g.push_back(trimmed.to_string());
-                                    }
-                                    carry.clear();
-                                } else {
-                                    carry.push(b);
-                                }
-                            }
-                        }
-                    }
-                }
-                if !carry.is_empty() {
-                    let s = String::from_utf8_lossy(&carry);
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
+                let push = |carry: &mut Vec<u8>| {
+                    let s = String::from_utf8_lossy(carry);
+                    if !s.trim().is_empty() {
                         let mut g = tail.lock();
-                        if g.len() >= 64 {
-                            g.pop_front();
-                        }
-                        g.push_back(trimmed.to_string());
+                        if g.len() >= 64 { g.pop_front(); }
+                        g.push_back(s.trim().to_string());
+                    }
+                    carry.clear();
+                };
+                let (mut buf, mut carry) = ([0u8; 4096], Vec::with_capacity(512));
+                while let Ok(n) = se.read(&mut buf).await {
+                    if n == 0 { break; }
+                    for &b in &buf[..n] {
+                        if b == b'\n' || carry.len() >= 512 { push(&mut carry); } else { carry.push(b); }
                     }
                 }
+                if !carry.is_empty() { push(&mut carry); }
             }));
         }
 
@@ -618,114 +435,65 @@ impl ReplWorker {
     }
 
     pub fn has_unread_stdout_bytes(&self) -> bool {
-        !self.rx_partial.is_empty()
-            || self
-                .stdout
-                .as_ref()
-                .map_or(false, |r| !r.buffer().is_empty())
+        !self.rx_partial.is_empty() || self.stdout.as_ref().map_or(false, |r| !r.buffer().is_empty())
     }
 
     fn next_rid(&mut self) -> String {
         self.rid_seq = self.rid_seq.wrapping_add(1);
         let rid = format!("{}-{}", self.rid_salt, self.rid_seq);
-        if self.recent_rids.len() >= 64 {
-            self.recent_rids.pop_front();
-        }
+        if self.recent_rids.len() >= 64 { self.recent_rids.pop_front(); }
         self.recent_rids.push_back(rid.clone());
         self.last_sent_rid = Some(rid.clone());
         rid
     }
 
     async fn read_bounded_frame(&mut self) -> Result<Vec<u8>, ReplError> {
-        let ndjson = self.launch_spec.caps.ndjson;
-        let stderr_tail = Arc::clone(&self.stderr_tail);
-        let snap_stderr = || -> String {
-            stderr_tail
-                .lock()
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" | ")
-        };
-        let reader = self
-            .stdout
-            .as_mut()
-            .ok_or_else(|| ReplError::ProcessDied("REPL stdout closed".to_string()))?;
+        let (ndjson, stderr_tail) = (self.launch_spec.caps.ndjson, Arc::clone(&self.stderr_tail));
+        let reader = self.stdout.as_mut().ok_or_else(|| ReplError::ProcessDied("REPL stdout closed".to_string()))?;
+        let overrun = || ReplError::LimitOverrun(format!("REPL frame exceeded {MAX_FRAME_BYTES} bytes"));
+        let eof_err = || ReplError::ProcessDied(format!("REPL process died (EOF). stderr={}", format_stderr(&stderr_tail)));
 
         if ndjson {
             loop {
-                let buf = reader
-                    .fill_buf()
-                    .await
-                    .map_err(|e| ReplError::Io(format!("REPL stdout read error: {e}")))?;
-                if buf.is_empty() {
-                    return Err(ReplError::ProcessDied(format!(
-                        "REPL process died (EOF). stderr={}",
-                        snap_stderr()
-                    )));
+                let buf = reader.fill_buf().await.map_err(|e| ReplError::Io(format!("REPL stdout read error: {e}")))?;
+                if buf.is_empty() { return Err(eof_err()); }
+                let (copy_len, consume_len, complete) = match memchr(b'\n', buf) {
+                    Some(nl) => (nl, nl + 1, true),
+                    None => (buf.len(), buf.len(), false),
+                };
+                if self.rx_partial.len() + copy_len > MAX_FRAME_BYTES {
+                    self.rx_partial.clear();
+                    reader.consume(consume_len);
+                    return Err(overrun());
                 }
-                if let Some(nl) = memchr(b'\n', buf) {
-                    if self.rx_partial.len() + nl > MAX_FRAME_BYTES {
-                        self.rx_partial.clear();
-                        reader.consume(nl + 1);
-                        return Err(ReplError::LimitOverrun(format!(
-                            "REPL frame exceeded {} bytes",
-                            MAX_FRAME_BYTES
-                        )));
-                    }
-                    self.rx_partial.extend_from_slice(&buf[..nl]);
-                    reader.consume(nl + 1);
-                    if self.rx_partial.iter().all(|b| b.is_ascii_whitespace()) {
+                self.rx_partial.extend_from_slice(&buf[..copy_len]);
+                reader.consume(consume_len);
+                if complete {
+                    if self.rx_partial.iter().all(u8::is_ascii_whitespace) {
                         self.rx_partial.clear();
                         continue;
                     }
                     return Ok(std::mem::take(&mut self.rx_partial));
-                } else {
-                    let take = buf.len();
-                    if self.rx_partial.len() + take > MAX_FRAME_BYTES {
-                        self.rx_partial.clear();
-                        reader.consume(take);
-                        return Err(ReplError::LimitOverrun(format!(
-                            "REPL frame exceeded {} bytes",
-                            MAX_FRAME_BYTES
-                        )));
-                    }
-                    self.rx_partial.extend_from_slice(buf);
-                    reader.consume(take);
                 }
             }
-        } else {
-            let mut line = Vec::with_capacity(1024);
-            loop {
-                line.clear();
-                let n = reader
-                    .read_until(b'\n', &mut line)
-                    .await
-                    .map_err(|e| ReplError::Io(format!("REPL stdout read error: {e}")))?;
-                if n == 0 {
-                    if !self.rx_partial.is_empty() {
-                        return Ok(std::mem::take(&mut self.rx_partial));
-                    }
-                    return Err(ReplError::ProcessDied(format!(
-                        "REPL process died (EOF). stderr={}",
-                        snap_stderr()
-                    )));
-                }
-                if line == b"\n" || line == b"\r\n" {
-                    if !self.rx_partial.is_empty() {
-                        return Ok(std::mem::take(&mut self.rx_partial));
-                    }
-                    continue;
-                }
-                if self.rx_partial.len() + line.len() > MAX_FRAME_BYTES {
-                    self.rx_partial.clear();
-                    return Err(ReplError::LimitOverrun(format!(
-                        "REPL frame exceeded {} bytes",
-                        MAX_FRAME_BYTES
-                    )));
-                }
-                self.rx_partial.extend_from_slice(&line);
+        }
+
+        let mut line = Vec::with_capacity(1024);
+        loop {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line).await.map_err(|e| ReplError::Io(format!("REPL stdout read error: {e}")))?;
+            if n == 0 {
+                return if !self.rx_partial.is_empty() { Ok(std::mem::take(&mut self.rx_partial)) } else { Err(eof_err()) };
             }
+            if line == b"\n" || line == b"\r\n" {
+                if !self.rx_partial.is_empty() { return Ok(std::mem::take(&mut self.rx_partial)); }
+                continue;
+            }
+            if self.rx_partial.len() + line.len() > MAX_FRAME_BYTES {
+                self.rx_partial.clear();
+                return Err(overrun());
+            }
+            self.rx_partial.extend_from_slice(&line);
         }
     }
 
@@ -739,46 +507,27 @@ impl ReplWorker {
     ) -> Result<(Vec<u8>, f64, Option<i64>), ReplError> {
         let t0 = Instant::now();
         let deadline = t0 + Duration::from_secs_f64(timeout_s.max(0.05));
-        let ndjson = self.launch_spec.caps.ndjson;
-        let use_rid = self.launch_spec.caps.rid_echo;
-        let expected_rid = if use_rid { Some(self.next_rid()) } else { None };
-        self.inflight_soft_safe =
-            is_user_query && !soft_cancel_unsafe_re().is_match(cmd_code);
+        let expected_rid = self.launch_spec.caps.rid_echo.then(|| self.next_rid());
+        self.inflight_soft_safe = is_user_query && !soft_cancel_unsafe_re().is_match(cmd_code);
 
-        let mut payload = serde_json::Map::new();
-        payload.insert(
-            "cmd".to_string(),
-            serde_json::Value::String(cmd_code.to_string()),
-        );
+        let mut payload = serde_json::Map::from_iter([
+            ("cmd".to_string(), serde_json::Value::String(cmd_code.to_string())),
+        ]);
         if !force_no_env {
             if let Some(env_id) = self.base_env_id {
                 payload.insert("env".to_string(), serde_json::Value::from(env_id));
                 if is_user_query {
-                    if self.launch_spec.caps.ephemeral {
-                        payload.insert("ephemeral".to_string(), serde_json::Value::Bool(true));
-                    } else {
-                        payload.insert("gc".to_string(), serde_json::Value::Bool(true));
-                    }
+                    let key = if self.launch_spec.caps.ephemeral { "ephemeral" } else { "gc" };
+                    payload.insert(key.to_string(), serde_json::Value::Bool(true));
                 }
             } else if is_user_query {
                 self.protocol_violation = true;
-                return Err(ReplError::ProtocolViolation(
-                    "REPL worker missing initialized base_env_id".to_string(),
-                ));
+                return Err(ReplError::ProtocolViolation("REPL worker missing initialized base_env_id".to_string()));
             }
         }
-        let needs_client_fg_projection =
-            infotree == Some("failure_goals") && !self.launch_spec.caps.failure_goals_native;
+        let needs_fg_proj = infotree == Some("failure_goals") && !self.launch_spec.caps.failure_goals_native;
         if let Some(it) = infotree {
-            let wire_it = if needs_client_fg_projection {
-                "tactics"
-            } else {
-                it
-            };
-            payload.insert(
-                "infotree".to_string(),
-                serde_json::Value::String(wire_it.to_string()),
-            );
+            payload.insert("infotree".to_string(), serde_json::Value::String(if needs_fg_proj { "tactics" } else { it }.to_string()));
         }
         if let Some(ref rid) = expected_rid {
             payload.insert("rid".to_string(), serde_json::Value::String(rid.clone()));
@@ -786,79 +535,38 @@ impl ReplWorker {
 
         let mut wire = serde_json::to_vec(&serde_json::Value::Object(payload))
             .map_err(|e| ReplError::Io(format!("Failed to serialize REPL payload: {e}")))?;
-        if ndjson {
-            wire.push(b'\n');
-        } else {
-            wire.extend_from_slice(b"\n\n");
-        }
+        wire.extend_from_slice(if self.launch_spec.caps.ndjson { b"\n" } else { b"\n\n" });
 
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| ReplError::ProcessDied("REPL stdin closed".to_string()))?;
-        let write_rem = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(50));
-        tokio::time::timeout(write_rem, stdin.write_all(&wire))
-            .await
-            .map_err(|_| {
-                ReplError::Timeout(format!(
-                    "Lean REPL stdin write timed out in {timeout_s:?} seconds"
-                ))
-            })?
-            .map_err(|e| ReplError::ProcessDied(format!("REPL stdin write failed: {e}")))?;
-        let flush_rem = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(50));
-        tokio::time::timeout(flush_rem, stdin.flush())
-            .await
-            .map_err(|_| {
-                ReplError::Timeout(format!(
-                    "Lean REPL stdin flush timed out in {timeout_s:?} seconds"
-                ))
-            })?
-            .map_err(|e| ReplError::ProcessDied(format!("REPL stdin flush failed: {e}")))?;
+        let stdin = self.stdin.as_mut().ok_or_else(|| ReplError::ProcessDied("REPL stdin closed".to_string()))?;
+        let io_rem = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(50));
+        tokio::time::timeout(io_rem, async {
+            stdin.write_all(&wire).await?;
+            stdin.flush().await
+        })
+        .await
+        .map_err(|_| ReplError::Timeout(format!("Lean REPL stdin write timed out in {timeout_s:?} seconds")))?
+        .map_err(|e| ReplError::ProcessDied(format!("REPL stdin write failed: {e}")))?;
 
         let frame = loop {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                return Err(ReplError::Timeout(format!(
-                    "Lean REPL command timed out in {timeout_s:?} seconds"
-                )));
+                return Err(ReplError::Timeout(format!("Lean REPL command timed out in {timeout_s:?} seconds")));
             }
             let raw = tokio::time::timeout(rem, self.read_bounded_frame())
                 .await
-                .map_err(|_| {
-                    ReplError::Timeout(format!(
-                        "Lean REPL command timed out in {timeout_s:?} seconds"
-                    ))
-                })??;
-
-            let parsed = match parse_and_strip_frame(&raw) {
-                Ok(p) => p,
-                Err(e) => {
+                .map_err(|_| ReplError::Timeout(format!("Lean REPL command timed out in {timeout_s:?} seconds")))??;
+            let parsed = parse_and_strip_frame(&raw).map_err(|e| { self.protocol_violation = true; e })?;
+            let Some(ref exp) = expected_rid else { break parsed };
+            match parsed.rid.as_deref() {
+                Some(got) if got == exp => break parsed,
+                Some(got) if self.recent_rids.iter().any(|r| r == got) => {
+                    self.retire_requested = true;
+                    return Err(ReplError::StaleFrame("Stale REPL frame received on active query".to_string()));
+                }
+                _ => {
                     self.protocol_violation = true;
-                    return Err(e);
+                    return Err(ReplError::ProtocolViolation("REPL protocol violation: frame rid mismatch".to_string()));
                 }
-            };
-            if let Some(ref exp) = expected_rid {
-                match parsed.rid.as_deref() {
-                    Some(got) if got == exp => break parsed,
-                    Some(got) if self.recent_rids.iter().any(|r| r == got) => {
-                        self.retire_requested = true;
-                        return Err(ReplError::StaleFrame(
-                            "Stale REPL frame received on active query".to_string(),
-                        ));
-                    }
-                    _ => {
-                        self.protocol_violation = true;
-                        return Err(ReplError::ProtocolViolation(
-                            "REPL protocol violation: frame rid mismatch".to_string(),
-                        ));
-                    }
-                }
-            } else {
-                break parsed;
             }
         };
 
@@ -866,30 +574,20 @@ impl ReplWorker {
         if frame.dirty || frame.cancelled {
             self.retire_requested = true;
             if is_user_query {
-                return Err(ReplError::StaleFrame(
-                    "REPL returned dirty/cancelled frame on active query".to_string(),
-                ));
+                return Err(ReplError::StaleFrame("REPL returned dirty/cancelled frame on active query".to_string()));
             }
         } else if is_user_query {
             self.consecutive_soft_cancels = 0;
         }
         if is_user_query {
             self.user_queries += 1;
-            if self.user_queries % 4 == 0 {
-                self.sample_anon_rss_kb();
-            }
+            if self.user_queries % 4 == 0 { self.sample_anon_rss_kb(); }
         } else if self.base_env_id.is_none() && frame.env.is_some() {
             self.base_env_id = frame.env;
         }
         self.last_used = Instant::now();
-        let elapsed_s = t0.elapsed().as_secs_f64();
-
-        let final_json = if needs_client_fg_projection {
-            project_failure_goals_from_infotree(&frame.stripped_json)
-        } else {
-            frame.stripped_json
-        };
-        Ok((final_json, elapsed_s, frame.env))
+        let final_json = if needs_fg_proj { project_failure_goals_from_infotree(&frame.stripped_json) } else { frame.stripped_json };
+        Ok((final_json, t0.elapsed().as_secs_f64(), frame.env))
     }
 
     pub fn can_attempt_soft_cancel(&mut self) -> bool {
@@ -908,129 +606,69 @@ impl ReplWorker {
                 && self.is_running()
         }
         #[cfg(not(unix))]
-        {
-            false
-        }
+        { false }
     }
 
     pub fn send_cancel_signal(&mut self) -> bool {
         #[cfg(unix)]
         {
-            let Some(ref fd) = self.cancel_write_fd else {
-                return false;
-            };
-            let Some(ref rid) = self.last_sent_rid else {
-                return false;
-            };
-            let Ok(rid_json) = serde_json::to_string(rid) else {
-                return false;
-            };
+            let (Some(ref fd), Some(ref rid)) = (&self.cancel_write_fd, &self.last_sent_rid) else { return false };
+            let Ok(rid_json) = serde_json::to_string(rid) else { return false };
             let msg = format!("{{\"op\":\"cancel\",\"rid\":{rid_json}}}\n");
             let bytes = msg.as_bytes();
             let mut written = 0usize;
             while written < bytes.len() {
-                let rc = unsafe {
-                    libc::write(
-                        fd.as_raw_fd(),
-                        bytes[written..].as_ptr().cast::<libc::c_void>(),
-                        bytes.len() - written,
-                    )
-                };
-                if rc > 0 {
-                    written += rc as usize;
-                } else {
-                    return false;
-                }
+                let rc = unsafe { libc::write(fd.as_raw_fd(), bytes[written..].as_ptr().cast(), bytes.len() - written) };
+                if rc > 0 { written += rc as usize; } else { return false; }
             }
             self.cancel_signalled = true;
             true
         }
         #[cfg(not(unix))]
-        {
-            false
-        }
+        { false }
     }
 
     pub async fn await_soft_cancel_drain(&mut self, grace: Duration) -> bool {
-        if !self.cancel_signalled {
-            return false;
-        }
-        self.cancel_signalled = false;
+        if !std::mem::replace(&mut self.cancel_signalled, false) { return false; }
         let deadline = Instant::now() + grace;
         let target_rid = self.last_sent_rid.clone();
 
-        let drained = loop {
+        loop {
             let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return false;
-            }
-            let Ok(Ok(raw)) = tokio::time::timeout(rem, self.read_bounded_frame()).await else {
-                return false;
-            };
-            let Ok(parsed) = parse_and_strip_frame(&raw) else {
-                self.protocol_violation = true;
-                return false;
-            };
-            if parsed.dirty {
-                return false;
-            }
+            if rem.is_zero() { return false; }
+            let Ok(Ok(raw)) = tokio::time::timeout(rem, self.read_bounded_frame()).await else { return false };
+            let Ok(parsed) = parse_and_strip_frame(&raw) else { self.protocol_violation = true; return false; };
+            if parsed.dirty { return false; }
             if target_rid.is_some() && parsed.rid != target_rid {
-                if let Some(ref got) = parsed.rid {
-                    if self.recent_rids.iter().any(|r| r == got) {
-                        continue;
-                    }
+                if parsed.rid.as_ref().map_or(false, |got| self.recent_rids.iter().any(|r| r == got)) {
+                    continue;
                 }
                 self.protocol_violation = true;
                 return false;
             }
-            if parsed.cancelled || parsed.env == self.base_env_id {
-                break true;
-            }
-            return false;
-        };
-
-        if !drained {
+            if parsed.cancelled || parsed.env == self.base_env_id { break; }
             return false;
         }
-        if let Some(ref r) = self.stdout {
-            if !r.buffer().is_empty() {
-                return false;
-            }
-        }
+        if self.stdout.as_ref().map_or(false, |r| !r.buffer().is_empty()) { return false; }
 
         #[cfg(target_os = "linux")]
         if let Some(pid) = self.pid {
             let ticks0 = read_proc_cpu_ticks(pid);
-            let sample_wait = Duration::from_millis(40)
-                .min(grace / 4)
-                .max(Duration::from_millis(8));
-            tokio::time::sleep(sample_wait).await;
-            let ticks1 = read_proc_cpu_ticks(pid);
-            let ticks_ok = match (ticks0, ticks1) {
+            tokio::time::sleep(Duration::from_millis(40).min(grace / 4).max(Duration::from_millis(8))).await;
+            let ticks_ok = match (ticks0, read_proc_cpu_ticks(pid)) {
                 (Some(t0), Some(t1)) => t1.saturating_sub(t0) <= 1,
                 _ => true,
             };
-            if !ticks_ok || !worker_threads_quiescent(pid) {
-                return false;
-            }
+            if !ticks_ok || !worker_threads_quiescent(pid) { return false; }
         }
 
-        let prior_soft_cancels = self.consecutive_soft_cancels;
-        let barrier_timeout = deadline
-            .saturating_duration_since(Instant::now())
-            .as_secs_f64()
-            .max(0.15);
-        match self
-            .send_command("example : True := trivial", barrier_timeout, None, false, true)
-            .await
-        {
+        let prior = self.consecutive_soft_cancels;
+        let barrier_timeout = deadline.saturating_duration_since(Instant::now()).as_secs_f64().max(0.15);
+        match self.send_command("example : True := trivial", barrier_timeout, None, false, true).await {
             Ok((bytes, _, _)) => {
                 self.user_queries = self.user_queries.saturating_sub(1);
-                let sum = crate::cache::summarize_lean_payload(&bytes);
-                let ok = !sum.has_error && !self.retire_requested && !self.protocol_violation;
-                if ok {
-                    self.consecutive_soft_cancels = prior_soft_cancels.saturating_add(1);
-                }
+                let ok = !crate::cache::summarize_lean_payload(&bytes).has_error && !self.retire_requested && !self.protocol_violation;
+                if ok { self.consecutive_soft_cancels = prior.saturating_add(1); }
                 ok
             }
             Err(_) => false,
@@ -1040,23 +678,14 @@ impl ReplWorker {
     pub async fn close(&mut self) {
         self.stdin.take();
         #[cfg(unix)]
-        {
-            self.cancel_write_fd.take();
-        }
+        self.cancel_write_fd.take();
         #[cfg(unix)]
-        if let Some(live_pid) = self.child.as_ref().and_then(|c| c.id()) {
+        if let Some(live_pid) = self.child.as_ref().and_then(Child::id) {
             let pgid = -(live_pid as libc::pid_t);
-            unsafe {
-                libc::kill(pgid, libc::SIGTERM);
-            }
+            unsafe { libc::kill(pgid, libc::SIGTERM); }
             if let Some(child) = self.child.as_mut() {
-                if tokio::time::timeout(Duration::from_millis(150), child.wait())
-                    .await
-                    .is_err()
-                {
-                    unsafe {
-                        libc::kill(pgid, libc::SIGKILL);
-                    }
+                if tokio::time::timeout(Duration::from_millis(150), child.wait()).await.is_err() {
+                    unsafe { libc::kill(pgid, libc::SIGKILL); }
                     let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
                 }
             }
@@ -1068,41 +697,25 @@ impl ReplWorker {
         }
         self.child = None;
         self.stdout = None;
-        if let Some(t) = self.stderr_task.take() {
-            t.abort();
-        }
+        if let Some(t) = self.stderr_task.take() { t.abort(); }
     }
 }
 
 #[cfg(target_os = "linux")]
 fn read_proc_cpu_ticks(pid: u32) -> Option<u64> {
     let txt = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let idx = txt.rfind(')')?;
-    let fields: Vec<&str> = txt[idx + 1..].split_whitespace().collect();
-    let utime = fields.get(11)?.parse::<u64>().ok()?;
-    let stime = fields.get(12)?.parse::<u64>().ok()?;
-    Some(utime.saturating_add(stime))
+    let fields: Vec<&str> = txt[txt.rfind(')')? + 1..].split_whitespace().collect();
+    Some(fields.get(11)?.parse::<u64>().ok()?.saturating_add(fields.get(12)?.parse::<u64>().ok()?))
 }
 
 #[cfg(target_os = "linux")]
 fn worker_threads_quiescent(pid: u32) -> bool {
-    let task_dir = format!("/proc/{pid}/task");
-    let Ok(rd) = std::fs::read_dir(&task_dir) else {
-        return true;
-    };
-    for entry in rd.flatten() {
-        let stat_path = entry.path().join("stat");
-        let Ok(txt) = std::fs::read_to_string(&stat_path) else {
-            continue;
-        };
-        if let Some(idx) = txt.rfind(')') {
-            let state = txt[idx + 1..].trim_start().as_bytes().first().copied();
-            if state == Some(b'R') {
-                return false;
-            }
-        }
-    }
-    true
+    let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return true };
+    rd.flatten().all(|entry| {
+        std::fs::read_to_string(entry.path().join("stat")).ok().map_or(true, |txt| {
+            txt.rfind(')').map_or(true, |idx| txt[idx + 1..].trim_start().as_bytes().first() != Some(&b'R'))
+        })
+    })
 }
 
 #[cfg(test)]
@@ -1111,26 +724,20 @@ mod tests {
 
     #[test]
     fn test_parse_and_strip_frame_preserves_strings_containing_rid() {
-        let raw = br#"{"env":0,"rid":"abc-1","messages":[{"severity":"error","data":"literal \"rid\": \"keep\""}]}"#;
-        let parsed = parse_and_strip_frame(raw).unwrap();
+        let parsed = parse_and_strip_frame(br#"{"env":0,"rid":"abc-1","messages":[{"severity":"error","data":"literal \"rid\": \"keep\""}]}"#).unwrap();
         assert_eq!(parsed.rid.as_deref(), Some("abc-1"));
         assert_eq!(parsed.env, Some(0));
         let v: serde_json::Value = serde_json::from_slice(&parsed.stripped_json).unwrap();
-        assert!(v.get("rid").is_none());
-        assert_eq!(v["env"], 0);
-        assert!(v["messages"][0]["data"].as_str().unwrap().contains("rid"));
+        assert!(v.get("rid").is_none() && v["env"] == 0 && v["messages"][0]["data"].as_str().unwrap().contains("rid"));
     }
 
     #[test]
     fn test_project_failure_goals() {
         let raw = r#"{"env":0,"messages":[{"severity":"error","pos":{"line":5,"column":2},"data":"fail"}],"infotree":[{"kind":"TacticInfo","node":{"goalsBefore":["⊢ Q"],"stx":{"range":{"start":{"line":5,"column":2}}}}}]}"#.as_bytes();
-        let out = project_failure_goals_from_infotree(raw);
-        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&project_failure_goals_from_infotree(raw)).unwrap();
         assert_eq!(v["infotree"].as_array().unwrap().len(), 1);
-
         let ok_raw = r#"{"env":0,"messages":[],"infotree":[{"kind":"TacticInfo","node":{"goalsBefore":["⊢ True"]}}]}"#.as_bytes();
-        let ok_out = project_failure_goals_from_infotree(ok_raw);
-        let ok_v: serde_json::Value = serde_json::from_slice(&ok_out).unwrap();
+        let ok_v: serde_json::Value = serde_json::from_slice(&project_failure_goals_from_infotree(ok_raw)).unwrap();
         assert_eq!(ok_v["infotree"].as_array().unwrap().len(), 0);
     }
 }

@@ -6,7 +6,6 @@ mod repl;
 mod routes;
 
 use std::sync::Arc;
-
 use tracing::{info, warn};
 
 use crate::cache::{RequestTraceRing, VerificationCacheSingleflight};
@@ -20,16 +19,10 @@ use crate::routes::{build_router, AppState};
 fn raise_nofile_limit(target: u64) {
     #[cfg(unix)]
     unsafe {
-        let mut rlim = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
+        let mut rlim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) == 0 {
             let want = target.min(rlim.rlim_max as u64).max(rlim.rlim_cur as u64);
-            let next = libc::rlimit {
-                rlim_cur: want as libc::rlim_t,
-                rlim_max: rlim.rlim_max,
-            };
+            let next = libc::rlimit { rlim_cur: want as libc::rlim_t, rlim_max: rlim.rlim_max };
             let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &next);
         }
     }
@@ -87,8 +80,7 @@ async fn async_main(settings: Settings, topology: env_probe::CpuTopology) {
         );
         std::process::exit(1);
     }
-    let (pins, default_options, cache_workspace_fp) =
-        resolve_static_health_pins(&settings, &launch_spec);
+    let (pins, default_options, cache_workspace_fp) = resolve_static_health_pins(&settings, &launch_spec);
 
     info!(
         fingerprint = %pins.fingerprint,
@@ -102,36 +94,28 @@ async fn async_main(settings: Settings, topology: env_probe::CpuTopology) {
         "Booting max-lean-server-rs"
     );
 
-    let host = settings.host.clone();
-    let port = settings.port;
-    let api_key = settings.api_key.clone();
-    let cache_max_entries = settings.cache_max_entries;
-    let cache_max_bytes = settings.cache_max_bytes;
-    let telemetry_path = settings.telemetry_jsonl_path.clone();
-
-    let listener = match tokio::net::TcpListener::bind((host.as_str(), port)).await {
+    let listener = match tokio::net::TcpListener::bind((settings.host.as_str(), settings.port)).await {
         Ok(l) => l,
         Err(e) => {
-            warn!("Failed to bind {host}:{port}: {e}");
+            warn!("Failed to bind {}:{}: {e}", settings.host, settings.port);
             std::process::exit(1);
         }
     };
     let bound_addr = listener
         .local_addr()
         .map(|a| a.to_string())
-        .unwrap_or_else(|_| format!("{host}:{port}"));
+        .unwrap_or_else(|_| format!("{}:{}", settings.host, settings.port));
 
-    let pool = PoolManager::new(settings, launch_spec, topology, default_options);
     let cache = Arc::new(VerificationCacheSingleflight::new(
-        cache_max_entries,
-        cache_max_bytes,
+        settings.cache_max_entries,
+        settings.cache_max_bytes,
     ));
-    let traces = Arc::new(RequestTraceRing::new(16_384, &telemetry_path));
+    let traces = Arc::new(RequestTraceRing::new(16_384, &settings.telemetry_jsonl_path));
+    let api_key = settings.api_key.clone();
+    let pool = PoolManager::new(settings, launch_spec, topology, default_options);
 
     let pool_boot = Arc::clone(&pool);
-    tokio::spawn(async move {
-        pool_boot.start_prewarm().await;
-    });
+    tokio::spawn(async move { pool_boot.start_prewarm().await; });
 
     let app_state = Arc::new(AppState {
         pool: Arc::clone(&pool),
@@ -142,16 +126,13 @@ async fn async_main(settings: Settings, topology: env_probe::CpuTopology) {
         api_key,
     });
 
-    let app = build_router(app_state);
     info!("Listening on http://{bound_addr}");
-
     let pool_shutdown = Arc::clone(&pool);
-    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+    let server = axum::serve(listener, build_router(app_state)).with_graceful_shutdown(async move {
         shutdown_signal().await;
         info!("Shutdown signal received; draining REPL workers...");
         pool_shutdown.cleanup().await;
     });
-
     if let Err(e) = server.await {
         warn!("HTTP server error: {e}");
     }
@@ -159,20 +140,15 @@ async fn async_main(settings: Settings, topology: env_probe::CpuTopology) {
 }
 
 async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+    let ctrl_c = async { let _ = tokio::signal::ctrl_c().await; };
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
             sig.recv().await;
         }
     };
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
-
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
