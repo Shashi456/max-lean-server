@@ -21,7 +21,7 @@ from pydantic.json_schema import GenerateJsonSchema
 from .cache_singleflight import SEMANTICS_VERSION, VerificationCacheSingleflight
 from .header_parser import parse_lakefile_lean_options
 from .lean_env import DEFAULT_MIMALLOC_ENV, ENV_OFF_TOKENS, get_repl_launch_spec, is_repro_profile, parse_cpu_list, read_manifest_mathlib_rev
-from .manager import Manager
+from .manager import Manager, PoolLifecycle
 from .routers.check import backward_router, router as check_router
 from .settings import HAS_ORJSON, Settings, __version__, dumps_bytes, fast_json_response, get_env, load_dotenv_cached, require_key, settings
 
@@ -29,7 +29,14 @@ setattr(GenerateJsonSchema, "sort", lambda self, value, parent_key=None: value)
 health_router = APIRouter()
 
 
-def _append_bytes(path: Path, data: bytes) -> None:
+def _append_bytes(path: Path, data: bytes, max_bytes: int = 0) -> None:
+    if max_bytes > 0:
+        try:
+            if path.is_file() and path.stat().st_size + len(data) > max_bytes:
+                backup = Path(f"{path}.1")
+                os.replace(path, backup)
+        except OSError:
+            pass
     with path.open("ab") as fh:
         fh.write(data)
 
@@ -91,22 +98,27 @@ def resolve_static_health_pins(*, project_dir: Path, repl_path: Path, configured
     bf = lambda attr: bool(getattr(caps, attr, False))
     ndjson, ephemeral, leak_env = bf("ndjson"), bf("ephemeral"), bf("leak_env")
     rid_echo, heartbeats, fg_native, cancel_fd = bf("rid_echo") or bf("rid"), bf("heartbeats"), bf("failure_goals"), bf("cancel_fd")
+    declarations, max_hb_cap, result_fd = bf("declarations"), bf("max_heartbeats"), bf("result_fd")
     native_tactics = bool(bf("native_tactics") and norm_profile != "repro")
     native_tactics_sha = str(getattr(caps, "native_tactics_sha", "") or "") if native_tactics else ""
+    patch_id = str(getattr(caps, "patch_id", "") or "")
+    lean_githash = str(getattr(caps, "lean_githash", "") or "")
     zygote, native_snaps = bf("zygote_available"), bf("native_header_snapshots")
-    hugetext_active = bool((getattr(launch_spec, "extra", None) or {}).get("hugetext_active", False) and norm_profile != "repro")
+    spec_extra = getattr(launch_spec, "extra", None) or {}
+    hugetext_active = bool(spec_extra.get("hugetext_active", False) and norm_profile != "repro")
+    exec_b2b = str(spec_extra.get("exec_b2b", "") or "")
     protocol = str(getattr(launch_spec, "protocol", "pretty_double_newline"))
 
-    cap_tags = [n for n, on in (("ndjson", ndjson), ("ephemeral", ephemeral), ("leak_env", leak_env), ("rid_echo", rid_echo), ("heartbeats", heartbeats), ("failure_goals", fg_native), ("cancel_fd", cancel_fd), ("native_tactics", native_tactics), ("zygote", zygote)) if on]
+    cap_tags = [n for n, on in (("ndjson", ndjson), ("ephemeral", ephemeral), ("leak_env", leak_env), ("rid_echo", rid_echo), ("heartbeats", heartbeats), ("failure_goals", fg_native), ("cancel_fd", cancel_fd), ("declarations", declarations), ("native_tactics", native_tactics), ("zygote", zygote)) if on]
     repl_mode = "+".join(cap_tags) if cap_tags else "stock"
     repl_version = f"{repl_git_sha[:12]} ({repl_mode})" if repl_git_sha != "unknown" else repl_mode
     verifier_version = f"kimina-opt-{server_version}"
     pins_core: dict[str, Any] = {
         "semantics_version": SEMANTICS_VERSION,
         "server": {"name": "leanpool", "version": server_version, "verifier_version": verifier_version, "api": ["kimina-v2", "kimina-v1-verify"]},
-        "lean": {"version": lean_version, "toolchain": lean_toolchain},
+        "lean": {"version": lean_version, "toolchain": lean_toolchain, **({"githash": lean_githash} if lean_githash else {})},
         "project": {"name": project_dir.name or "workspace", "kind": "mathlib" if (project_dir / "Mathlib.lean").is_file() else "lake-project", "git_sha": project_git_sha, "mathlib_rev": mathlib_rev, "workspace_fingerprint": workspace_fingerprint, "lake_lean_options": lake_opts},
-        "repl": {"kind": "patched-repl" if cap_tags else "stock-repl", "git_sha": repl_git_sha, "protocol": protocol, "native_tactics_sha": native_tactics_sha},
+        "repl": {"kind": "patched-repl" if cap_tags else "stock-repl", "git_sha": repl_git_sha, "protocol": protocol, "native_tactics_sha": native_tactics_sha, **({"patch_id": patch_id} if patch_id else {}), **({"exec_b2b": exec_b2b} if exec_b2b else {})},
         "defaults": {"profile": norm_profile, "options": dict(default_options or {}), "import_policy": "exact", "header_alias": header_alias_mode, "strict_imports": True},
     }
     fingerprint = f"b2b128:{hashlib.blake2b(json.dumps(pins_core, sort_keys=True).encode('utf-8'), digest_size=16).hexdigest()}"
@@ -117,7 +129,8 @@ def resolve_static_health_pins(*, project_dir: Path, repl_path: Path, configured
         "lake_lean_options": lake_opts, "protocol": protocol, "pins": {"fingerprint": fingerprint, **pins_core},
         "capabilities": {
             "ndjson": ndjson, "ephemeral": ephemeral, "leak_env": leak_env, "rid_echo": rid_echo, "heartbeats": heartbeats, "failure_goals": True, "failure_goals_native": fg_native,
-            "cancel_fd": cancel_fd, "native_tactics": native_tactics, "zygote_available": zygote, "native_header_snapshots": native_snaps,
+            "cancel_fd": cancel_fd, "declarations": declarations, "max_heartbeats": max_hb_cap, "result_fd": result_fd,
+            "native_tactics": native_tactics, "zygote_available": zygote, "native_header_snapshots": native_snaps,
             "tmpfs_active": bool(getattr(launch_spec, "tmpfs_active", False)), "hugetext_active": hugetext_active, "sync_elab": bf("sync_elab"), "deferred_drop": bf("deferred_drop"),
             "prefix_cache": bf("prefix_cache"), "orjson": HAS_ORJSON, "cache_enabled": cache_enabled, "singleflight_enabled": singleflight_enabled, "per_request_options": True,
             "group_cancel": True, "elastic_pool": True, "lpt_batch_scheduling": True, "import_policy": ["exact", "promote_mathlib"], "infotree": ["full", "tactics", "original", "substantive", "failure_goals"],
@@ -146,11 +159,16 @@ class RequestTraceRing:
 
 
 class AsyncJsonlTelemetrySink:
-    def __init__(self, log_path: str | Path, *, max_queue: int = 16384) -> None:
+    def __init__(self, log_path: str | Path, *, max_queue: int = 16384, max_bytes: int | None = None) -> None:
         self.path, self.max_queue = Path(log_path), max_queue
+        if max_bytes is None:
+            raw_mb = (get_env("LEAN_SERVER_TELEMETRY_MAX_MB", "256") or "256").strip()
+            self.max_bytes = (int(raw_mb) * 1024 * 1024) if raw_mb.isdigit() else 256 * 1024 * 1024
+        else:
+            self.max_bytes = max(0, int(max_bytes))
         self._queue: deque[bytes] = deque()
         self._wake, self._closed, self._task = asyncio.Event(), False, None
-        self.enqueued_total = self.flushed_total = self.dropped_total = 0
+        self.enqueued_total = self.flushed_total = self.dropped_total = self.write_errors_total = 0
 
     def start(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -167,14 +185,15 @@ class AsyncJsonlTelemetrySink:
                     self.enqueued_total += 1
                     self._wake.set()
                 except Exception:
-                    pass
+                    self.dropped_total += 1
 
     async def _flush_once(self) -> None:
         if chunks := [self._queue.popleft() for _ in range(min(512, len(self._queue)))]:
             try:
-                await asyncio.get_running_loop().run_in_executor(None, _append_bytes, self.path, b"".join(chunks))
+                await asyncio.get_running_loop().run_in_executor(None, _append_bytes, self.path, b"".join(chunks), self.max_bytes)
                 self.flushed_total += len(chunks)
             except Exception as exc:
+                self.write_errors_total += 1
                 logger.warning("Async telemetry flush failed ({}): {}", self.path, exc)
 
     async def _flush_loop(self) -> None:
@@ -202,23 +221,36 @@ class AsyncJsonlTelemetrySink:
             await self._flush_once()
 
     def stats(self) -> dict[str, Any]:
-        return {"enabled": True, "path": str(self.path), "enqueued": self.enqueued_total, "flushed": self.flushed_total, "dropped": self.dropped_total, "queue_len": len(self._queue)}
+        return {"enabled": True, "path": str(self.path), "enqueued": self.enqueued_total, "flushed": self.flushed_total, "dropped": self.dropped_total, "write_errors": self.write_errors_total, "queue_len": len(self._queue)}
 
 
 def _compute_lifecycle_state(mgr: Any | None) -> tuple[str, str, int, list[str]]:
     if mgr is None:
-        return "ok", "ready", 200, []
+        return "ok", PoolLifecycle.READY.value, 200, []
     if getattr(mgr, "_shutting_down", False):
-        return "draining", "draining", 503, []
+        mgr.lifecycle = PoolLifecycle.STOPPED
+        return "stopped", PoolLifecycle.STOPPED.value, 503, ["shutting_down"]
+    if getattr(mgr, "_draining", False):
+        mgr.lifecycle = PoolLifecycle.DRAINING
+        return "draining", PoolLifecycle.DRAINING.value, 503, ["draining"]
     pool_ready = bool(mgr.pool_ready)
     init_only = bool(mgr.init_repls) and "import Mathlib" not in {k.strip() for k in mgr.init_repls}
     warming_req = mgr._tier1_bg_inflight + mgr._tier1_fg_inflight + mgr._standby_warming + (mgr._tier2a_warming if (mgr.tier1_min == 0 or init_only) else 0)
-    if not pool_ready and warming_req > 0:
-        return "starting", "starting", 503, []
-    if not pool_ready and (mgr.tier1_min == 0 or mgr.prewarm_configured or mgr.metrics.warmup_failures_total > 0 or mgr._consecutive_tier1_spawn_failures > 0 or not mgr._tier1_free_ranks):
+    if not pool_ready:
+        if warming_req > 0:
+            mgr.lifecycle = PoolLifecycle.STARTING
+            return "starting", PoolLifecycle.STARTING.value, 503, []
+        mgr.lifecycle = PoolLifecycle.DEGRADED
         return "unhealthy", "unhealthy", 503, ["tier1_unavailable"]
-    degraded = [* (["standby_empty"] if (mgr.standby_target > 0 and not mgr._standby_free and mgr.wave2_settled) else []), *(["queue_saturated"] if mgr._queued_snippets >= int(mgr.max_queued_snippets * 0.9) else [])]
-    return ("ok", "warming", 200, degraded) if not mgr.wave2_settled else (("ok", "degraded", 200, degraded) if degraded else ("ok", "ready", 200, []))
+    degraded = [*(["standby_empty"] if (mgr.standby_target > 0 and not mgr._standby_free and mgr.wave2_settled) else []), *(["queue_saturated"] if mgr._queued_snippets >= int(mgr.max_queued_snippets * 0.9) else [])]
+    if not mgr.wave2_settled:
+        mgr.lifecycle = PoolLifecycle.WARMING
+        return "ok", PoolLifecycle.WARMING.value, 200, degraded
+    if degraded:
+        mgr.lifecycle = PoolLifecycle.DEGRADED
+        return "ok", PoolLifecycle.DEGRADED.value, 200, degraded
+    mgr.lifecycle = PoolLifecycle.READY
+    return "ok", PoolLifecycle.READY.value, 200, []
 
 
 def _runtime_meta(st: Any, mgr: Any | None, *, default_ready: bool, default_profile: str = "throughput") -> dict[str, Any]:
@@ -238,7 +270,8 @@ async def get_health_live() -> Response:
 @health_router.get("/health/ready")
 async def get_health_ready(request: Request) -> Response:
     st, state, code, reasons = _compute_lifecycle_state(getattr(request.app.state, "manager", None))
-    return fast_json_response({"status": st, "state": state, "degraded_reasons": reasons}, status_code=code, headers={"Retry-After": "1"} if code == 503 else None)
+    retry_after = "5" if state in (PoolLifecycle.DRAINING.value, PoolLifecycle.STOPPED.value) else "1"
+    return fast_json_response({"status": st, "state": state, "degraded_reasons": reasons}, status_code=code, headers={"Retry-After": retry_after} if code == 503 else None)
 
 
 @health_router.get("/api/info")
@@ -259,7 +292,8 @@ async def get_health(request: Request) -> Response:
     warm_headers = mgr.warm_headers_list() if mgr is not None else []
     capacity = ({"workers": {"tier1": {"ready": len(mgr._tier1_free_heap), "busy": len(mgr._tier1_busy), "min": mgr.tier1_min, "target": mgr.tier1_max}, "standby": {"ready": len(mgr._standby_free), "target": mgr.standby_target}, "init": {"ready": len(mgr._tier2a_free), "busy": len(mgr._tier2a_busy)}, "fallback": {"ready": len(mgr._tier2b_idle_lru), "busy": len(mgr._tier2b_busy), "max": mgr.tier2b_max}}, "queue_depth": mgr._queued_snippets, "warm_headers": warm_headers} if mgr is not None else {})
     payload = {**pins, **_runtime_meta(st, mgr, default_ready=True, default_profile=pins.get("profile", "throughput")), "status": status_str, "state": state, "degraded_reasons": degraded, "warm_headers": warm_headers, "capacity": capacity}
-    hdrs = {**({"Retry-After": "1"} if code == 503 else {}), **({"X-Leanpool-Fingerprint": str(pins["fingerprint"])} if pins.get("fingerprint") else {})}
+    retry_after = "5" if state in (PoolLifecycle.DRAINING.value, PoolLifecycle.STOPPED.value) else "1"
+    hdrs = {**({"Retry-After": retry_after} if code == 503 else {}), **({"X-Leanpool-Fingerprint": str(pins["fingerprint"])} if pins.get("fingerprint") else {})}
     return fast_json_response(payload, status_code=code, headers=hdrs or None)
 
 
@@ -288,6 +322,7 @@ async def get_metrics(request: Request, format: str | None = None) -> Response:
         t1, sb, t2a, t2b, adm = pool["tier1_mathlib"], pool["standby_mathlib"], pool["tier2a_init"], pool["tier2b_fallback"], pool["admission"]
         for name, val in (
             ("kimina_uptime_seconds", snap["uptime_s"]), ("kimina_pool_ready", int(bool(snap["pool_ready"]))),
+            ("kimina_pool_draining", int(bool(pool.get("draining")))), ("kimina_pool_cleanup_tasks", int(pool.get("cleanup_tasks", 0))),
             ("kimina_profile_repro", int(snap.get("profile") == "repro")), ("kimina_cache_enabled", int(bool(snap.get("cache_enabled")))),
             ("kimina_singleflight_enabled", int(bool(snap.get("singleflight_enabled")))), ("kimina_tier1_closure_modules_count", snap["tier1_closure_modules_count"]),
             *((f"kimina_tier1_mathlib_{k}", t1[k]) for k in ("min", "max", "free", "busy", "waiters") if k in t1),
@@ -399,10 +434,12 @@ def create_app(cfg: Settings, launch_spec_override: Any | None = None) -> FastAP
             await manager.initialize_repls()
             yield
         finally:
+            manager.begin_drain()
+            await manager.wait_for_drain(timeout_s=5.0)
+            await cache.close_and_join()
+            await manager.cleanup()
             if telemetry_sink is not None:
                 await telemetry_sink.aclose()
-            await manager.cleanup()
-            cache.clear()
 
     app = FastAPI(lifespan=lifespan, title="Kimina Lean Server API", description="Check Lean 4 snippets at scale via REPL", version=__version__, openapi_url="/api/openapi.json", docs_url="/docs", redoc_url="/redoc")
     app.include_router(check_router, prefix="/api", tags=["check"])

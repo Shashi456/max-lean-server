@@ -7,17 +7,17 @@ import sys
 
 from .async_client import AsyncKiminaClient
 from .models import (
-    BackwardResponse, CheckRequest, CheckResponse, Code, Command, CommandResponse, Diagnostics, Error,
-    ExtendedCommandResponse, ExtendedError, Infotree, Message, ReplRequest, ReplResponse, Snippet,
-    SnippetAnalysis, SnippetStatus, VerifyRequestBody, VerifyResponse,
+    BackwardResponse, CheckRequest, CheckResponse, Code, Command, CommandResponse, DeclEvidence,
+    Diagnostics, Error, ExtendedCommandResponse, ExtendedError, Infotree, Message, OutcomeKind,
+    ReplRequest, ReplResponse, Snippet, SnippetAnalysis, SnippetStatus, VerifyRequestBody, VerifyResponse,
 )
 from .sync_client import KiminaClient
 
 __all__ = [
     "AsyncKiminaClient", "BackwardResponse", "CheckRequest", "CheckResponse", "Code", "Command",
-    "CommandResponse", "Diagnostics", "Error", "ExtendedCommandResponse", "ExtendedError", "Infotree",
-    "KiminaClient", "Message", "ReplRequest", "ReplResponse", "Snippet", "SnippetAnalysis",
-    "SnippetStatus", "VerifyRequestBody", "VerifyResponse",
+    "CommandResponse", "DeclEvidence", "Diagnostics", "Error", "ExtendedCommandResponse",
+    "ExtendedError", "Infotree", "KiminaClient", "Message", "OutcomeKind", "ReplRequest",
+    "ReplResponse", "Snippet", "SnippetAnalysis", "SnippetStatus", "VerifyRequestBody", "VerifyResponse",
 ]
 
 logger = logging.getLogger("kimina-client")

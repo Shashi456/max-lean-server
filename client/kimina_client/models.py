@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field, StrictInt, StrictStr, model_validator
 logger = logging.getLogger("kimina-client")
 _SORRY_WARN_TEXTS = ("declaration uses 'sorry'", "declaration uses `sorry`", "using '#exit' to interrupt Lean", "using 'exit' to interrupt Lean")
 _KNOWN_NON_ERROR_SEVERITIES = frozenset({"info", "information", "warning", "trace"})
+_RETRYABLE_OUTCOME_KINDS = frozenset({"queue_timeout", "overloaded", "worker_crash", "protocol_error", "shutting_down"})
 
 
 def _is_valid_env(val: Any) -> bool:
@@ -45,12 +46,28 @@ def _classify_raw_response(raw: Any, *, extended: bool = False) -> Any:
     return raw
 
 
+class OutcomeKind(str, Enum):
+    valid = "valid"
+    sorry = "sorry"
+    lean_error = "lean_error"
+    lean_timeout = "lean_timeout"
+    heartbeat_limit = "heartbeat_limit"
+    queue_timeout = "queue_timeout"
+    overloaded = "overloaded"
+    worker_crash = "worker_crash"
+    protocol_error = "protocol_error"
+    cancelled = "cancelled"
+    shutting_down = "shutting_down"
+
+
 class SnippetStatus(str, Enum):
     valid = "valid"
     sorry = "sorry"
     lean_error = "lean_error"
     repl_error = "repl_error"
     timeout_error = "timeout_error"
+    queue_timeout = "queue_timeout"
+    cancelled = "cancelled"
     server_error = "server_error"
 
 
@@ -60,6 +77,8 @@ class SnippetAnalysis(BaseModel):
     header_promoted: bool = False
     positions_shifted: bool = False
     cancelled: bool = False
+    outcome_kind: str | None = None
+    retryable: bool = False
 
 
 class Infotree(str, Enum):
@@ -83,7 +102,7 @@ class Code(BaseModel):
 
 class VerifyRequestBody(BaseModel):
     codes: list[Code]
-    timeout: int = 300
+    timeout: float = 300
     infotree_type: Infotree | None = None
     disable_cache: bool = False
 
@@ -153,12 +172,29 @@ class Tactic(TypedDict):
     usedConstants: NotRequired[list[str]]
 
 
+class DeclEvidence(TypedDict, total=False):
+    name: str
+    kind: str
+    levelParams: list[str]
+    typePp: str
+    axioms: list[str]
+    hasSorryInType: bool
+    hasSorryInValue: bool
+    isUnsafe: bool
+    isPartial: bool
+    isAux: bool
+    pos: Pos | None
+    endPos: Pos | None
+
+
 class Diagnostics(TypedDict, total=False):
     repl_uuid: str
     cpu_max: float
     cpu_ms: float
     memory_max: float
     heartbeats: int
+    prefix_reused_cmds: int
+    failure_goals_status: str
 
 
 class CommandResponse(TypedDict):
@@ -167,9 +203,12 @@ class CommandResponse(TypedDict):
     sorries: NotRequired[list[Sorry] | None]
     tactics: NotRequired[list[Tactic] | None]
     infotree: NotRequired[Any]
+    declarations: NotRequired[list[DeclEvidence] | None]
     dirty: NotRequired[bool]
     cancelled: NotRequired[bool]
+    tainted: NotRequired[bool]
     heartbeats: NotRequired[int]
+    prefixReusedCmds: NotRequired[int]
 
 
 class ExtendedCommandResponse(CommandResponse):
@@ -214,7 +253,7 @@ U = TypeVar("U", bound="ReplResponse")
 
 
 class BaseRequest(BaseModel):
-    timeout: int = Field(30, ge=0)
+    timeout: float = Field(30, ge=0)
     debug: bool = False
     reuse: bool = True
     infotree: Infotree | None = None
@@ -235,6 +274,8 @@ class ReplResponse(BaseModel):
     cancelled: bool | None = None
     cancelled_by: str | None = None
     verdict: str | None = None
+    outcome_kind: str | None = None
+    retryable: bool | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -249,29 +290,76 @@ class ReplResponse(BaseModel):
             return {**values, "response": _classify_raw_response(values["response"], extended=False)}
         return values
 
+    def _analyze_response_payload(self, prov: dict[str, Any]) -> SnippetAnalysis:
+        if self.response is None:
+            raise ValueError(f"`ReplResponse` for ID {self.id!r} has no response or error")
+        if "message" in self.response or self.response.get("dirty") is True or self.response.get("cancelled") is True:
+            return SnippetAnalysis(status=SnippetStatus.repl_error, time=self.time, outcome_kind=self.outcome_kind or "protocol_error", retryable=True if self.retryable is None else bool(self.retryable), **prov)
+        if is_error(self.response):
+            return SnippetAnalysis(status=SnippetStatus.lean_error, time=self.time, outcome_kind=self.outcome_kind or "lean_error", retryable=False if self.retryable is None else bool(self.retryable), **prov)
+        if not _is_valid_env(self.response.get("env")):
+            return SnippetAnalysis(status=SnippetStatus.repl_error, time=self.time, outcome_kind=self.outcome_kind or "protocol_error", retryable=True if self.retryable is None else bool(self.retryable), **prov)
+        if is_valid(self.response):
+            return SnippetAnalysis(status=SnippetStatus.valid, time=self.time, outcome_kind=self.outcome_kind or "valid", retryable=False if self.retryable is None else bool(self.retryable), **prov)
+        return SnippetAnalysis(status=SnippetStatus.sorry, time=self.time, outcome_kind=self.outcome_kind or "sorry", retryable=False if self.retryable is None else bool(self.retryable), **prov)
+
     def analyze(self) -> SnippetAnalysis:
-        prov = {
+        prov: dict[str, Any] = {
             "header_promoted": bool(self.header_promoted),
             "positions_shifted": bool(self.positions_shifted),
             "cancelled": bool(self.cancelled),
         }
-        if self.error is not None:
-            return SnippetAnalysis(status=SnippetStatus.timeout_error if "timed out" in self.error else SnippetStatus.server_error, **prov)
+        kind = self.outcome_kind.strip().lower() if isinstance(self.outcome_kind, str) and self.outcome_kind.strip() else None
+        if kind is not None:
+            ret = (kind in _RETRYABLE_OUTCOME_KINDS) if self.retryable is None else bool(self.retryable)
+            if kind == OutcomeKind.valid.value:
+                if self.response is not None:
+                    return self._analyze_response_payload(prov)
+                return SnippetAnalysis(status=SnippetStatus.repl_error, time=self.time, outcome_kind="protocol_error", retryable=True, **prov)
+            if kind == OutcomeKind.sorry.value:
+                if self.response is not None:
+                    return self._analyze_response_payload(prov)
+                return SnippetAnalysis(status=SnippetStatus.sorry, time=self.time, outcome_kind=kind, retryable=ret, **prov)
+            if kind in (OutcomeKind.lean_error.value, OutcomeKind.heartbeat_limit.value):
+                return SnippetAnalysis(status=SnippetStatus.lean_error, time=self.time, outcome_kind=kind, retryable=ret, **prov)
+            if kind == OutcomeKind.lean_timeout.value:
+                return SnippetAnalysis(status=SnippetStatus.timeout_error, time=self.time, outcome_kind=kind, retryable=ret, **prov)
+            if kind == OutcomeKind.queue_timeout.value:
+                return SnippetAnalysis(status=SnippetStatus.queue_timeout, time=self.time, outcome_kind=kind, retryable=ret, **prov)
+            if kind == OutcomeKind.cancelled.value:
+                prov["cancelled"] = True
+                return SnippetAnalysis(status=SnippetStatus.cancelled, time=self.time, outcome_kind=kind, retryable=ret, **prov)
+            if kind == OutcomeKind.protocol_error.value:
+                return SnippetAnalysis(status=SnippetStatus.repl_error, time=self.time, outcome_kind=kind, retryable=ret, **prov)
+            if kind in (OutcomeKind.overloaded.value, OutcomeKind.worker_crash.value, OutcomeKind.shutting_down.value):
+                return SnippetAnalysis(status=SnippetStatus.server_error, time=self.time, outcome_kind=kind, retryable=ret, **prov)
+
         if self.cancelled is True:
-            return SnippetAnalysis(status=SnippetStatus.server_error, time=self.time, **prov)
-        if self.response is None:
-            raise ValueError(f"`ReplResponse` for ID {self.id!r} has no response or error")
-        if "message" in self.response or self.response.get("dirty") is True or self.response.get("cancelled") is True:
-            return SnippetAnalysis(status=SnippetStatus.repl_error, time=self.time, **prov)
-        if is_error(self.response):
-            return SnippetAnalysis(status=SnippetStatus.lean_error, time=self.time, **prov)
-        if not _is_valid_env(self.response.get("env")):
-            return SnippetAnalysis(status=SnippetStatus.repl_error, time=self.time, **prov)
-        return SnippetAnalysis(status=SnippetStatus.valid if is_valid(self.response) else SnippetStatus.sorry, time=self.time, **prov)
+            return SnippetAnalysis(status=SnippetStatus.cancelled, time=self.time, outcome_kind="cancelled", retryable=False, **prov)
+        if self.error is not None:
+            low = self.error.lower()
+            if any(tok in low for tok in ("waiting for", "queue", "prefix cohort", "deadline expired")):
+                return SnippetAnalysis(status=SnippetStatus.queue_timeout, time=self.time, outcome_kind="queue_timeout", retryable=True, **prov)
+            if "timed out" in low or "timeout" in low:
+                return SnippetAnalysis(status=SnippetStatus.timeout_error, time=self.time, outcome_kind="lean_timeout", retryable=False, **prov)
+            return SnippetAnalysis(status=SnippetStatus.server_error, time=self.time, outcome_kind="worker_crash", retryable=True, **prov)
+        return self._analyze_response_payload(prov)
 
 
 class CheckRequest(BaseRequest):
     snippets: list[Snippet]
+    options: dict[str, Any] | None = None
+    import_policy: str | None = None
+    bypass_cache: bool | None = None
+    group_id: str | None = None
+    stop_on_first_pass: bool | None = None
+    group_join: bool | None = None
+    include_decls: bool | None = None
+    target_name: str | None = None
+    allowed_axioms: list[str] | None = None
+    max_heartbeats: int | None = None
+    expected_fingerprint: str | None = None
+    wall_timeout: float | None = None
 
     @model_validator(mode="after")
     def check_snippets(self) -> "CheckRequest":
@@ -295,9 +383,10 @@ class CheckResponse(BaseModel):
         cpu_times = [a.time for a in analyses if a.time is not None]
         tot_cpu = sum(cpu_times)
         logger.info(
-            "Total=%d | Valid=%d | Sorry=%d | LeanErr=%d | Timeout=%d | ReplErr=%d | ServerErr=%d | CPU=%.2fs (%.2fs/snip) | Wall=%.2fs",
+            "Total=%d | Valid=%d | Sorry=%d | LeanErr=%d | Timeout=%d | QueueTO=%d | Cancelled=%d | ReplErr=%d | ServerErr=%d | CPU=%.2fs (%.2fs/snip) | Wall=%.2fs",
             len(self.results), counts[SnippetStatus.valid], counts[SnippetStatus.sorry], counts[SnippetStatus.lean_error],
-            counts[SnippetStatus.timeout_error], counts[SnippetStatus.repl_error], counts[SnippetStatus.server_error],
+            counts[SnippetStatus.timeout_error], counts[SnippetStatus.queue_timeout], counts[SnippetStatus.cancelled],
+            counts[SnippetStatus.repl_error], counts[SnippetStatus.server_error],
             tot_cpu, (tot_cpu / len(cpu_times)) if cpu_times else 0.0, elapsed,
         )
 
@@ -312,6 +401,8 @@ class BackwardResponse(TypedDict):
     cancelled_by: NotRequired[str | None]
     header_promoted: NotRequired[bool | None]
     positions_shifted: NotRequired[bool | None]
+    outcome_kind: NotRequired[str | None]
+    retryable: NotRequired[bool | None]
 
 
 class VerifyResponse(BaseModel):

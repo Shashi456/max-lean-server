@@ -196,7 +196,8 @@ class TestStep11ServerUpgrades(unittest.IsolatedAsyncioTestCase):
                     self.fail(f"Attribution comment in {fp}:{tok.start[0]}: {tok.string}")
 
     def test_02_mimalloc_turbo_defaults_and_hugetext_failsoft(self) -> None:
-        self.assertEqual(DEFAULT_MIMALLOC_ENV["MIMALLOC_PURGE_DELAY"], "-1")
+        self.assertEqual(DEFAULT_MIMALLOC_ENV["MIMALLOC_PURGE_DELAY"], "5000")
+        self.assertEqual(DEFAULT_MIMALLOC_ENV["MIMALLOC_PURGE_DECOMMITS"], "1")
         self.assertEqual(DEFAULT_MIMALLOC_ENV["MIMALLOC_ALLOW_LARGE_OS_PAGES"], "1")
         self.assertEqual(DEFAULT_MIMALLOC_ENV["MIMALLOC_EAGER_COMMIT"], "1")
         self.assertEqual(DEFAULT_MIMALLOC_ENV["MIMALLOC_ARENA_EAGER_COMMIT"], "1")
@@ -212,24 +213,26 @@ class TestStep11ServerUpgrades(unittest.IsolatedAsyncioTestCase):
             so_ok = base / "libmathlib_tactics.so"
             so_ok.write_bytes(b"ELF_NATIVE_TACTICS")
             Path(f"{so_ok}.meta.json").write_text(json.dumps({"lean_githash": "deadbeef1234", "mathlib_rev": "abc123"}))
+            repl_b2b16 = hashlib.blake2b(repl.read_bytes(), digest_size=16).hexdigest()[:16]
+            so_b2b16 = hashlib.blake2b(so_ok.read_bytes(), digest_size=16).hexdigest()[:16]
 
-            # 1. Non-existent HugeText dir -> fail-soft fallback, turbo mimalloc active
+            # 1. Non-existent HugeText dir -> fail-soft fallback, sane mimalloc active
             os.environ["LEAN_SERVER_HUGETEXT_DIR"] = str(base / "missing_dir")
             os.environ["LEAN_SERVER_PRECOMPILED_SO"] = str(so_ok)
             spec0 = get_repl_launch_spec(str(proj), str(repl), base_env={"PATH": "/usr/bin:/bin"})
             self.assertFalse(spec0.extra["hugetext_active"])
             self.assertEqual(spec0.repl_bin, str(repl))
-            self.assertEqual(spec0.env["MIMALLOC_PURGE_DELAY"], "-1")
+            self.assertEqual(spec0.env["MIMALLOC_PURGE_DELAY"], "5000")
             self.assertEqual(spec0.env["MIMALLOC_ALLOW_LARGE_OS_PAGES"], "1")
             self.assertEqual(spec0.env["MIMALLOC_EAGER_COMMIT"], "1")
             self.assertEqual(spec0.env["MIMALLOC_ARENA_EAGER_COMMIT"], "1")
 
-            # 2. Writable HugeText dir -> auto-stages repl + .so, preserves exact fingerprints!
+            # 2. Writable HugeText dir -> content-addressed auto-staging repl + .so, preserves exact fingerprints!
             os.environ["LEAN_SERVER_HUGETEXT_DIR"] = str(hdir)
             spec1 = get_repl_launch_spec(str(proj), str(repl), base_env={"PATH": "/usr/bin:/bin"})
             self.assertTrue(spec1.extra["hugetext_active"])
-            self.assertEqual(spec1.repl_bin, str(hdir / "repl"))
-            self.assertEqual(spec1.args, ("--ndjson", "--load-dynlib", str(hdir / "libmathlib_tactics.so")))
+            self.assertEqual(spec1.repl_bin, str(hdir / repl_b2b16 / "repl"))
+            self.assertEqual(spec1.args, ("--ndjson", "--load-dynlib", str(hdir / so_b2b16 / "libmathlib_tactics.so")))
             self.assertEqual(spec1.workspace_fingerprint, spec0.workspace_fingerprint)
             self.assertEqual(spec1.capabilities.native_tactics_sha, spec0.capabilities.native_tactics_sha)
 
@@ -240,21 +243,23 @@ class TestStep11ServerUpgrades(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(pins1["capabilities"]["hugetext_active"])
 
             # 3. Stale HugeText binary with auto-stage OFF -> rejects stale binary & falls back to source!
-            (hdir / "repl").write_bytes(b"#!/bin/sh\necho STALE\n")
-            os.chmod(hdir / "repl", stat.S_IRWXU)
+            ca_repl = hdir / repl_b2b16 / "repl"
+            ca_repl.write_bytes(b"#!/bin/sh\necho STALE\n")
+            os.chmod(ca_repl, stat.S_IRWXU)
             os.environ["LEAN_SERVER_HUGETEXT_AUTO_STAGE"] = "0"
             p_stale, ok_stale = resolve_hugetext_path(str(repl), str(hdir), require_exec=True)
             self.assertEqual((p_stale, ok_stale), (str(repl), False))
 
             # 4. BOLTed binary in HugeText dir with dual-digest .src_b2b sidecar -> accepted; legacy 1-token or mismatched sidecar rejected!
             src_b2b = hashlib.blake2b(repl.read_bytes(), digest_size=16).hexdigest()
-            bin_b2b = hashlib.blake2b((hdir / "repl").read_bytes(), digest_size=16).hexdigest()
-            (hdir / "repl.src_b2b").write_text(src_b2b + "\n", encoding="ascii")
+            bin_b2b = hashlib.blake2b(ca_repl.read_bytes(), digest_size=16).hexdigest()
+            ca_sc = Path(f"{ca_repl}.src_b2b")
+            ca_sc.write_text(src_b2b + "\n", encoding="ascii")
             self.assertEqual(resolve_hugetext_path(str(repl), str(hdir), require_exec=True), (str(repl), False))
-            (hdir / "repl.src_b2b").write_text(f"{src_b2b} {bin_b2b}\n", encoding="ascii")
+            ca_sc.write_text(f"{src_b2b} {bin_b2b}\n", encoding="ascii")
             p_bolt, ok_bolt = resolve_hugetext_path(str(repl), str(hdir), require_exec=True)
-            self.assertEqual((p_bolt, ok_bolt), (str(hdir / "repl"), True))
-            (hdir / "repl.src_b2b").write_text(f"{'0' * 32} {bin_b2b}\n", encoding="ascii")
+            self.assertEqual((p_bolt, ok_bolt), (str(ca_repl), True))
+            ca_sc.write_text(f"{'0' * 32} {bin_b2b}\n", encoding="ascii")
             self.assertEqual(resolve_hugetext_path(str(repl), str(hdir), require_exec=True), (str(repl), False))
 
             # 4b. LEAN_SERVER_HUGETEXT_REPL probes exec_repl capabilities directly and fails soft if broken!
@@ -308,7 +313,7 @@ class TestStep11ServerUpgrades(unittest.IsolatedAsyncioTestCase):
             "LinearMap.ker", "PseudoMetricSpace", "Tendsto", "Continuous", "aesop",
         ):
             self.assertIn(required_tok, _ENV0_HYDRATION_PROBE)
-        self.assertIn("⟨by field_simp <;> ring, by positivity⟩", _ENV0_HYDRATION_PROBE)
+        self.assertIn("⟨by field_simp; ring, by positivity⟩", _ENV0_HYDRATION_PROBE)
         self.assertNotIn("⟨by field_simp\n", _ENV0_HYDRATION_PROBE)
 
         # Verify Spearman correlation >= 0.90 across all 28 real Tier A + Tier B templates

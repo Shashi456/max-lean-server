@@ -38,7 +38,7 @@ install_repo() {
         fi
       fi
     fi
-    if [ "$name" = "mathlib4" ]; then lake exe cache get || true; fi
+    if [ "$name" = "mathlib4" ]; then lake exe cache get; fi
     lake build
   )
 }

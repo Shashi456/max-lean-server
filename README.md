@@ -48,8 +48,8 @@ flowchart TD
 ### Key Capabilities
 
 - **Compiler-Exact Routing & Partitioned Worker Pools**: A three-way Lean header lexer routes `import Mathlib` (and verified subsets of Mathlib's live module closure) to a dedicated CCD-striped, topology-pinned Tier-1 pool, empty-header snippets to a dedicated `Init` pool, and narrow/custom imports to an exact-header LRU pool — preserving exact `(line, column)` diagnostics and eliminating worker eviction.
-- **Drop-In Native Rust Orchestrator (`max-lean-server-rs`)**: Wire-identical replacement for the Python FastAPI server written in Rust (`axum`/`tokio`) with 64-shard L1 caching, singleflight deduplication, zero-copy JSON response splicing, and 4-band Bounded-LPT scheduling.
-- **Incremental Prefix Reuse for `pass@k` & `miniCTX`**: Lean-side `CommandParsedSnapshot` prefix caching paired with 2-level prefix-sticky routing reuses elaborated preambles across sibling proof attempts (`3.39×–4.15×` wall speedup, `5.40×–6.50×` less Lean CPU, and `14.3×` lower median latency on deep proof trees) with strict leaf-to-prefix isolation.
+- **Drop-In Native Rust Orchestrator (`max-lean-server-rs`)**: Wire-identical replacement for the Python FastAPI server written in Rust (`axum`/`tokio`) with a single-lock L1 content cache, 64-shard `DashMap` singleflight coalescing, zero-copy JSON response splicing, and 4-band Bounded-LPT scheduling.
+- **Incremental Prefix Reuse for `pass@k` & `miniCTX`**: Lean-side `CommandParsedSnapshot` prefix caching paired with 2-level prefix-sticky routing reuses elaborated preambles across sibling proof attempts (`3.39×–4.15×` wall speedup, `5.40×–6.50×` lower aggregate reported REPL elapsed time, and `14.3×` lower median latency on deep proof trees) with strict leaf-to-prefix isolation.
 - **Compact Failure-Goal Extraction (`infotree="failure_goals"`)**: Returns only `goalsBefore` at the tightest failing tactic (bounded to `64 KiB` UTF-8) and `[]` on passing proofs — cutting passing response payloads by **`66.2×`** and speeding up passing proof verification by **`1.50×`** compared to `infotree="original"`.
 - **Native-Compiled Mathlib Tactics (Opt-In `.so`)**: Compiles the 15-root Mathlib tactic closure (`Ring`, `Linarith`, `FieldSimp`, `GCongr`, `Positivity`, `NormNum`, `Abel`, `LinearCombination`, `Group`, `Tauto`, `Zify`, `Qify`, `Rify`, `CancelDenoms`, `Aesop` — `984` C modules) into a single `RTLD_NOW`-verified shared library loaded via `--load-dynlib`, without modifying `mathlib4/`.
 - **Liveness-First Isolation & Cooperative Cancellation**: Pure timed-out or group-cancelled proofs recover via a POSIX cancellation pipe (`LEAN_REPL_CANCEL_FD`) after verifying thread quiescence and a barrier ping; meta/IO code (`#eval`, `run_elab`, `IO.FS`) and non-quiescent workers escalate immediately to process-group `SIGKILL` with a `<0.05 ms` pre-warmed standby swap.
@@ -72,7 +72,7 @@ Measured against unmodified Kimina (`fb2393d`) on a 48-core / 96-thread AMD EPYC
 | **Tail Latency (p99, uncached)** | 1,041.3 ms | **162.2 ms** | **6.4× lower** |
 | **Memory per Worker (PSS)** | 577 MiB | **460 MiB** | **-20.3%** |
 | **Cached / Deduplicated Hits (L1 + Singleflight)** | — | **5,347–6,066 proofs/s** (`0.09 ms` single hit) | Client-bound |
-| **`pass@32` Shared-Preamble Batch (`8×32`)** | 47.0 proofs/s (control) | **159.3–202.6 proofs/s** | **3.39×–4.15× wall** (`5.4×–6.5×` CPU) |
+| **`pass@32` Shared-Preamble Batch (`8×32`)** | 47.0 proofs/s (control) | **159.3–202.6 proofs/s** | **3.39×–4.15× wall** (`5.4×–6.5×` agg. REPL time) |
 | **`miniCTX` 3-Depth Proof Trees** | 514.1 ms p50 (control) | **35.9 ms p50** (`35.8 proofs/s`) | **14.3× lower p50** (`2.35×` wall) |
 
 ---
@@ -156,7 +156,7 @@ Instruments and profile-optimizes the `repl` binary with `llvm-bolt` (using a bu
 bash scripts/build_bolt_repl.sh          # run with --help for --stage-dir, --bodies, --no-mount
 ```
 
-Both the Python and Rust servers automatically detect BLAKE2b-attested binaries in `LEAN_SERVER_HUGETEXT_DIR` (default `/opt/leanhuge`, verifying both source and staged digests via `<src_b2b> <bin_b2b>` sidecars) and fail soft to `./repl/.lake/build/bin/repl` if unavailable.
+Both the Python and Rust servers automatically detect BLAKE2b-attested binaries in `LEAN_SERVER_HUGETEXT_DIR` (default `/opt/leanhuge`, content-addressed at `/opt/leanhuge/<b2b16>/<fname>` with fail-closed dual-digest `<src_b2b> <bin_b2b>` sidecars) and fail soft to `./repl/.lake/build/bin/repl` if unavailable.
 
 ### Tier 3: Lean C++ SIMD SwissTable & FastRC Runtime Overlay (Linux x86_64)
 
@@ -181,8 +181,12 @@ Configures `THP=madvise`, a cgroup v2 memory slice (`kimina-lean.slice`), `.olea
 
 ```bash
 sudo bash scripts/setup_os.sh
+# Python service:
 sudo cp deploy/systemd/kimina-lean.slice deploy/systemd/kimina-lean-server.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now kimina-lean-server
+# Or native Rust service:
+sudo cp deploy/systemd/kimina-lean.slice deploy/systemd/kimina-lean-server-rs.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now kimina-lean-server-rs
 ```
 
 To co-host multiple Lean/Mathlib versions on one machine with zero CPU interference, assign disjoint `LEAN_SERVER_CPU_LIST` slices in `/etc/kimina-lean/<name>.env` and launch templated units:
@@ -209,14 +213,14 @@ If you are scoring untrusted model outputs for reinforcement learning rewards, s
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /api/check` | Kimina v2 batch verification: `snippets`, `timeout`, `debug`, `reuse`, `infotree`, plus optional `options`, `import_policy` (`"exact"` \| `"promote_mathlib"`), `bypass_cache`, `group_id`, `stop_on_first_pass`, `group_join`. |
+| `POST /api/check` | Kimina v2 batch verification: `snippets`, `timeout`, `debug`, `reuse`, `infotree`, plus optional `options`, `import_policy` (`"exact"` \| `"promote_mathlib"`), `bypass_cache`, `group_id`, `stop_on_first_pass`, `group_join`, `include_decls`, `target_name`, `allowed_axioms`, `max_heartbeats`, `expected_fingerprint` (or `If-Match` header → HTTP `409`), and `wall_timeout` (or `X-Request-Deadline-Ms`). |
 | `POST /verify`, `POST /one_pass_verify_batch` | Kimina v1 compatibility: non-empty `codes` (`[{"custom_id", "proof"\|"code"}]`, returning HTTP `422` when empty or missing a string `proof`/`code`), `timeout`, `infotree_type`, `disable_cache`, plus the same optional controls. |
 | `POST /api/groups/{group_id}/cancel` | Client-driven early cancellation of in-flight siblings for `group_id` after verifying a winner on the client side. |
-| `GET /health`, `/health/live`, `/health/ready`, `/api/info` | Lifecycle readiness (`503` while starting/draining), cryptographic version pins (`pins.fingerprint`, `pins.repl.native_tactics_sha`), probed REPL capabilities, and live pool capacity. |
+| `GET /health`, `/health/live`, `/health/ready`, `/api/info` | Lifecycle readiness (`503` while starting/unhealthy/draining with `Retry-After: 5` during `SIGTERM` drain), cryptographic version pins (`pins.fingerprint`, `pins.repl.native_tactics_sha`, `pins.repl.patch_id`), probed REPL capabilities, and live pool capacity. |
 | `GET /metrics` | Prometheus text exposition (send `Accept: text/plain` or `?format=prometheus`) or JSON telemetry (`?format=json`, default when `Accept` is JSON). |
 | `GET /debug/workers`, `GET /debug/requests` | Live worker states and a 16,384-entry in-memory request trace ring (protected by `LEAN_SERVER_API_KEY` when configured). |
 
-Every `/api/check` and `/verify` response includes `X-Leanpool-Fingerprint`, `X-Lean-Version`, `X-Cache-Status` (`HIT` / `COALESCE` / `MISS` / `BYPASS` / `MIXED`), and `Server-Timing`. Setting `"debug": true` on `/api/check` adds deterministic `heartbeats` and `cpu_ms` to each item's `diagnostics`.
+Every `/api/check` and `/verify` response includes `X-Leanpool-Fingerprint`, `X-Lean-Version`, `X-Cache-Status` (`HIT` / `COALESCE` / `MISS` / `BYPASS` / `MIXED`), and `Server-Timing`. Every result item carries a machine-readable `outcome_kind` (`valid | sorry | lean_error | lean_timeout | heartbeat_limit | queue_timeout | overloaded | worker_crash | protocol_error | cancelled | shutting_down`) and `retryable` boolean. Setting `"debug": true` on `/api/check` adds deterministic `heartbeats` and `cpu_ms` to each item's `diagnostics`, and setting `"include_decls": true` returns kernel-level `declarations` metadata (names, kinds, types, transitive axioms, and sorry/unsafe/partial flags) on supported REPL builds.
 
 ### Common API Examples
 
@@ -312,7 +316,7 @@ Step numbers below correspond directly to `bench/results.jsonl` and the 300-DPI 
 
 Measured via [`bench/bench_prefix_pass32.py`](bench/bench_prefix_pass32.py) ([Rust ledger](bench/prefix_bench_step14_rust.json), [Python ledger](bench/prefix_bench_step13_snapshot.json)):
 
-| Mode | Shared Prefix (p/s) | Control (p/s) | Wall Speedup | Lean CPU Speedup | Shared p50 (ms) | Control p50 (ms) | Match % |
+| Mode | Shared Prefix (p/s) | Control (p/s) | Wall Speedup | Agg. REPL Elapsed Speedup | Shared p50 (ms) | Control p50 (ms) | Match % |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `pass@32` Batch (`8×32`) | **159.3** (Python: **202.6**) | 47.0 | **3.39×** (4.15×) | **5.40×** (6.50×) | 467.7 | 1,555.9 | 100.0% |
 | `pass@32` Concurrent | **166.9** | 117.4 | **1.42×** | **1.70×** | **47.8** | 311.3 | 100.0% |
@@ -385,8 +389,9 @@ Copy [`.env.example`](.env.example) to `.env` to configure either the Python or 
 |---|---|---|
 | `LEAN_SERVER_PROFILE` | `throughput` | `repro` pins workers to physical cores only (`SMT=off`) and disables native tactic `.so`, HugeText, and prefix caching for load-invariant paper timing. |
 | `LEAN_SERVER_MIN_REPLS` / `LEAN_SERVER_IDLE_TTL_S` | `max` / `300` | Bounded elastic `[min, max]` pool scaling with drain-time scale-up guard and idle worker reaper. |
-| `LEAN_SERVER_PRECOMPILED_SO` | `""` | Path to `libmathlib_tactics_<fp>.so` built by `scripts/build_native_mathlib_tactics.py` (auto-disabled in `repro`). |
-| `LEAN_SERVER_HUGETEXT_DIR` | `/opt/leanhuge` | Directory for 2 MiB HugeText BOLT binaries (`repl` / `.so`, verified by dual-digest `<src_b2b> <bin_b2b>` sidecars); fails soft if absent (`0` disables). |
+| `LEAN_SERVER_DRAIN_TIMEOUT_S` | `90` | Graceful `SIGTERM` drain window (flips `/health/ready` to `503` + `Retry-After: 5`, finishes in-flight batches, awaits cleanup tasks, flushes telemetry). |
+| `LEAN_SERVER_NATIVE_TACTICS` / `LEAN_SERVER_PRECOMPILED_SO` | `auto` / `""` | Controls native compiled Mathlib tactics `.so` (`auto` discovers `./native_tactics/libmathlib_tactics_*.so`; `0` disables; auto-disabled in `repro`). |
+| `LEAN_SERVER_HUGETEXT_DIR` | `/opt/leanhuge` | Content-addressed 2 MiB HugeText BOLT staging root (`/opt/leanhuge/<b2b16>/<fname>`, fail-closed dual-digest `<src_b2b> <bin_b2b>` sidecars); fails soft if absent (`0` disables). |
 | `LEAN_SERVER_PREFIX_CACHE` / `LEAN_SERVER_PREFIX_BATCH_K` | `1` / `4` | Toggle `CommandParsedSnapshot` incremental prefix reuse and sticky batch cohort width. |
 | `LEAN_SERVER_COOP_CANCEL` / `LEAN_SERVER_CANCEL_GRACE_MS` | `1` / `200` | Best-effort `LEAN_REPL_CANCEL_FD` recovery for pure timeouts/group-cancels (meta/IO and dirty workers hard-kill via PGID `SIGKILL`). |
 | `LEAN_SERVER_DEFAULT_OPTIONS` | `""` | Set `from-lakefile` to enforce project `leanOptions` (e.g. `autoImplicit=false`) with zero line shift. |
@@ -416,7 +421,7 @@ lean_cpp_opt/    Opt-in Lean C++ SIMD SwissTable (flat_hash) + FastRC runtime ov
 client/          Bundled kimina_client sync/async Python client and wire models
 repl_patches/    Portable REPL fast-path patch (sync elab, prefix snapshot, sorryAx scan, ndjson, cancel_fd, load_dynlib)
 scripts/         setup.sh, setup_os.sh, restart_server.sh, build_native_mathlib_tactics.py, build_bolt_repl.sh
-deploy/systemd/  Hardened systemd units (kimina-lean.slice, kimina-lean-server.service, kimina-lean@.service)
+deploy/systemd/  Hardened systemd units (kimina-lean.slice, kimina-lean-server.service, kimina-lean-server-rs.service, kimina-lean@.service)
 tests/           Unit and ASGI end-to-end tests
 bench/           Benchmark suite, pass@32/miniCTX prefix benchmark, experiment ledger, 300-DPI plotting scripts
 verify/          Soundness suite, turbo invariants, 380-case differential kernel parity prover, benchmark auditor

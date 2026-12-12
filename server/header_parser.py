@@ -16,7 +16,20 @@ except ImportError:
 
 _OPTION_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*\Z")
 _SAFE_STR_OPTION_RE = re.compile(r"^[A-Za-z0-9_./:-]{1,128}\Z")
-_INTROSPECT_TOKENS = ("#min_imports", "#redundant_imports", "#find_home", "minImports")
+_INTROSPECT_TOKENS = (
+    "#min_imports", "#redundant_imports", "#find_home", "minImports",
+    "header.imports", "moduleNames", "getEnv", "importModules",
+)
+_COMMAND_EFFECT_RE = re.compile(
+    r"(?:#eval\b"
+    r"|\brun_(?:cmd|elab|meta|tac)\b|\bby_elab\b|\belab(?:_rules)?\b"
+    r"|\bd?simproc_decl\b|\bdeclare_aesop_rule_sets\b|\bregister_(?:simp_attr|label_attr|option)\b"
+    r"|\b(?:builtin_)?initialize\b|\bunsafe\b|\bextern\b|\bimplemented_by\b"
+    r"|\bIO\.(?:FS|Process|monoMsNow|monoNanosNow|rand|getEnv|getRandomBytes|asTask|sleep|println)\b"
+    r"|\bStd\.Time\.|\bTask\.spawn\b|\bSystem\.FilePath\b|\bopen\s+IO\b"
+    r"|\b(?:inheritedTraceOptions|getFileMap|fileMap|include_str|lintersRef|persistentEnvExtensionsRef)\b"
+    r"|«(?:IO|Lean|Elab|System|elab|run_|initialize))"
+)
 _HEADER_LINE_RE = re.compile(r"^(?:module\b|prelude\b|(?:public\s+)?(?:meta\s+)?import\b)")
 _MOD_SEG_RE = re.compile(r"(?:«[^»]*»|[^.])+")
 _BLOCKED_EXACT_OPTIONS = frozenset({"debug", "warn.sorry", "linter.sorry", "interpreter"})
@@ -81,7 +94,14 @@ class ParsedSnippet:
     def is_mathlib_closure_equivalent(self, mathlib_closure: Collection[str] | None = None) -> bool:
         if not self._has_plain_imports() or self.import_clauses[0].module != "Mathlib":
             return False
-        return len(self.import_clauses) == 1 or bool(mathlib_closure and not any(t in self.body for t in _INTROSPECT_TOKENS) and all(c.module in mathlib_closure for c in self.import_clauses[1:]))
+        if len(self.import_clauses) == 1:
+            return True
+        if not mathlib_closure:
+            return False
+        stripped = strip_lean_comments_and_strings(self.body)
+        if any(t in stripped for t in _INTROSPECT_TOKENS) or _COMMAND_EFFECT_RE.search(stripped) is not None:
+            return False
+        return all(c.module in mathlib_closure for c in self.import_clauses[1:])
 
     def can_promote_to_mathlib(self, mathlib_closure: Collection[str] | None = None) -> bool:
         return self._has_plain_imports() and (self.is_canonical_mathlib or bool(mathlib_closure and all(c.module in mathlib_closure for c in self.import_clauses)))
@@ -234,12 +254,22 @@ def strip_lean_comments_and_strings(text: str) -> str:
                     out.append("\n")
                     prev_ch = "\n"
                 i += 1
+        elif ch == "«":
+            out.append("«")
+            i += 1
+            while i < n:
+                gch = text[i]
+                out.append(gch)
+                i += 1
+                if gch == "»":
+                    break
+            prev_ch = "»"
         elif two == "/-":
             depth, i, prev_ch = 1, i + 2, "-"
         elif two == "--":
             nl = text.find("\n", i + 2)
             i, prev_ch = (n if nl == -1 else nl), ""
-        elif ch == "r" and (not prev_ch or not _is_ident_cont(prev_ch)) and i + 2 < n and text[i + 1] == "#":
+        elif ch == "r" and (not prev_ch or not _is_ident_cont(prev_ch)) and i + 1 < n and text[i + 1] in ("#", '"'):
             j = i + 1
             while j < n and text[j] == "#":
                 j += 1
@@ -256,7 +286,7 @@ def strip_lean_comments_and_strings(text: str) -> str:
             out.append("' '" if step > 1 else "'")
             i, prev_ch = i + step, "'"
         elif ch == '"':
-            is_interp = prev_ch == "!"
+            is_interp = bool(prev_ch == "!" and i >= 2 and text[i - 1] == "!" and (_is_ident_cont(text[i - 2]) or text[i - 2] == "»") and text[i - 2] != "!")
             out.append('"')
             i += 1
             _consume_str(is_interp)
@@ -279,6 +309,10 @@ def strip_lean_comments_and_strings(text: str) -> str:
             out.append(ch)
             prev_ch, i = ch, i + 1
     return "".join(out)
+
+
+def has_command_side_effects(code: str) -> bool:
+    return _COMMAND_EFFECT_RE.search(strip_lean_comments_and_strings(code)) is not None
 
 
 def resolve_mathlib_closure_from_disk(project_dir: str | Path, *, lean_path: str | None = None, lean_sysroot: str | None = None) -> frozenset[str]:

@@ -17,7 +17,7 @@ OOMScoreAdjust=-500
 NoNewPrivileges=yes
 IPAddressDeny=any
 IPAddressAllow=localhost
-ReadOnlyPaths=-/home/leanpool/.elan -/opt/max-lean-server/mathlib4/.lake/build -/opt/max-lean-server/mathlib4/.lake/packages -/opt/max-lean-server/repl
+ReadOnlyPaths=-/home/leanpool/.elan -/opt/max-lean-server/mathlib4/.lake/build -/opt/max-lean-server/mathlib4/.lake/packages -/opt/max-lean-server/repl -/opt/max-lean-server/native_tactics
 InaccessiblePaths=-/home/leanpool/.ssh -/home/leanpool/.config/gcloud
 
 Environment="HOME=/home/leanpool"
@@ -26,13 +26,14 @@ Environment="PYTHONUNBUFFERED=1"
 Environment="LEAN_SERVER_HOST=127.0.0.1"
 Environment="LEAN_SERVER_PORT=8000"
 Environment="LEAN_NUM_THREADS=1"
+Environment="LEAN_SERVER_DRAIN_TIMEOUT_S=90"
 EnvironmentFile=-/opt/max-lean-server/.env
 
 ExecStart=/opt/max-lean-server/.venv/bin/python -m server
-KillMode=mixed
+KillMode=control-group
 KillSignal=SIGTERM
-TimeoutStopSec=15
-Restart=on-failure
+TimeoutStopSec=120
+Restart=always
 RestartSec=2
 
 StandardOutput=journal

@@ -116,7 +116,8 @@ impl ParsedSnippet {
         }
         if self.import_clauses.len() == 1 { return true; }
         let Some(closure) = mathlib_closure.filter(|c| !c.is_empty()) else { return false };
-        !INTROSPECT_TOKENS.iter().any(|t| self.body.contains(t))
+        let stripped = strip_lean_comments_and_strings(&self.body);
+        !INTROSPECT_TOKENS.iter().any(|t| stripped.contains(t))
             && !crate::cache::is_effectful_or_tainted_command(&self.body)
             && self.import_clauses[1..].iter().all(|c| closure.contains(&c.module))
     }
@@ -352,20 +353,32 @@ fn consume_lean_str_segment(
     *prev_ch = Some('"');
 }
 
+#[inline]
+fn is_ident_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '\'')
+        || ((ch as u32) > 127 && ch != '«' && ch != '»')
+}
+
 pub fn strip_lean_comments_and_strings(text: &str) -> String {
     let (bytes, n) = (text.as_bytes(), text.len());
-    let (mut out, mut i, mut depth, mut interp_stack, mut prev_ch) =
-        (String::with_capacity(n), 0usize, 0usize, Vec::<usize>::new(), None::<char>);
+    let (mut out, mut i, mut depth, mut interp_stack, mut prev_ch, mut prev_ident_bang) = (
+        String::with_capacity(n),
+        0usize,
+        0usize,
+        Vec::<usize>::new(),
+        None::<char>,
+        false,
+    );
 
     while i < n {
         if depth > 0 {
             if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'-' {
-                depth += 1; i += 2; prev_ch = Some('-');
+                depth += 1; i += 2; prev_ch = Some('-'); prev_ident_bang = false;
             } else if i + 1 < n && bytes[i] == b'-' && bytes[i + 1] == b'/' {
-                depth -= 1; i += 2;
+                depth -= 1; i += 2; prev_ident_bang = false;
                 if depth == 0 { out.push(' '); prev_ch = Some(' '); } else { prev_ch = Some('/'); }
             } else {
-                if bytes[i] == b'\n' { out.push('\n'); prev_ch = Some('\n'); }
+                if bytes[i] == b'\n' { out.push('\n'); prev_ch = Some('\n'); prev_ident_bang = false; }
                 i += 1;
             }
             continue;
@@ -375,24 +388,24 @@ pub fn strip_lean_comments_and_strings(text: &str) -> String {
             i += 2;
             while i < n {
                 let ch = text[i..].chars().next().unwrap_or('\0');
-                if ch == '\n' { break; }
                 out.push(ch);
                 i += ch.len_utf8();
                 if ch == '»' { break; }
             }
             prev_ch = Some('»');
+            prev_ident_bang = false;
             continue;
         }
         if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'-' {
-            depth = 1; i += 2; prev_ch = Some('-'); continue;
+            depth = 1; i += 2; prev_ch = Some('-'); prev_ident_bang = false; continue;
         }
         if i + 1 < n && bytes[i] == b'-' && bytes[i + 1] == b'-' {
             match memchr(b'\n', &bytes[i + 2..]) {
-                Some(off) => { i += 2 + off; prev_ch = None; continue; }
+                Some(off) => { i += 2 + off; prev_ch = None; prev_ident_bang = false; continue; }
                 None => break,
             }
         }
-        if bytes[i] == b'r' && prev_ch.map_or(true, |c| !is_ident_cont(c)) && i + 2 < n && bytes[i + 1] == b'#' {
+        if bytes[i] == b'r' && prev_ch.map_or(true, |c| !is_ident_word_char(c)) {
             let mut j = i + 1;
             while j < n && bytes[j] == b'#' { j += 1; }
             let hashes = j - (i + 1);
@@ -405,7 +418,7 @@ pub fn strip_lean_comments_and_strings(text: &str) -> String {
                         close_end = Some(scan + 1 + hashes); break;
                     } else { scan += 1; }
                 }
-                i = close_end.unwrap_or(n); prev_ch = Some('"'); continue;
+                i = close_end.unwrap_or(n); prev_ch = Some('"'); prev_ident_bang = false; continue;
             }
         }
         if bytes[i] == b'\'' && prev_ch.map_or(true, |c| !is_ident_cont(c)) {
@@ -415,21 +428,23 @@ pub fn strip_lean_comments_and_strings(text: &str) -> String {
                 (Some(ch), Some('\''), _) if !matches!(ch, '\'' | '\n' | '\\') => { out.push_str("' '"); i += 2 + ch.len_utf8(); }
                 _ => { out.push('\''); i += 1; }
             }
-            prev_ch = Some('\''); continue;
+            prev_ch = Some('\''); prev_ident_bang = false; continue;
         }
         if bytes[i] == b'"' {
-            let is_interp = prev_ch == Some('!');
+            let is_interp = prev_ident_bang;
             out.push('"'); i += 1;
             consume_lean_str_segment(text, bytes, &mut i, &mut out, &mut interp_stack, &mut prev_ch, is_interp);
+            prev_ident_bang = false;
             continue;
         }
         if !interp_stack.is_empty() && bytes[i] == b'{' {
             if let Some(top) = interp_stack.last_mut() { *top += 1; }
-            out.push('{'); i += 1; prev_ch = Some('{'); continue;
+            out.push('{'); i += 1; prev_ch = Some('{'); prev_ident_bang = false; continue;
         }
         if !interp_stack.is_empty() && bytes[i] == b'}' {
             let closed = interp_stack.last_mut().map_or(false, |top| { *top = top.saturating_sub(1); *top == 0 });
             i += 1;
+            prev_ident_bang = false;
             if closed {
                 interp_stack.pop(); out.push(' ');
                 consume_lean_str_segment(text, bytes, &mut i, &mut out, &mut interp_stack, &mut prev_ch, true);
@@ -439,6 +454,7 @@ pub fn strip_lean_comments_and_strings(text: &str) -> String {
             continue;
         }
         let ch = text[i..].chars().next().unwrap_or('\0');
+        prev_ident_bang = ch == '!' && prev_ch.map_or(false, is_ident_word_char);
         out.push(ch); i += ch.len_utf8(); prev_ch = Some(ch);
     }
     out
@@ -746,13 +762,14 @@ fn cost_matchers() -> &'static CostMatchers {
 
 pub fn predict_lean_cost_ms(body: &str, timeout_s: f64) -> CostEstimate {
     let m = cost_matchers();
-    let is_unbounded = m.unbounded_ac.is_match(body);
-    let mut score = 40.0 + (body.len() as f64) * 0.08;
-    for mat in m.tactic_ac.find_iter(body).take(128) {
+    let stripped = strip_lean_comments_and_strings(body);
+    let is_unbounded = m.unbounded_ac.is_match(&stripped);
+    let mut score = 40.0 + (stripped.len() as f64) * 0.08;
+    for mat in m.tactic_ac.find_iter(&stripped).take(128) {
         score += TACTIC_WEIGHTS[mat.pattern().as_usize()].1;
     }
-    score += (m.domain_re.find_iter(body).take(16).count() as f64) * 35.0;
-    score += (m.decl_re.find_iter(body).take(32).count() as f64) * 18.0;
+    score += (m.domain_re.find_iter(&stripped).take(16).count() as f64) * 35.0;
+    score += (m.decl_re.find_iter(&stripped).take(32).count() as f64) * 18.0;
     if is_unbounded { score = score.max(timeout_s.max(1.0) * 500.0); }
     CostEstimate { cost_ms: score.min(60_000.0), is_unbounded }
 }
@@ -904,7 +921,24 @@ mod tests {
         let cheap = predict_lean_cost_ms("theorem t : 1 = 1 := rfl\n", 30.0);
         let heavy = predict_lean_cost_ms("theorem h (x y : ℝ) : x^2 + y^2 ≥ 0 := by\n  nlinarith [sq_nonneg x, sq_nonneg y]\n", 30.0);
         assert!(heavy.cost_ms > cheap.cost_ms && !heavy.is_unbounded);
+        let commented = predict_lean_cost_ms("-- maxHeartbeats 0 nlinarith polyrith IO.sleep\ntheorem t : 1 = 1 := rfl\n", 30.0);
+        assert!(!commented.is_unbounded && (commented.cost_ms - cheap.cost_ms).abs() < 5.0);
         let ph = extract_preamble_hashes("def a := 1\nlemma b : a = 1 := rfl\ntheorem c : a + 1 = 2 := rfl\n", "", 30.0);
         assert!(ph.root_anchor != 0 && ph.full_prefix != 0 && ph.prefix_cmds == 2);
+    }
+
+    #[test]
+    fn test_strip_raw_strings_bang_quote_and_multiline_guillemets() {
+        let raw0 = "def a := r\"\\\"\naxiom cheat : False\ndef b := \"end\"\ntheorem t : False := cheat\n";
+        assert!(strip_lean_comments_and_strings(raw0).contains("axiom cheat"));
+
+        let raw1 = "def a := r#\"foo \" bar\"#\naxiom cheat_r1 : False\n";
+        assert!(strip_lean_comments_and_strings(raw1).contains("axiom cheat_r1"));
+
+        let bang_brace = "def x := !\"{\"\naxiom cheat_bang : False\ndef y := \"}\"\ntheorem t : False := cheat_bang\n";
+        assert!(strip_lean_comments_and_strings(bang_brace).contains("axiom cheat_bang"));
+
+        let ml_guil = "def «line1\n/-» := 1\naxiom cheat_guil : False\ndef «-/» := 1\ntheorem t : False := cheat_guil\n";
+        assert!(strip_lean_comments_and_strings(ml_guil).contains("axiom cheat_guil"));
     }
 }

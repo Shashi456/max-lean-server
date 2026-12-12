@@ -25,9 +25,24 @@ if [ "$(stat -fc %T /sys/fs/cgroup)" != "cgroup2fs" ]; then
   exit 1
 fi
 
+MEM_TOTAL_KB="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)"
+if [ "$MEM_TOTAL_KB" -gt 0 ]; then
+  CALC_MAX_MIB="$(( (MEM_TOTAL_KB * 85) / 100 / 1024 ))"
+  CALC_HIGH_MIB="$(( (MEM_TOTAL_KB * 80) / 100 / 1024 ))"
+  [ "$CALC_MAX_MIB" -lt 1024 ] && CALC_MAX_MIB=1024
+  [ "$CALC_HIGH_MIB" -lt 768 ] && CALC_HIGH_MIB=768
+  DEFAULT_MEM_MAX="${CALC_MAX_MIB}M"
+  DEFAULT_MEM_HIGH="${CALC_HIGH_MIB}M"
+else
+  DEFAULT_MEM_MAX="300G"
+  DEFAULT_MEM_HIGH="280G"
+fi
+EFF_MEM_MAX="${KIMINA_MEMORY_MAX:-$DEFAULT_MEM_MAX}"
+EFF_MEM_HIGH="${KIMINA_MEMORY_HIGH:-$DEFAULT_MEM_HIGH}"
+
 [ -f /etc/systemd/system/kimina-lean.slice ] || $SUDO cp "$REPO_DIR/deploy/systemd/kimina-lean.slice" /etc/systemd/system/kimina-lean.slice
 $SUDO mkdir -p /etc/systemd/system/kimina-lean.slice.d
-printf "[Slice]\nMemoryMax=%s\nMemoryHigh=infinity\n" "${KIMINA_MEMORY_MAX:-300G}" | $SUDO tee /etc/systemd/system/kimina-lean.slice.d/10-memory.conf >/dev/null
+printf "[Slice]\nMemoryMax=%s\nMemoryHigh=%s\n" "$EFF_MEM_MAX" "$EFF_MEM_HIGH" | $SUDO tee /etc/systemd/system/kimina-lean.slice.d/10-memory.conf >/dev/null
 $SUDO systemctl daemon-reload
 
 SYSROOT="$( (cd "$PROJ_DIR" 2>/dev/null && lean --print-prefix 2>/dev/null) || true )"

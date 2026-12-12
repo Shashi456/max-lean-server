@@ -11,6 +11,7 @@ import re
 import select
 import shutil
 import subprocess
+import sys
 import time
 from typing import Any
 
@@ -26,7 +27,7 @@ DEFAULT_HUGETEXT_DIR = "/opt/leanhuge"
 REPRO_PROFILES = frozenset({"repro", "reproducible", "physical", "strict"})
 ENV_OFF_TOKENS = frozenset({"", "0", "off", "false", "no", "none"})
 ALLOWED_BASE_ENV_KEYS = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "ELAN_HOME", "LEAN_PATH", "LEAN_SRC_PATH", "LEAN_SYSROOT", "LEAN_GITHASH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "LEAN_NUM_THREADS", "LEAN_IMPORT_WORKERS", "LEAN_REPL_PREFIX_CACHE_DOCS", "LEAN_REPL_PREFIX_CACHE_RSS_MB")
-DEFAULT_MIMALLOC_ENV: dict[str, str] = {"MIMALLOC_ALLOW_THP": "1", "MIMALLOC_ALLOW_LARGE_OS_PAGES": "1", "MIMALLOC_EAGER_COMMIT": "1", "MIMALLOC_ARENA_EAGER_COMMIT": "1", "MIMALLOC_PURGE_DELAY": "-1", "MIMALLOC_PURGE_DECOMMITS": "0"}
+DEFAULT_MIMALLOC_ENV: dict[str, str] = {"MIMALLOC_ALLOW_THP": "1", "MIMALLOC_ALLOW_LARGE_OS_PAGES": "1", "MIMALLOC_EAGER_COMMIT": "1", "MIMALLOC_ARENA_EAGER_COMMIT": "1", "MIMALLOC_PURGE_DELAY": "5000", "MIMALLOC_PURGE_DECOMMITS": "1"}
 
 
 def is_repro_profile(profile: str | None = None) -> bool:
@@ -60,6 +61,11 @@ class ReplCapabilities:
     deferred_drop: bool = False
     zygote_available: bool = False
     bwrap_available: bool = False
+    declarations: bool = False
+    max_heartbeats: bool = False
+    result_fd: bool = False
+    patch_id: str | None = None
+    lean_githash: str | None = None
 
     @property
     def rid_echo(self) -> bool:
@@ -149,7 +155,7 @@ def _read_root_mathlib_git_rev(project_dir: str) -> str | None:
     return None
 
 
-def compute_workspace_fingerprint(project_dir: str, repl_bin: str) -> str:
+def compute_workspace_fingerprint(project_dir: str, repl_bin: str, *, patch_id: str | None = None, lean_githash: str | None = None) -> str:
     h = hashlib.blake2b(digest_size=12)
     h.update(read_lean_toolchain(project_dir).encode("utf-8"))
     for rel in ("lake-manifest.json", "lakefile.lean", "lakefile.toml"):
@@ -157,9 +163,13 @@ def compute_workspace_fingerprint(project_dir: str, repl_bin: str) -> str:
             h.update(rel.encode("utf-8") + p.read_bytes())
     real_repl = os.path.realpath(repl_bin) if os.path.exists(repl_bin) else repl_bin
     if (repl_dig := _file_content_digest(real_repl, digest_size=16)) is not None:
-        h.update(b"repl_b2b:" + repl_dig)
+        h.update(b"exec_b2b:" + repl_dig)
     else:
         h.update(real_repl.encode("utf-8"))
+    if patch_id:
+        h.update(b"patch_id:" + patch_id.encode("utf-8"))
+    if lean_githash:
+        h.update(b"lean_githash:" + lean_githash.encode("utf-8"))
     if (build_lib := Path(project_dir) / ".lake" / "build" / "lib").is_dir():
         cnt = nbytes = max_mt = 0
         for root, _, files in os.walk(build_lib):
@@ -181,39 +191,60 @@ def _file_content_digest(path: str, digest_size: int = 16) -> bytes | None:
         return None
 
 
+def _verify_dual_sidecar(sidecar: Path, d_src_hex: str, d_cand_hex: str) -> bool:
+    try:
+        parts = sidecar.read_text(encoding="ascii").strip().lower().split()
+        return len(parts) == 2 and parts[0] == d_src_hex and parts[1] == d_cand_hex
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def _files_match_or_sidecar(src_path: str, cand_path: str, *, allow_sidecar: bool = True) -> bool:
     if (d_src := _file_content_digest(src_path)) is None or (d_cand := _file_content_digest(cand_path)) is None:
         return False
+    sidecar = Path(f"{cand_path}.src_b2b")
+    if sidecar.is_file():
+        return allow_sidecar and _verify_dual_sidecar(sidecar, d_src.hex(), d_cand.hex())
     try:
         if os.stat(src_path).st_size == os.stat(cand_path).st_size and d_src == d_cand:
             return True
     except OSError:
         pass
-    if not allow_sidecar:
-        return False
-    try:
-        if not (sidecar := Path(f"{cand_path}.src_b2b")).is_file():
-            return False
-        parts = sidecar.read_text(encoding="ascii").strip().lower().split()
-        return len(parts) == 2 and parts[0] == d_src.hex() and parts[1] == d_cand.hex()
-    except (OSError, UnicodeDecodeError):
-        return False
+    return False
 
 
 def resolve_hugetext_path(source_path: str, hugetext_dir: str | None = None, *, require_exec: bool = False) -> tuple[str, bool]:
+    if not os.path.isfile(source_path):
+        return source_path, False
+    real_src = os.path.realpath(source_path)
     if require_exec and hugetext_dir is None and (explicit_bin := (get_env("LEAN_SERVER_HUGETEXT_REPL", "") or "").strip()):
         if explicit_bin.lower() not in ENV_OFF_TOKENS and os.path.isfile(explicit_bin) and os.access(explicit_bin, os.R_OK | os.X_OK):
-            return os.path.realpath(explicit_bin), True
+            real_exp = os.path.realpath(explicit_bin)
+            exp_sidecar = Path(f"{real_exp}.src_b2b")
+            if exp_sidecar.is_file():
+                d_s, d_e = _file_content_digest(real_src), _file_content_digest(real_exp)
+                if d_s is None or d_e is None or not _verify_dual_sidecar(exp_sidecar, d_s.hex(), d_e.hex()):
+                    return source_path, False
+            return real_exp, True
     explicit_env = get_env("LEAN_SERVER_HUGETEXT_DIR")
     raw_dir = (explicit_env if explicit_env is not None else DEFAULT_HUGETEXT_DIR) if hugetext_dir is None else hugetext_dir
-    if raw_dir.strip().lower() in ENV_OFF_TOKENS or not os.path.isfile(source_path) or not os.path.isdir(raw_dir.strip()):
+    if raw_dir.strip().lower() in ENV_OFF_TOKENS or not os.path.isdir(raw_dir.strip()):
         return source_path, False
-    real_src, hdir = os.path.realpath(source_path), os.path.realpath(raw_dir.strip())
-    if os.path.dirname(real_src) == hdir:
+    hdir = os.path.realpath(raw_dir.strip())
+    if os.path.dirname(real_src) == hdir or os.path.dirname(os.path.dirname(real_src)) == hdir:
         return real_src, True
-    cand, mode_flag = os.path.join(hdir, os.path.basename(real_src)), os.R_OK | (os.X_OK if require_exec else 0)
-    if os.path.isfile(cand) and os.access(cand, mode_flag) and _files_match_or_sidecar(real_src, cand):
-        return cand, True
+    if (src_dig := _file_content_digest(real_src, digest_size=16)) is None:
+        return source_path, False
+    src_hex, fname = src_dig.hex(), os.path.basename(real_src)
+    b2b16 = src_hex[:16]
+    ca_dir = os.path.join(hdir, b2b16)
+    ca_cand = os.path.join(ca_dir, fname)
+    flat_cand = os.path.join(hdir, fname)
+    mode_flag = os.R_OK | (os.X_OK if require_exec else 0)
+    if os.path.isfile(ca_cand) and os.access(ca_cand, mode_flag) and _files_match_or_sidecar(real_src, ca_cand):
+        return ca_cand, True
+    if os.path.isfile(flat_cand) and os.access(flat_cand, mode_flag) and _files_match_or_sidecar(real_src, flat_cand):
+        return flat_cand, True
 
     is_tmpfs = False
     if hugetext_dir is None and explicit_env is None and (mounts := Path("/proc/mounts")).is_file():
@@ -228,18 +259,23 @@ def resolve_hugetext_path(source_path: str, hugetext_dir: str | None = None, *, 
     if (get_env("LEAN_SERVER_HUGETEXT_AUTO_STAGE", "1") or "1").strip().lower() in ENV_OFF_TOKENS or not ((hugetext_dir is not None or explicit_env is not None or is_tmpfs) and os.access(hdir, os.W_OK)):
         return source_path, False
 
-    tmp_cand, sidecar = f"{cand}.{os.getpid()}.tmp", Path(f"{cand}.src_b2b")
+    tmp_cand = f"{ca_cand}.{os.getpid()}.tmp"
+    tmp_sc = f"{ca_cand}.{os.getpid()}.src_b2b.tmp"
+    sidecar = Path(f"{ca_cand}.src_b2b")
     try:
+        os.makedirs(ca_dir, exist_ok=True)
         shutil.copyfile(real_src, tmp_cand)
         os.chmod(tmp_cand, (os.stat(real_src).st_mode & 0o777) | (0o111 if require_exec else 0o444))
-        sidecar.unlink(missing_ok=True)
-        os.replace(tmp_cand, cand)
-        if os.path.isfile(cand) and os.access(cand, mode_flag) and _files_match_or_sidecar(real_src, cand, allow_sidecar=False):
-            return cand, True
+        Path(tmp_sc).write_text(f"{src_hex} {src_hex}\n", encoding="ascii")
+        os.replace(tmp_cand, ca_cand)
+        os.replace(tmp_sc, sidecar)
+        if os.path.isfile(ca_cand) and os.access(ca_cand, mode_flag) and _files_match_or_sidecar(real_src, ca_cand):
+            return ca_cand, True
     except OSError:
         pass
     finally:
         Path(tmp_cand).unlink(missing_ok=True)
+        Path(tmp_sc).unlink(missing_ok=True)
     return source_path, False
 
 
@@ -284,26 +320,57 @@ def discover_cpu_topology(sysfs_cpu_root: str = "/sys/devices/system/cpu", allow
     return CpuTopologyPlan(orch_cpu, hk_cpu, tuple(c[0] for c in striped), tuple(s for c in striped for s in c[1:]), len(ordered))
 
 
+def collect_descendant_pids(root_pid: int) -> list[int]:
+    if root_pid <= 0:
+        return []
+    if sys.platform != "linux":
+        return [root_pid]
+    seen, seen_set, queue = [root_pid], {root_pid}, [root_pid]
+    while queue:
+        pid = queue.pop()
+        task_dir = Path(f"/proc/{pid}/task")
+        try:
+            entries = list(task_dir.iterdir())
+        except OSError:
+            continue
+        for tid_dir in entries:
+            if not tid_dir.name.isdigit():
+                continue
+            try:
+                raw = (tid_dir / "children").read_text(encoding="ascii")
+            except OSError:
+                continue
+            for tok in raw.split():
+                if tok.isdigit() and (cpid := int(tok)) > 0 and cpid not in seen_set:
+                    seen_set.add(cpid)
+                    seen.append(cpid)
+                    queue.append(cpid)
+    return seen
+
+
 def set_process_tree_affinity(pid: int, cpus: set[int]) -> int:
     if not hasattr(os, "sched_setaffinity"):
         return 0
-    try:
-        tids = [int(e.name) for e in Path(f"/proc/{pid}/task").iterdir() if e.name.isdigit()]
-    except OSError:
-        tids = []
     pinned = 0
-    for tid in tids or [pid]:
+    for target_pid in collect_descendant_pids(pid):
         try:
-            os.sched_setaffinity(tid, cpus)
-            pinned += 1
+            tids = [int(e.name) for e in Path(f"/proc/{target_pid}/task").iterdir() if e.name.isdigit()]
         except OSError:
-            pass
-    if pinned == 0 and tids:
-        try:
-            os.sched_setaffinity(pid, cpus)
-            return 1
-        except OSError:
-            pass
+            tids = []
+        sub_pinned = 0
+        for tid in tids or [target_pid]:
+            try:
+                os.sched_setaffinity(tid, cpus)
+                sub_pinned += 1
+            except OSError:
+                pass
+        if sub_pinned == 0 and tids:
+            try:
+                os.sched_setaffinity(target_pid, cpus)
+                sub_pinned = 1
+            except OSError:
+                pass
+        pinned += sub_pinned
     return pinned
 
 
@@ -454,12 +521,42 @@ def _probe_ndjson_live(repl_bin: str, env: dict[str, str], project_dir: str, *, 
         _stop_proc(proc, close_streams=True)
 
 
+def resolve_native_tactics_spec(project_dir: str, env: dict[str, str] | None = None) -> str:
+    if is_repro_profile():
+        return ""
+    mode = (get_env("LEAN_SERVER_NATIVE_TACTICS", "auto") or "auto").strip().lower()
+    if mode in ENV_OFF_TOKENS:
+        return ""
+    explicit = (get_env("LEAN_SERVER_PRECOMPILED_SO", "") or "").strip()
+    if not explicit and env is not None:
+        explicit = str(env.get("LEAN_SERVER_PRECOMPILED_SO", "") or "").strip()
+    if explicit:
+        return explicit
+    if mode not in ("auto", "1", "true", "on", "yes"):
+        return ""
+    raw_dir = (get_env("LEAN_SERVER_PRECOMPILED_SO_DIR", "native_tactics") or "native_tactics").strip()
+    if not raw_dir:
+        return ""
+    proj = Path(project_dir).resolve()
+    search_dirs: list[Path] = [Path(raw_dir)] if os.path.isabs(raw_dir) else [proj.parent / raw_dir, proj / raw_dir]
+    candidates: list[Path] = []
+    for sdir in search_dirs:
+        if sdir.is_dir():
+            candidates.extend(p for p in sdir.glob("libmathlib_tactics_*.so") if p.is_file())
+    candidates.sort(key=lambda p: p.stat().st_mtime_ns if p.exists() else 0, reverse=True)
+    for cand in candidates:
+        resolved, ok = resolve_dynlib_paths(str(cand), project_dir)
+        if ok and resolved:
+            return resolved[0]
+    return ""
+
+
 def probe_repl_capabilities(repl_bin: str, env: dict[str, str], project_dir: str, *, dynlib_spec: str | None = None) -> ReplCapabilities:
     flags: dict[str, Any] = {"bwrap_available": bool(shutil.which("bwrap"))}
     repro_mode = is_repro_profile()
-    raw_dynlibs = env.get("LEAN_SERVER_PRECOMPILED_SO", "") if dynlib_spec is None else dynlib_spec
+    raw_dynlibs = resolve_native_tactics_spec(project_dir, env) if dynlib_spec is None else dynlib_spec
     dynlib_paths, dynlibs_valid = resolve_dynlib_paths(raw_dynlibs, project_dir) if (raw_dynlibs and not repro_mode) else ([], False)
-    clean_env = {k: v for k, v in env.items() if k not in ("LEAN_REPL_CANCEL_FD", "LEAN_SERVER_PRECOMPILED_SO")}
+    clean_env = {k: v for k, v in env.items() if k not in ("LEAN_REPL_CANCEL_FD", "LEAN_REPL_RESULT_FD", "LEAN_SERVER_PRECOMPILED_SO")}
     if repro_mode:
         clean_env.update(LEAN_SERVER_PROFILE="repro", LEAN_REPL_PREFIX_CACHE_DOCS="0")
     cap_cmd = [repl_bin, "--capabilities", *(x for p in (dynlib_paths if dynlibs_valid else []) for x in ("--load-dynlib", p))]
@@ -469,7 +566,21 @@ def probe_repl_capabilities(repl_bin: str, env: dict[str, str], project_dir: str
         out = (p.stdout or "").strip()
         if p.returncode == 0 and out.startswith("{") and isinstance(caps_obj := json.loads(out), dict) and caps_obj.get("repl_capabilities") is True:
             adv = {"ephemeral": bool(caps_obj.get("ephemeral")), "rid": bool(caps_obj.get("rid") or caps_obj.get("rid_echo")), "heartbeats": bool(caps_obj.get("heartbeats")), "failure_goals": bool(caps_obj.get("failure_goals") or caps_obj.get("infotree_failure_goals")), "cancel_fd": bool(caps_obj.get("cancel_fd"))}
-            flags.update(load_dynlib=bool(caps_obj.get("load_dynlib")), fast_sorry_scan=bool(caps_obj.get("fast_sorry_scan") or caps_obj.get("fast_sorry_prefilter")), leak_env=bool(caps_obj.get("leak_env")), prefix_cache=(not repro_mode) and bool(caps_obj.get("prefix_cache")), sync_elab=bool(caps_obj.get("sync_elab")), deferred_drop=bool(caps_obj.get("deferred_drop")))
+            raw_patch_id = caps_obj.get("patchId") or caps_obj.get("patch_id")
+            raw_githash = caps_obj.get("lean_githash")
+            flags.update(
+                load_dynlib=bool(caps_obj.get("load_dynlib")),
+                fast_sorry_scan=bool(caps_obj.get("fast_sorry_scan") or caps_obj.get("fast_sorry_prefilter")),
+                leak_env=bool(caps_obj.get("leak_env")),
+                prefix_cache=(not repro_mode) and bool(caps_obj.get("prefix_cache")),
+                sync_elab=bool(caps_obj.get("sync_elab")),
+                deferred_drop=bool(caps_obj.get("deferred_drop")),
+                declarations=bool(caps_obj.get("declarations")),
+                max_heartbeats=bool(caps_obj.get("maxHeartbeats") or caps_obj.get("max_heartbeats")),
+                result_fd=bool(caps_obj.get("resultFd") or caps_obj.get("result_fd")),
+                patch_id=str(raw_patch_id).strip() if isinstance(raw_patch_id, str) and raw_patch_id.strip() else None,
+                lean_githash=str(raw_githash).strip() if isinstance(raw_githash, str) and raw_githash.strip() else None,
+            )
             if dynlibs_valid and dynlib_paths and isinstance(gh := caps_obj.get("lean_githash"), str) and gh:
                 dynlib_paths, dynlibs_valid = resolve_dynlib_paths(raw_dynlibs, project_dir, expected_githash=gh)
             loaded_list = caps_obj.get("loaded_dynlibs")
@@ -492,10 +603,14 @@ def probe_repl_capabilities(repl_bin: str, env: dict[str, str], project_dir: str
     return ReplCapabilities(**flags)
 
 
-def build_bwrap_prefix(project_dir: str, repl_bin: str, lean_sysroot: str, lean_path: str = "", *, ld_library_path: str = "", extra_ro_paths: tuple[str, ...] | list[str] = (), unshare_pid: bool = True, bwrap_bin: str | None = None) -> list[str] | None:
+def build_bwrap_prefix(project_dir: str, repl_bin: str, lean_sysroot: str, lean_path: str = "", *, ld_library_path: str = "", extra_ro_paths: tuple[str, ...] | list[str] = (), unshare_pid: bool = True, tmpfs_size_bytes: int = 268435456, bwrap_bin: str | None = None) -> list[str] | None:
     if not (bwrap := bwrap_bin or shutil.which("bwrap")):
         return None
-    cmd = [bwrap, "--unshare-net", *(["--unshare-pid"] if unshare_pid else []), "--die-with-parent", "--new-session", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+    cmd = [
+        bwrap, "--unshare-net", *(["--unshare-pid"] if unshare_pid else []), "--die-with-parent",
+        "--new-session", "--cap-drop", "ALL", "--proc", "/proc", "--dev", "/dev",
+        "--size", str(max(16 * 1024 * 1024, int(tmpfs_size_bytes))), "--tmpfs", "/tmp",
+    ]
     for sdir in (d for d in ("/usr", "/lib", "/lib64", "/bin", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d") if os.path.exists(d)):
         cmd.extend(["--ro-bind", sdir, sdir])
     raw_paths = [lean_sysroot, os.path.dirname(os.path.realpath(repl_bin)), project_dir, *extra_ro_paths, *(e for v in (lean_path, ld_library_path) for e in v.split(":"))]
@@ -517,6 +632,7 @@ def get_repl_launch_spec(project_dir: str, repl_bin: str, *, lean_num_threads: i
         env.update({k: str(v) for k, v in mimalloc_env.items()})
 
     env.pop("LEAN_REPL_CANCEL_FD", None)
+    env.pop("LEAN_REPL_RESULT_FD", None)
     repro_mode = is_repro_profile()
     prefix_disabled = repro_mode or (get_env("LEAN_SERVER_PREFIX_CACHE", "1") or "1").strip().lower() in ENV_OFF_TOKENS
     for pk in ("LEAN_REPL_PREFIX_CACHE_DOCS", "LEAN_REPL_PREFIX_CACHE_RSS_MB"):
@@ -526,7 +642,7 @@ def get_repl_launch_spec(project_dir: str, repl_bin: str, *, lean_num_threads: i
         env["LEAN_SERVER_PROFILE"] = "repro"
     if prefix_disabled:
         env["LEAN_REPL_PREFIX_CACHE_DOCS"] = "0"
-    precompiled_so = (get_env("LEAN_SERVER_PRECOMPILED_SO", "") or "").strip() or env.pop("LEAN_SERVER_PRECOMPILED_SO", "").strip()
+    precompiled_so = resolve_native_tactics_spec(real_project, env)
     env.pop("LEAN_SERVER_PRECOMPILED_SO", None)
 
     exec_repl, repl_huge = (real_repl, False) if repro_mode else resolve_hugetext_path(real_repl, require_exec=True)
@@ -537,7 +653,9 @@ def get_repl_launch_spec(project_dir: str, repl_bin: str, *, lean_num_threads: i
             caps = probe_repl_capabilities(real_repl, env, real_project, dynlib_spec="" if repro_mode else precompiled_so)
     else:
         caps = ReplCapabilities()
-    fp = compute_workspace_fingerprint(real_project, exec_repl)
+    exec_dig = _file_content_digest(exec_repl, digest_size=16)
+    exec_b2b = exec_dig.hex() if exec_dig is not None else ""
+    fp = compute_workspace_fingerprint(real_project, exec_repl, patch_id=caps.patch_id, lean_githash=caps.lean_githash)
     use_ndjson = prefer_ndjson and caps.ndjson
     arg_list: list[str] = ["--ndjson"] if use_ndjson else []
     if prefix_disabled and caps.prefix_cache:
@@ -550,7 +668,7 @@ def get_repl_launch_spec(project_dir: str, repl_bin: str, *, lean_num_threads: i
             exec_lib, lib_huge = resolve_hugetext_path(lib_p, require_exec=False)
             arg_list.extend(["--load-dynlib", exec_lib])
             any_lib_huge = any_lib_huge or lib_huge
-    return ReplLaunchSpec(project_dir=real_project, repl_bin=exec_repl, lean_toolchain=read_lean_toolchain(real_project), lean_sysroot=env.get("LEAN_SYSROOT", ""), workspace_fingerprint=fp, args=tuple(arg_list), env=env, protocol="ndjson" if use_ndjson else "pretty_double_newline", capabilities=caps, topology=discover_cpu_topology(), stream_limit=min(max(stream_limit, 1024 * 1024), MAX_STREAM_READER_LIMIT), extra={"hugetext_active": bool(repl_huge or any_lib_huge), "repl_hugetext_active": bool(repl_huge), "canonical_repl_bin": real_repl})
+    return ReplLaunchSpec(project_dir=real_project, repl_bin=exec_repl, lean_toolchain=read_lean_toolchain(real_project), lean_sysroot=env.get("LEAN_SYSROOT", ""), workspace_fingerprint=fp, args=tuple(arg_list), env=env, protocol="ndjson" if use_ndjson else "pretty_double_newline", capabilities=caps, topology=discover_cpu_topology(), stream_limit=min(max(stream_limit, 1024 * 1024), MAX_STREAM_READER_LIMIT), extra={"hugetext_active": bool(repl_huge or any_lib_huge), "repl_hugetext_active": bool(repl_huge), "canonical_repl_bin": real_repl, "exec_b2b": exec_b2b, "patch_id": caps.patch_id or ""})
 
 
 def read_proc_smaps_kb(pid: int) -> dict[str, int]:

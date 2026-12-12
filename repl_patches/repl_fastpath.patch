@@ -1,8 +1,8 @@
 diff --git a/REPL/Frontend.lean b/REPL/Frontend.lean
-index 81575ed..248faf0 100644
+index 81575ed..a8eae05 100644
 --- a/REPL/Frontend.lean
 +++ b/REPL/Frontend.lean
-@@ -9,18 +9,757 @@ open Lean Elab
+@@ -9,18 +9,986 @@ open Lean Elab
  
  namespace Lean.Elab.IO
  
@@ -13,7 +13,162 @@ index 81575ed..248faf0 100644
 +    let opts := Lean.Elab.async.setIfNotSet sc.opts false
 +    { cmdState with scopes := { sc with opts } :: rest }
 +
-+/--
++private def clampOptsMaxHeartbeats (maxHb? : Option Nat) (opts : Options) : Options :=
++  match maxHb? with
++  | none => opts
++  | some ceiling =>
++    if ceiling == 0 then opts
++    else
++      let cur := opts.get `maxHeartbeats ceiling
++      let eff := if cur == 0 then ceiling else Nat.min cur ceiling
++      opts.set `maxHeartbeats eff
++
++private def clampStateMaxHeartbeats (maxHb? : Option Nat) (cmdState : Command.State) : Command.State :=
++  match maxHb? with
++  | none => cmdState
++  | some ceiling =>
++    if ceiling == 0 then cmdState
++    else
++      { cmdState with scopes := cmdState.scopes.map fun sc =>
++          { sc with opts := clampOptsMaxHeartbeats maxHb? sc.opts } }
++
++private partial def firstIdent? : Syntax → Option Name
++  | .ident _ _ val _ => some val
++  | .node _ _ args => Id.run do
++    for a in args do
++      if let some n := firstIdent? a then
++        return some n
++    return none
++  | _ => none
++
++private partial def firstNatLit? (stx : Syntax) : Option Nat :=
++  match stx.isNatLit? with
++  | some n => some n
++  | none =>
++    match stx with
++    | .node _ _ args => Id.run do
++      for a in args do
++        if let some n := firstNatLit? a then
++          return some n
++      return none
++    | _ => none
++
++private partial def firstBoolToken? : Syntax → Option Bool
++  | .ident _ _ val _ =>
++    let s := val.eraseMacroScopes.toString
++    if s == "true" then some true else if s == "false" then some false else none
++  | .atom _ val =>
++    if val == "true" then some true else if val == "false" then some false else none
++  | .node _ _ args => Id.run do
++    for a in args do
++      if let some b := firstBoolToken? a then
++        return some b
++    return none
++  | _ => none
++
++private def isDangerousSetOption (stx : Syntax) (forPrefix : Bool) (maxHbCeiling? : Option Nat) : Bool :=
++  match firstIdent? (stx.getArg 1) with
++  | none => true
++  | some optName =>
++    let s := optName.eraseMacroScopes.toString
++    let isMaxHb := s == "maxHeartbeats" || s.endsWith ".maxHeartbeats"
++    let isSkipTC := s == "debug.skipKernelTC" || s.startsWith "debug."
++    let isWarnSorry := s == "warn.sorry"
++    let isAsync := s == "Elab.async" || s == "Lean.Elab.async" || s == "async"
++    let isProfiler := s == "trace.profiler" || s.startsWith "trace.profiler."
++    let isCmdSnaps := s == "Elab.cmdlineSnapshots" || s == "Lean.Elab.cmdlineSnapshots"
++    if forPrefix then
++      isMaxHb || isSkipTC || isWarnSorry || isAsync || isProfiler || isCmdSnaps
++    else if isSkipTC then
++      firstBoolToken? (stx.getArg 2) != some false
++    else if isWarnSorry then
++      firstBoolToken? (stx.getArg 2) != some true
++    else if isAsync then
++      firstBoolToken? (stx.getArg 2) != some false
++    else if isMaxHb then
++      match firstNatLit? (stx.getArg 2) with
++      | none => true
++      | some v =>
++        v == 0 || match maxHbCeiling? with
++          | some ceiling => decide (ceiling > 0) && decide (v > ceiling)
++          | none => false
++    else
++      false
++
++private def isTaintedAttrName (n : Name) : Bool :=
++  let s := n.eraseMacroScopes.toString
++  s == "init" || s == "builtin_init" ||
++  s == "extern" || s == "implemented_by" || s == "csimp" ||
++  s == "command_elab" || s == "builtin_command_elab" ||
++  s == "term_elab" || s == "builtin_term_elab" ||
++  s == "tactic" || s == "builtin_tactic" ||
++  s == "macro" || s == "builtin_macro" ||
++  s == "delab" || s == "builtin_delab" || s == "app_delab" ||
++  s == "simproc" || s == "dsimproc" ||
++  s == "builtin_simproc" || s == "builtin_dsimproc" ||
++  s == "linter" || s == "env_linter"
++
++private def isTaintedKindName (k : Name) : Bool :=
++  let leaf := match k.eraseMacroScopes with
++    | .str _ seg => seg
++    | _ => ""
++  leaf == "elab" || leaf == "elab_rules" || leaf == "builtin_elab" ||
++  leaf == "macro" || leaf == "macro_rules" || leaf == "builtin_macro" ||
++  leaf == "syntax" || leaf == "syntaxAbbrev" || leaf == "syntaxCat" || leaf == "declare_syntax_cat" ||
++  leaf == "runCmd" || leaf == "run_cmd" ||
++  leaf == "runElab" || leaf == "run_elab" ||
++  leaf == "runMeta" || leaf == "run_meta" ||
++  leaf == "runTac" || leaf == "run_tac" ||
++  leaf == "byElab" || leaf == "by_elab" ||
++  leaf == "initialize" || leaf == "builtin_initialize" ||
++  leaf.contains "simproc" || leaf.contains "dsimproc" ||
++  leaf == "extern" || leaf == "implementedBy" || leaf == "implemented_by" || leaf == "csimp" ||
++  leaf == "delab" || leaf == "initAttr" ||
++  k == `Lean.Parser.Command.eval || leaf == "eval" ||
++  k == `Lean.Parser.Command.exit || leaf == "exit" ||
++  k == `Lean.Parser.Command.unsafe || leaf == "unsafe" ||
++  leaf.contains "guardMsgs" || leaf.contains "guard_msgs" ||
++  leaf == "declare_aesop_rule_sets" || leaf.startsWith "register_" || leaf == "registerEnvExtension"
++
++private partial def isTaintedCmdSyntaxAux
++    (stx : Syntax) (forPrefix : Bool) (maxHbCeiling? : Option Nat) : Bool :=
++  match stx with
++  | .node _ kind args =>
++    if kind == `Lean.Parser.Command.set_option then
++      isDangerousSetOption stx forPrefix maxHbCeiling?
++    else if kind == `Lean.Parser.Attr.simple then
++      match firstIdent? stx with
++      | some attrName => isTaintedAttrName attrName
++      | none => false
++    else if isTaintedKindName kind then
++      true
++    else
++      args.any (isTaintedCmdSyntaxAux · forPrefix maxHbCeiling?)
++  | _ => false
++
++/-- Syntax-level taint check for prefix-cache poisoning (catches meta/ext/attr and sensitive `set_option`). -/
++private def isTaintedCmdSyntax (stx : Syntax) (maxHbCeiling? : Option Nat := none) : Bool :=
++  isTaintedCmdSyntaxAux stx true maxHbCeiling?
++
++/-- Syntax-level taint check for process/policy tainting (excludes benign `set_option maxHeartbeats` within ceiling). -/
++private def isProcessTaintedCmdSyntax (stx : Syntax) (maxHbCeiling? : Option Nat := none) : Bool :=
++  isTaintedCmdSyntaxAux stx false maxHbCeiling?
++
++private def checkScopeTaint (scopes : List Command.Scope) (maxHeartbeats? : Option Nat) : Bool :=
++  scopes.any fun sc =>
++    Lean.Elab.async.get sc.opts ||
++    sc.opts.getBool `debug.skipKernelTC false ||
++    !sc.opts.getBool `warn.sorry true ||
++    (if sc.opts.contains `maxHeartbeats then
++      let v := sc.opts.get `maxHeartbeats 200000
++      v == 0 || match maxHeartbeats? with
++        | some ceiling => decide (ceiling > 0) && decide (v > ceiling)
++        | none => false
++    else
++      false)
++
+ /--
+-Wrapper for `IO.processCommands` that enables info states, and returns
 +Drain any asynchronous snapshot tasks or lazy info-tree holes produced if the user
 +explicitly opted into `set_option Elab.async true`. On the default synchronous path
 +(`Elab.async = false`), both collections are empty and this returns immediately in O(1).
@@ -29,7 +184,7 @@ index 81575ed..248faf0 100644
 +  if let some tk := cancelTk? then
 +    if ← tk.isSet then
 +      tree.children.forM (·.cancelRec)
-+      return .error hasSnaps
++      return .error (hasSnaps || hasLazy)
 +    let cancelProm ← IO.Promise.new
 +    tk.onSet do
 +      tree.children.forM (·.cancelRec)
@@ -73,22 +228,25 @@ index 81575ed..248faf0 100644
 +-/
 +private def processCommandsSync
 +    (inputCtx : Parser.InputContext) (parserState : Parser.ModuleParserState)
-+    (commandState : Command.State) (cancelTk? : Option IO.CancelToken := none) :
-+    IO (Except Bool (Command.State × List Message × List InfoTree)) := do
++    (commandState : Command.State) (cancelTk? : Option IO.CancelToken := none)
++    (maxHeartbeats? : Option Nat := none) :
++    IO (Except (Bool × Bool) (Command.State × List Message × List InfoTree × Bool)) := do
 +  if let some tk := cancelTk? then
 +    if ← tk.isSet then
-+      return .error false
++      return .error (false, false)
 +  let mut pstate := parserState
-+  let mut cmdState := { ensureSyncElabDefault commandState with
++  let mut cmdState := clampStateMaxHeartbeats maxHeartbeats? { ensureSyncElabDefault commandState with
 +    messages := {}, traceState := {}, snapshotTasks := #[],
 +    infoState := { enabled := true } }
 +  let mut allMsgs : MessageLog := {}
 +  let mut allTrees : Array InfoTree := #[]
 +  let mut cmds : Array Syntax := #[]
++  let mut sawTainted : Bool := false
++  let mut hadAsync : Bool := !cmdState.scopes.all (fun sc => !Lean.Elab.async.get sc.opts)
 +  repeat
 +    if let some tk := cancelTk? then
 +      if ← tk.isSet then
-+        return .error false
++        return .error (hadAsync, sawTainted)
 +    let beginPos := pstate.pos
 +    let scope :: _ := cmdState.scopes
 +      | throw <| IO.userError "empty command scope stack"
@@ -103,6 +261,8 @@ index 81575ed..248faf0 100644
 +        Parser.parseCommand inputCtx pmctx pstate .empty
 +    pstate := nextPState
 +    allMsgs := allMsgs ++ parseMsgs
++    if isProcessTaintedCmdSyntax stx maxHeartbeats? then
++      sawTainted := true
 +
 +    let cmdStateRef ← IO.mkRef { cmdState with
 +      messages := .empty, traceState := {}, snapshotTasks := #[] }
@@ -120,15 +280,22 @@ index 81575ed..248faf0 100644
 +            (getResetInfoTrees *> Command.elabCommandTopLevel stx cmds)
 +            cmdCtx cmdStateRef
 +    cmdState ← cmdStateRef.get
++    if !cmdState.snapshotTasks.isEmpty ||
++       !cmdState.infoState.lazyAssignment.isEmpty ||
++       !cmdState.scopes.all (fun sc => !Lean.Elab.async.get sc.opts) then
++      hadAsync := true
++    if checkScopeTaint cmdState.scopes maxHeartbeats? then
++      sawTainted := true
++    cmdState := clampStateMaxHeartbeats maxHeartbeats? cmdState
 +
 +    if let some tk := cancelTk? then
 +      if ← tk.isSet then
-+        let isDirty := !cmdState.snapshotTasks.isEmpty
-+        if isDirty then
++        let isDirty := hadAsync || !cmdState.snapshotTasks.isEmpty || !cmdState.infoState.lazyAssignment.isEmpty
++        if !cmdState.snapshotTasks.isEmpty then
 +          for st in cmdState.snapshotTasks do
 +            st.cancelRec
 +        Runtime.hold tk
-+        return .error isDirty
++        return .error (isDirty, sawTainted)
 +
 +    allMsgs := allMsgs ++ cmdState.messages
 +    if !output.isEmpty then
@@ -140,7 +307,7 @@ index 81575ed..248faf0 100644
 +      }
 +
 +    match ← drainSnapshotTasks cmdState cancelTk? with
-+    | .error isDirty => return .error isDirty
++    | .error isDirty => return .error (isDirty || hadAsync, sawTainted)
 +    | .ok (snapMsgs, trees) =>
 +      allMsgs := allMsgs ++ snapMsgs
 +      for t in trees do
@@ -167,14 +334,14 @@ index 81575ed..248faf0 100644
 +  let finalState : Command.State := { cmdState with
 +    messages := allMsgs
 +    infoState := { enabled := true, trees := allTrees.toPArray' } }
-+  return .ok (finalState, allMsgs.toList, allTrees.toList)
++  return .ok (finalState, allMsgs.toList, allTrees.toList, sawTainted)
 +
- /--
--Wrapper for `IO.processCommands` that enables info states, and returns
++/--
 +Wrapper for `processCommandsSync` that enables info states, and returns
  * the new command state
  * messages
  * info trees
++* whether process-tainting syntax/options were observed
  -/
  def processCommandsWithInfoTrees
      (inputCtx : Parser.InputContext) (parserState : Parser.ModuleParserState)
@@ -182,9 +349,10 @@ index 81575ed..248faf0 100644
 -  let commandState := { commandState with infoState.enabled := true }
 -  let s ← IO.processCommands inputCtx parserState commandState <&> Frontend.State.commandState
 -  pure (s, s.messages.toList, s.infoState.trees.toList)
-+    (commandState : Command.State) (cancelTk? : Option IO.CancelToken := none) :
-+    IO (Except Bool (Command.State × List Message × List InfoTree)) :=
-+  processCommandsSync inputCtx parserState commandState cancelTk?
++    (commandState : Command.State) (cancelTk? : Option IO.CancelToken := none)
++    (maxHeartbeats? : Option Nat := none) :
++    IO (Except (Bool × Bool) (Command.State × List Message × List InfoTree × Bool)) :=
++  processCommandsSync inputCtx parserState commandState cancelTk? maxHeartbeats?
 +
 +/-- One completed, immutable command step for direct synchronous prefix reuse. -/
 +structure CachedCmdStep where
@@ -237,24 +405,23 @@ index 81575ed..248faf0 100644
 +  let st ← prefixCacheRef.get
 +  return (st.docs.size, st.hits, st.misses, st.reusedCmds)
 +
-+/-- Conservative deny-list of side-effecting, IO, async, macro/syntax, FileMap, or meta-extension constructs. -/
++/-- Conservative deny-list of side-effecting, IO, async, meta-extension, FileMap, or sensitive option constructs. -/
 +private def unsafeNeedles : Array String := #[
 +  "#eval", "#exit", "#guard_msgs", "#lint",
 +  "run_cmd", "run_elab", "run_meta", "run_tac", "by_elab",
-+  "initialize", "unsafe", "implemented_by", "@[extern",
++  "initialize", "unsafe", "implemented_by", "@[extern", "@[csimp", "attribute [csimp",
 +  "IO.", "«IO»", "open IO", "namespace IO", "_root_.IO",
 +  "EIO", "BaseIO", "ST.Ref", "System.", "FS.", "Process.",
 +  "include_str", "/dev/", "/proc/", "evalConst", "evalExpr",
 +  "env_extension", "registerEnvExtension", "register_",
 +  "persistentEnvExtensionsRef", "lintersRef", "addLinter",
 +  "declare_aesop_rule_sets", "inheritedTraceOptions",
-+  "elab", "simproc_decl", "dsimproc_decl", "dsimproc", "simproc",
-+  "macro", "syntax",
++  "simproc_decl", "dsimproc_decl", "dsimproc", "simproc",
 +  "@[command_elab", "@[term_elab", "@[tactic", "@[delab",
 +  "@[macro", "@[init", "@[builtin_init", "attribute [init",
-+  "Elab.async", "cmdlineSnapshots", "trace.profiler", "profiler",
-+  "getFileMap", "fileMap", "FileMap", ".source", "← read", "<- read",
-+  "Command.Context", "Core.Context", "debug.", "warn.sorry"
++  "Elab.async", "cmdlineSnapshots", "trace.profiler",
++  "getFileMap", "fileMap", "FileMap", "FileMap.source", "← read", "<- read",
++  "Command.Context", "Core.Context", "debug.skipKernelTC", "warn.sorry", "maxHeartbeats"
 +]
 +
 +private def isUnsafeForPrefixReuse (input : String) : Bool :=
@@ -434,11 +601,20 @@ index 81575ed..248faf0 100644
 +            bestCommon := common
 +  return best?
 +
++private def isLemmaKind (k : Name) : Bool :=
++  match k with
++  | .str _ "lemma" => true
++  | _ => false
++
 +private partial def isLeafDeclSyntax (stx : Syntax) : Bool :=
 +  let k := stx.getKind
-+  if k == `Lean.Parser.Command.declaration then
++  if isLemmaKind k then
++    true
++  else if k == `Lean.Parser.Command.declaration then
 +    let bodyKind := (stx.getArg 1).getKind
-+    bodyKind == `Lean.Parser.Command.theorem || bodyKind == `Lean.Parser.Command.example
++    bodyKind == `Lean.Parser.Command.theorem ||
++    bodyKind == `Lean.Parser.Command.example ||
++    isLemmaKind bodyKind
 +  else if k == `Lean.Parser.Command.in then
 +    isLeafDeclSyntax (stx.getArg 2)
 +  else
@@ -448,11 +624,11 @@ index 81575ed..248faf0 100644
 +  step.messages.hasErrors || isLeafDeclSyntax step.stx
 +
 +/--
-+Strip all trailing `end ...` and leaf `theorem`/`example`/error commands so cached docs never pin
-+diverging leaf `InfoTree`s (even under nested `end Inner; end Outer`) and never cache 1-command files (`steps.size < 2`).
++Strip all trailing `end ...` and leaf `theorem`/`lemma`/`example`/error commands so cached docs never pin
++diverging leaf `InfoTree`s (even under nested `end Inner; end Outer`) and never cache 1-command files (`totalCmds < 2`).
 +-/
-+private def trimTrailingLeafSteps (steps : Array CachedCmdStep) : Array CachedCmdStep := Id.run do
-+  if steps.size < 2 then
++private def trimTrailingLeafSteps (steps : Array CachedCmdStep) (totalCmds : Nat) : Array CachedCmdStep := Id.run do
++  if totalCmds < 2 || steps.isEmpty then
 +    return #[]
 +  let mut cur := steps
 +  repeat
@@ -518,9 +694,25 @@ index 81575ed..248faf0 100644
 +    start := start + 1
 +  return (keep.extract start keep.size, evicted)
 +
-+/-- Read private anonymous RSS `(resident - shared) * 4096` from Linux `/proc/self/statm`
-+    (excludes ~6 GiB shared `.olean` mmaps; returns `none` on non-Linux). -/
++private def parseRssAnonBytesFromStatus (content : String) : Option Nat := Id.run do
++  for rawLine in content.splitOn "\n" do
++    let line := rawLine.trimAscii.toString
++    if line.startsWith "RssAnon:" then
++      if let some rest := (line.splitOn "RssAnon:")[1]? then
++        let digits := rest.toSlice.trimAsciiStart.takeWhile (fun (c : Char) => c.isDigit)
++        if let some kb := digits.toString.toNat? then
++          return some (kb * 1024)
++  return none
++
++/-- Read private anonymous RSS bytes from Linux `/proc/self/status` (`RssAnon:` in kB,
++    accurate across 4 KiB x86_64 and 64 KiB ARM64/GH200 pages), falling back to
++    `/proc/self/statm` only if unavailable. Returns `none` on non-Linux. -/
 +private def readAnonRssBytes? : IO (Option Nat) := do
++  try
++    let status ← IO.FS.readFile "/proc/self/status"
++    if let some bytes := parseRssAnonBytesFromStatus status then
++      return some bytes
++  catch _ => pure ()
 +  try
 +    let s ← IO.FS.readFile "/proc/self/statm"
 +    let parts := s.trimAscii.toString.splitOn " "
@@ -529,7 +721,8 @@ index 81575ed..248faf0 100644
 +    return some ((res - shr) * 4096)
 +  catch _ => return none
 +
-+private def prefixModeHash (fileName : String) (cmdState : Command.State) (infotreeMode : String) : UInt64 :=
++private def prefixModeHash (fileName : String) (cmdState : Command.State)
++    (infotreeMode : String) (maxHeartbeats? : Option Nat := none) : UInt64 :=
 +  let scopeHash : UInt64 :=
 +    match cmdState.scopes with
 +    | sc :: _ => mixHash (hash sc.currNamespace) (hash (toString sc.opts))
@@ -537,7 +730,14 @@ index 81575ed..248faf0 100644
 +  mixHash (hash fileName) <|
 +    mixHash (hash Lean.githash) <|
 +      mixHash (hash infotreeMode) <|
-+        mixHash scopeHash (hash "repl_v4_prefix/4/sync-cmd-step-hardened")
++        mixHash (hash (maxHeartbeats?.getD 0)) <|
++          mixHash scopeHash (hash "repl_v5_prefix/5/sync-cmd-step-hardened")
++
++private inductive PrefixRecordState where
++  | recording
++  | stopped
++  | poisoned
++  deriving BEq
 +
 +/--
 +Direct synchronous command-level prefix reuse loop running 100% on the main thread.
@@ -547,6 +747,9 @@ index 81575ed..248faf0 100644
 +- ALWAYS parses every command via `Parser.parseCommand` and verifies exact `stx.eqWithInfo`,
 +  byte-identical prefix boundary (`nextPState.pos <= firstDiffByte`), trailing trivia,
 +  `recovering` state, and zero parser diagnostics (no blind lookahead fast path).
++- Uses explicit `PrefixRecordState` (`recording | stopped | poisoned`) so trailing proof errors
++  stop appending while still committing clean preceding preamble steps, whereas async/tainted
++  commands poison commit (`#[]`).
 +- Keeps `infoState.enabled := true` and replays exact prefix `MessageLog` + `InfoTree`s.
 +-/
 +private def processCommandsPrefixSync
@@ -554,12 +757,13 @@ index 81575ed..248faf0 100644
 +    (inputCtx : Parser.InputContext) (parserState : Parser.ModuleParserState)
 +    (commandState : Command.State) (baseEnvId : Nat) (modeHash : UInt64)
 +    (maxDocs : Nat) (rssLimitMb : Nat := 1400)
-+    (cancelTk? : Option IO.CancelToken := none) :
-+    IO (Except Bool (Command.State × List Message × List InfoTree)) := do
++    (cancelTk? : Option IO.CancelToken := none)
++    (maxHeartbeats? : Option Nat := none) :
++    IO (Except (Bool × Bool) (Command.State × List Message × List InfoTree × Nat × Bool)) := do
 +  if let some tk := cancelTk? then
 +    if ← tk.isSet then
 +      clearPrefixCache prefixCacheRef
-+      return .error false
++      return .error (false, false)
 +  let st ← prefixCacheRef.get
 +  let best? := pickBestPrefixDoc st.docs baseEnvId modeHash inputCtx.inputString
 +  let oldSteps : Array CachedCmdStep :=
@@ -572,7 +776,7 @@ index 81575ed..248faf0 100644
 +    | none => 0
 +  let totalBytes := inputCtx.inputString.utf8ByteSize
 +  let mut pstate := parserState
-+  let mut cmdState := { ensureSyncElabDefault commandState with
++  let mut cmdState := clampStateMaxHeartbeats maxHeartbeats? { ensureSyncElabDefault commandState with
 +    messages := {}, traceState := {}, snapshotTasks := #[],
 +    infoState := { enabled := true } }
 +  let mut allMsgs : MessageLog := {}
@@ -582,12 +786,14 @@ index 81575ed..248faf0 100644
 +  let mut stillMatching : Bool := best?.isSome
 +  let mut stepIdx : Nat := 0
 +  let mut reusedCount : Nat := 0
-+  let mut canCache : Bool := true
++  let mut recordState : PrefixRecordState := .recording
++  let mut sawTainted : Bool := false
++  let mut hadAsync : Bool := !cmdState.scopes.all (fun sc => !Lean.Elab.async.get sc.opts)
 +  repeat
 +    if let some tk := cancelTk? then
 +      if ← tk.isSet then
 +        clearPrefixCache prefixCacheRef
-+        return .error false
++        return .error (hadAsync, sawTainted)
 +    let scope :: _ := cmdState.scopes
 +      | do
 +        clearPrefixCache prefixCacheRef
@@ -602,11 +808,19 @@ index 81575ed..248faf0 100644
 +    let (stx, nextPState, parseMsgs) :=
 +      profileit "parsing" scope.opts fun _ =>
 +        Parser.parseCommand inputCtx pmctx pstate .empty
++    let cmdPrefixTainted := isTaintedCmdSyntax stx maxHeartbeats?
++    let cmdProcTainted := isProcessTaintedCmdSyntax stx maxHeartbeats?
++    if cmdProcTainted then
++      sawTainted := true
++    if cmdPrefixTainted then
++      stillMatching := false
++      recordState := .poisoned
 +    -- Parser recovery diagnostics depend on the lookahead token following the command;
-+    -- never reuse or cache steps with parser-stage diagnostics.
++    -- stop recording at diagnostics without discarding earlier error-free preamble steps.
 +    if parseMsgs.hasUnreported then
 +      stillMatching := false
-+      canCache := false
++      if recordState == .recording then
++        recordState := .stopped
 +
 +    -- Sound parse-verified prefix reuse (`semiReuse?` only — no blind lookahead skipping parse):
 +    -- verify non-terminal, strictly before EOF, at/before `firstDiffByte`, equal end pos,
@@ -658,16 +872,24 @@ index 81575ed..248faf0 100644
 +            (getResetInfoTrees *> Command.elabCommandTopLevel stx cmds)
 +            cmdCtx cmdStateRef
 +    cmdState ← cmdStateRef.get
++    if !cmdState.snapshotTasks.isEmpty ||
++       !cmdState.infoState.lazyAssignment.isEmpty ||
++       !cmdState.scopes.all (fun sc => !Lean.Elab.async.get sc.opts) then
++      hadAsync := true
++    let scopeTainted := checkScopeTaint cmdState.scopes maxHeartbeats?
++    if scopeTainted then
++      sawTainted := true
++    cmdState := clampStateMaxHeartbeats maxHeartbeats? cmdState
 +
 +    if let some tk := cancelTk? then
 +      if ← tk.isSet then
-+        let isDirty := !cmdState.snapshotTasks.isEmpty
-+        if isDirty then
++        let isDirty := hadAsync || !cmdState.snapshotTasks.isEmpty || !cmdState.infoState.lazyAssignment.isEmpty
++        if !cmdState.snapshotTasks.isEmpty then
 +          for st in cmdState.snapshotTasks do
 +            st.cancelRec
 +        clearPrefixCache prefixCacheRef
 +        Runtime.hold tk
-+        return .error isDirty
++        return .error (isDirty, sawTainted)
 +
 +    stepMsgs := stepMsgs ++ cmdState.messages
 +    if !output.isEmpty then
@@ -682,7 +904,7 @@ index 81575ed..248faf0 100644
 +    match ← drainSnapshotTasks cmdState cancelTk? with
 +    | .error isDirty =>
 +      clearPrefixCache prefixCacheRef
-+      return .error isDirty
++      return .error (isDirty || hadAsync, sawTainted)
 +    | .ok (snapMsgs, trees) =>
 +      stepMsgs := stepMsgs ++ snapMsgs
 +      for t in trees do
@@ -708,10 +930,14 @@ index 81575ed..248faf0 100644
 +    cmds := cmds.push stx
 +    if Parser.isTerminalCommand stx then
 +      break
-+    -- Never cache mid-file erroring or async-enabling steps.
-+    if stepMsgs.hasErrors || !cmdState.scopes.all (fun sc => !Lean.Elab.async.get sc.opts) then
-+      canCache := false
-+    if canCache then
++    -- Poison commit on async-enabling or tainted commands; stop appending on ordinary errors
++    -- so all preceding clean preamble steps remain committable.
++    if !cmdState.scopes.all (fun sc => !Lean.Elab.async.get sc.opts) || cmdPrefixTainted || scopeTainted then
++      recordState := .poisoned
++    else if stepMsgs.hasErrors then
++      if recordState == .recording then
++        recordState := .stopped
++    if recordState == .recording then
 +      let savedCmdState : Command.State := { cmdState with
 +        messages := .empty
 +        traceState := {}
@@ -737,7 +963,10 @@ index 81575ed..248faf0 100644
 +      | none => pure false
 +    else
 +      pure false
-+  let trimmedSteps := if canCache then trimTrailingLeafSteps newSteps else #[]
++  let trimmedSteps :=
++    match recordState with
++    | .poisoned => #[]
++    | .recording | .stopped => trimTrailingLeafSteps newSteps stepIdx
 +  let wasHit := decide (reusedCount >= 1)
 +  prefixCacheRef.modify fun cur => Id.run do
 +    let mut next : PrefixCacheState := { cur with
@@ -761,11 +990,11 @@ index 81575ed..248faf0 100644
 +        docs := cur.docs.extract keepIdx cur.docs.size
 +        graveyard := next.graveyard ++ cur.docs.extract 0 keepIdx }
 +    return next
-+  return .ok (finalState, allMsgs.toList, allTrees.toList)
++  return .ok (finalState, allMsgs.toList, allTrees.toList, reusedCount, sawTainted)
  
  /--
  Process some text input, with or without an existing command state.
-@@ -34,10 +773,22 @@ Returns:
+@@ -34,10 +1002,22 @@ Returns:
  3. List of messages
  4. List of info trees
  -/
@@ -785,13 +1014,13 @@ index 81575ed..248faf0 100644
 +    (prefixCacheRef? : Option PrefixCacheRef := none)
 +    (prefixBaseEnvId? : Option Nat := none) (prefixCacheMax : Nat := 0)
 +    (prefixRssLimitMb : Nat := 1400) (prefixInfotreeMode : String := "none")
-+    (allowCustomPrefixBase : Bool := false) :
-+    IO (Except Bool (Command.State × Command.State × List Message × List InfoTree)) := unsafe do
++    (allowCustomPrefixBase : Bool := false) (maxHeartbeats? : Option Nat := none) :
++    IO (Except (Bool × Bool) (Command.State × Command.State × List Message × List InfoTree × Option Nat × Bool)) := unsafe do
 +  ensureSearchPathInitialized
    enableInitializersExecution
    let fileName   := fileName.getD "<input>"
    let inputCtx   := Parser.mkInputContext input fileName
-@@ -45,13 +796,50 @@ def processInput (input : String) (cmdState? : Option Command.State)
+@@ -45,13 +1025,52 @@ def processInput (input : String) (cmdState? : Option Command.State)
    match cmdState? with
    | none => do
      -- Split the processing into two phases to prevent self-reference in proofs in tactic mode
@@ -800,18 +1029,20 @@ index 81575ed..248faf0 100644
 -    let headerOnlyState := Command.mkState env messages opts
 -    let (cmdState, messages, trees) ← processCommandsWithInfoTrees inputCtx parserState headerOnlyState
 -    return (headerOnlyState, cmdState, messages, trees)
++    let opts := clampOptsMaxHeartbeats maxHeartbeats? opts
 +    let (header, parserState, headerMessages) ← Parser.parseHeader inputCtx
 +    let (env, headerMessages) ← processHeader header opts headerMessages inputCtx (leakEnv := leakEnv)
 +    let headerOnlyState := Command.mkState env headerMessages opts
 +    if headerMessages.hasErrors then
-+      return .ok (headerOnlyState, headerOnlyState, headerMessages.toList, [])
-+    match ← processCommandsWithInfoTrees inputCtx parserState { headerOnlyState with messages := {} } cancelTk? with
-+    | .error isDirty => return .error isDirty
-+    | .ok (cmdState, bodyMessages, trees) =>
++      return .ok (headerOnlyState, headerOnlyState, headerMessages.toList, [], none, false)
++    match ← processCommandsWithInfoTrees inputCtx parserState { headerOnlyState with messages := {} } cancelTk? maxHeartbeats? with
++    | .error errInfo => return .error errInfo
++    | .ok (cmdState, bodyMessages, trees, sawTainted) =>
 +      let allMessages := headerMessages.toList ++ bodyMessages
-+      return .ok ({ headerOnlyState with messages := {} }, cmdState, allMessages, trees)
++      return .ok ({ headerOnlyState with messages := {} }, cmdState, allMessages, trees, none, sawTainted)
  
    | some cmdStateBefore => do
++    let cmdStateBefore := clampStateMaxHeartbeats maxHeartbeats? cmdStateBefore
      let parserState : Parser.ModuleParserState := {}
 -    let (cmdStateAfter, messages, trees) ← processCommandsWithInfoTrees inputCtx parserState cmdStateBefore
 -    return (cmdStateBefore, cmdStateAfter, messages, trees)
@@ -838,22 +1069,22 @@ index 81575ed..248faf0 100644
 +        pure false
 +    match usePrefixSync, prefixCacheRef? with
 +    | true, some cacheRef =>
-+      let modeHash := prefixModeHash fileName cmdStateBefore prefixInfotreeMode
++      let modeHash := prefixModeHash fileName cmdStateBefore prefixInfotreeMode maxHeartbeats?
 +      match ← processCommandsPrefixSync cacheRef inputCtx parserState cmdStateBefore
-+          (prefixBaseEnvId?.getD 0) modeHash prefixCacheMax prefixRssLimitMb cancelTk? with
-+      | .error isDirty => return .error isDirty
-+      | .ok (cmdStateAfter, messages, trees) =>
-+        return .ok (cmdStateBefore, cmdStateAfter, messages, trees)
++          (prefixBaseEnvId?.getD 0) modeHash prefixCacheMax prefixRssLimitMb cancelTk? maxHeartbeats? with
++      | .error errInfo => return .error errInfo
++      | .ok (cmdStateAfter, messages, trees, reusedCount, sawTainted) =>
++        return .ok (cmdStateBefore, cmdStateAfter, messages, trees, some reusedCount, sawTainted)
 +    | _, _ =>
-+      match ← processCommandsWithInfoTrees inputCtx parserState cmdStateBefore cancelTk? with
-+      | .error isDirty => return .error isDirty
-+      | .ok (cmdStateAfter, messages, trees) =>
-+        return .ok (cmdStateBefore, cmdStateAfter, messages, trees)
++      match ← processCommandsWithInfoTrees inputCtx parserState cmdStateBefore cancelTk? maxHeartbeats? with
++      | .error errInfo => return .error errInfo
++      | .ok (cmdStateAfter, messages, trees, sawTainted) =>
++        return .ok (cmdStateBefore, cmdStateAfter, messages, trees, none, sawTainted)
 diff --git a/REPL/JSON.lean b/REPL/JSON.lean
-index aaeec55..81fca8b 100644
+index aaeec55..5e10d28 100644
 --- a/REPL/JSON.lean
 +++ b/REPL/JSON.lean
-@@ -19,6 +19,16 @@ structure CommandOptions where
+@@ -19,6 +19,20 @@ structure CommandOptions where
    Anything else is ignored.
    -/
    infotree : Option String
@@ -867,30 +1098,79 @@ index aaeec55..81fca8b 100644
 +  rid : Option String := none
 +  /-- Optional toggle to enable/disable synchronous command-prefix reuse (default: on when worker cap > 0). -/
 +  prefixCache : Option Bool := none
++  /-- Opt-in structured declaration, type, axiom, and sorry-origin metadata for newly added constants. -/
++  includeDecls : Option Bool := none
++  /-- Optional hard ceiling on `maxHeartbeats` enforced across command elaboration. -/
++  maxHeartbeats : Option Nat := none
  
  /-- Run Lean commands.
  If `env = none`, starts a new session (in which you can use `import`).
-@@ -127,6 +137,8 @@ structure CommandResponse where
+@@ -117,6 +131,38 @@ def Tactic.of (goals tactic : String) (pos endPos : Lean.Position) (proofState :
+     proofState,
+     usedConstants }
+ 
++/-- Structured kernel metadata for a constant added by a command. -/
++structure DeclEvidence where
++  name : String
++  kind : String
++  levelParams : List String := []
++  typePp : String := ""
++  axioms : List String := []
++  hasSorryInType : Bool := false
++  hasSorryInValue : Bool := false
++  isUnsafe : Bool := false
++  isPartial : Bool := false
++  isAux : Bool := false
++  pos : Option Pos := none
++  endPos : Option Pos := none
++deriving FromJson
++
++instance : ToJson DeclEvidence where
++  toJson d := Json.mkObj <| .flatten [
++    [("name", toJson d.name),
++     ("kind", toJson d.kind),
++     ("levelParams", toJson d.levelParams),
++     ("typePp", toJson d.typePp),
++     ("axioms", toJson d.axioms),
++     ("hasSorryInType", toJson d.hasSorryInType),
++     ("hasSorryInValue", toJson d.hasSorryInValue),
++     ("isUnsafe", toJson d.isUnsafe),
++     ("isPartial", toJson d.isPartial),
++     ("isAux", toJson d.isAux)],
++    match d.pos with | some p => [("pos", toJson p)] | none => [],
++    match d.endPos with | some p => [("endPos", toJson p)] | none => []
++  ]
++
+ /--
+ A response to a Lean command.
+ `env` can be used in later calls, to build on the stored environment.
+@@ -127,6 +173,11 @@ structure CommandResponse where
    sorries : List Sorry := []
    tactics : List Tactic := []
    infotree : Option Json := none
 +  rid : Option String := none
 +  heartbeats : Option Nat := none
++  prefixReusedCmds : Option Nat := none
++  declarations : Option (List DeclEvidence) := none
++  tainted : Option Bool := none
  deriving FromJson
  
  def Json.nonemptyList [ToJson α] (k : String) : List α → List (String × Json)
-@@ -139,7 +151,9 @@ instance : ToJson CommandResponse where
+@@ -139,7 +190,12 @@ instance : ToJson CommandResponse where
      Json.nonemptyList "messages" r.messages,
      Json.nonemptyList "sorries" r.sorries,
      Json.nonemptyList "tactics" r.tactics,
 -    match r.infotree with | some j => [("infotree", j)] | none => []
 +    match r.infotree with | some j => [("infotree", j)] | none => [],
 +    match r.rid with | some rid => [("rid", toJson rid)] | none => [],
-+    match r.heartbeats with | some hb => [("heartbeats", toJson hb)] | none => []
++    match r.heartbeats with | some hb => [("heartbeats", toJson hb)] | none => [],
++    match r.prefixReusedCmds with | some n => [("prefixReusedCmds", toJson n)] | none => [],
++    match r.declarations with | some ds => [("declarations", toJson ds)] | none => [],
++    match r.tainted with | some t => [("tainted", toJson t)] | none => []
    ]
  
  /--
-@@ -165,10 +179,21 @@ instance : ToJson ProofStepResponse where
+@@ -165,10 +221,23 @@ instance : ToJson ProofStepResponse where
      [("proofStatus", r.proofStatus)]
    ]
  
@@ -902,6 +1182,7 @@ index aaeec55..81fca8b 100644
 +  rid : Option String := none
 +  cancelled : Option Bool := none
 +  dirty : Option Bool := none
++  tainted : Option Bool := none
 +deriving FromJson
 +
 +instance : ToJson Error where
@@ -909,12 +1190,13 @@ index aaeec55..81fca8b 100644
 +    [("message", toJson e.message)],
 +    match e.rid with | some rid => [("rid", toJson rid)] | none => [],
 +    match e.cancelled with | some c => [("cancelled", toJson c)] | none => [],
-+    match e.dirty with | some d => [("dirty", toJson d)] | none => []
++    match e.dirty with | some d => [("dirty", toJson d)] | none => [],
++    match e.tainted with | some t => [("tainted", toJson t)] | none => []
 +  ]
  
  structure PickleEnvironment where
    env : Nat
-@@ -189,4 +214,27 @@ structure UnpickleProofState where
+@@ -189,4 +258,27 @@ structure UnpickleProofState where
    env : Option Nat
  deriving ToJson, FromJson
  
@@ -943,7 +1225,7 @@ index aaeec55..81fca8b 100644
 +
  end REPL
 diff --git a/REPL/Lean/InfoTree.lean b/REPL/Lean/InfoTree.lean
-index 93ec423..dd90c7f 100644
+index 93ec423..2347da7 100644
 --- a/REPL/Lean/InfoTree.lean
 +++ b/REPL/Lean/InfoTree.lean
 @@ -27,11 +27,11 @@ namespace Lean.Syntax
@@ -1233,7 +1515,7 @@ index 93ec423..dd90c7f 100644
  def tactics (t : InfoTree) : List (ContextInfo × Syntax × List MVarId × List MVarId × Position × Position × Array Name) :=
      -- HACK: creating a child ngen
 diff --git a/REPL/Lean/InfoTree/ToJson.lean b/REPL/Lean/InfoTree/ToJson.lean
-index 2598bb0..c605ca6 100644
+index 2598bb0..cdb02ba 100644
 --- a/REPL/Lean/InfoTree/ToJson.lean
 +++ b/REPL/Lean/InfoTree/ToJson.lean
 @@ -62,10 +62,19 @@ structure TacticInfo.Json where
@@ -1258,7 +1540,7 @@ index 2598bb0..c605ca6 100644
    return {
      name := i.name?
      stx :=
-@@ -75,7 +84,128 @@ def TacticInfo.toJson (i : TacticInfo) (ctx : ContextInfo) : IO TacticInfo.Json
+@@ -75,7 +84,141 @@ def TacticInfo.toJson (i : TacticInfo) (ctx : ContextInfo) : IO TacticInfo.Json
        argKinds := i.stx.argKinds,
        range := i.stx.toRange ctx },
      goalsBefore := (← i.goalState ctx).map Format.pretty,
@@ -1339,7 +1621,10 @@ index 2598bb0..c605ca6 100644
 +  a.1 < b.1 || (a.1 == b.1 && a.2 <= b.2)
 +
 +def InfoTree.failureGoals (trees : List InfoTree) (messages : List Message)
-+    (maxBytes : Nat := 65536) : IO Json := do
++    (maxBytes : Nat := 65536) (cancelTk? : Option IO.CancelToken := none) : IO Json := do
++  if let some tk := cancelTk? then
++    if ← tk.isSet then
++      return .arr #[]
 +  let mut positions := #[]
 +  for m in messages do
 +    if m.severity == .error && !positions.contains m.pos then
@@ -1348,16 +1633,26 @@ index 2598bb0..c605ca6 100644
 +  if positions.isEmpty then
 +    return .arr #[]
 +  let initBests : Array (Option FailureTactic) := Array.replicate positions.size none
-+  let bests := trees.foldl (init := initBests) fun acc tree =>
-+    tree.foldInfo (updateBests positions) acc
++  let mut bests := initBests
++  for tree in trees do
++    if let some tk := cancelTk? then
++      if ← tk.isSet then
++        return .arr #[]
++    bests := tree.foldInfo (updateBests positions) bests
 +  let mut seen := #[]
 +  let mut nodes := #[]
 +  let mut usedBytes := 2
 +  for best in bests do
++    if let some tk := cancelTk? then
++      if ← tk.isSet then
++        return .arr #[]
 +    if let some hit := best then
 +      unless seen.contains hit.range do
 +        try
 +          let node ← hit.info.toJson hit.ctx (includeAfter := false)
++          if let some tk := cancelTk? then
++            if ← tk.isSet then
++              return .arr #[]
 +          if usedBytes >= maxBytes then break
 +          let rem := maxBytes - usedBytes
 +          match fitFailureNode node rem with
@@ -1389,19 +1684,44 @@ index 2598bb0..c605ca6 100644
  structure CommandInfo.Json where
    elaborator : Option Name
 diff --git a/REPL/Main.lean b/REPL/Main.lean
-index 1e68e45..a357509 100644
+index 1e68e45..490a8b1 100644
 --- a/REPL/Main.lean
 +++ b/REPL/Main.lean
-@@ -58,6 +58,19 @@ open Lean Elab
+@@ -58,6 +58,44 @@ open Lean Elab
  
  namespace REPL
  
++private def maxPendingCancels : Nat := 16
++
 +inductive CancelSlot where
-+  | idle
++  | idle (pending : Array String)
 +  | running (rid? : Option String) (tk : IO.CancelToken)
 +  | cancelled
 +
++def CancelSlot.pushPending (pending : Array String) (rid : String) : Array String :=
++  let dedup := pending.filter (· != rid)
++  let next := dedup.push rid
++  if next.size > maxPendingCancels then
++    next.extract (next.size - maxPendingCancels) next.size
++  else
++    next
++
 +abbrev ActiveCancelRef := IO.Ref CancelSlot
++
++private def isTokenSet (tk? : Option IO.CancelToken) : IO Bool := do
++  match tk? with
++  | some tk => tk.isSet
++  | none => pure false
++
++private def checkCancelled (cancelTk? : Option IO.CancelToken)
++    (activeCancelRef? : Option ActiveCancelRef) : IO Bool := do
++  if ← isTokenSet cancelTk? then
++    return true
++  if let some ref := activeCancelRef? then
++    match ← ref.get with
++    | .cancelled => return true
++    | _ => pure ()
++  return false
 +
 +abbrev DeferredDropPayload := Lean.Elab.Command.State × List Lean.Message × List InfoTree
 +
@@ -1412,7 +1732,7 @@ index 1e68e45..a357509 100644
  /-- The monadic state for the Lean REPL. -/
  structure State where
    /--
-@@ -72,6 +85,9 @@ structure State where
+@@ -72,6 +110,9 @@ structure State where
    and report the numerical index for the recorded state at each sorry.
    -/
    proofStates : Array ProofSnapshot := #[]
@@ -1422,32 +1742,65 @@ index 1e68e45..a357509 100644
  
  /--
  The Lean REPL monad.
-@@ -95,10 +111,10 @@ def recordProofSnapshot (proofState : ProofSnapshot) : M m Nat := do
+@@ -94,26 +135,230 @@ def recordProofSnapshot (proofState : ProofSnapshot) : M m Nat := do
+   modify fun s => { s with proofStates := s.proofStates.push proofState }
    return id
  
++def renderSorries
++    (rawSorries : List (ContextInfo × InfoTree.SorryType × Position × Position))
++    (env? : Option Environment) (rootGoals? : Option (List MVarId))
++    (recordProofs : Bool := true) (cancelTk? : Option IO.CancelToken := none) : M m (List Sorry) := do
++  let mut out : Array Sorry := Array.emptyWithCapacity rawSorries.length
++  for (ctx, g, pos, endPos) in rawSorries do
++    if ← isTokenSet cancelTk? then
++      return []
++    let (goal, proofState) ← match g with
++    | .tactic g => do
++      let lctx ← ctx.runMetaM {} do
++          match ctx.mctx.findDecl? g with
++          | some decl => return decl.lctx
++          | none => throwError "unknown metavariable '{g}'"
++      let s ← ProofSnapshot.create ctx lctx env? [g] rootGoals?
++      if ← isTokenSet cancelTk? then
++        return []
++      pure ("\n".intercalate <| (← s.ppGoals).map fun s => s!"{s}", some s)
++    | .term lctx (some t) => do
++      let s ← ProofSnapshot.create ctx lctx env? [] rootGoals? [t]
++      if ← isTokenSet cancelTk? then
++        return []
++      pure ("\n".intercalate <| (← s.ppGoals).map fun s => s!"{s}", some s)
++    | .term _ none =>
++      pure ("sorry", none)
++    let proofStateId ← if recordProofs then proofState.mapM recordProofSnapshot else pure none
++    out := out.push (Sorry.of goal pos endPos proofStateId)
++  return out.toList
++
  def sorries (trees : List InfoTree) (env? : Option Environment) (rootGoals? : Option (List MVarId))
 -: M m (List Sorry) :=
 -  trees.flatMap InfoTree.sorries |>.filter (fun t => match t.2.1 with
 -    | .term _ none => false
 -    | _ => true ) |>.mapM
-+    (recordProofs : Bool := true) : M m (List Sorry) := do
-+  if trees.isEmpty || !(trees.any InfoTree.mayContainReplSorry) then
-+    return []
-+  trees.flatMap InfoTree.sorries |>.mapM
-       fun ⟨ctx, g, pos, endPos⟩ => do
-         let (goal, proofState) ← match g with
-         | .tactic g => do
-@@ -111,32 +127,76 @@ def sorries (trees : List InfoTree) (env? : Option Environment) (rootGoals? : Op
-         | .term lctx (some t) => do
-           let s ← ProofSnapshot.create ctx lctx env? [] rootGoals? [t]
-           pure ("\n".intercalate <| (← s.ppGoals).map fun s => s!"{s}", some s)
+-      fun ⟨ctx, g, pos, endPos⟩ => do
+-        let (goal, proofState) ← match g with
+-        | .tactic g => do
+-          let lctx ← ctx.runMetaM {} do
+-              match ctx.mctx.findDecl? g with
+-              | some decl => return decl.lctx
+-              | none => throwError "unknown metavariable '{g}'"
+-          let s ← ProofSnapshot.create ctx lctx env? [g] rootGoals?
+-          pure ("\n".intercalate <| (← s.ppGoals).map fun s => s!"{s}", some s)
+-        | .term lctx (some t) => do
+-          let s ← ProofSnapshot.create ctx lctx env? [] rootGoals? [t]
+-          pure ("\n".intercalate <| (← s.ppGoals).map fun s => s!"{s}", some s)
 -        | .term _ none => unreachable!
 -        let proofStateId ← proofState.mapM recordProofSnapshot
-+        | .term _ none =>
-+          pure ("sorry", none)
-+        let proofStateId ← if recordProofs then proofState.mapM recordProofSnapshot else pure none
-         return Sorry.of goal pos endPos proofStateId
- 
+-        return Sorry.of goal pos endPos proofStateId
++    (recordProofs : Bool := true) (cancelTk? : Option IO.CancelToken := none) : M m (List Sorry) := do
++  if trees.isEmpty || !(trees.any InfoTree.mayContainReplSorry) then
++    return []
++  renderSorries (trees.flatMap InfoTree.sorries) env? rootGoals?
++    (recordProofs := recordProofs) (cancelTk? := cancelTk?)
++
 +private def exprHasTargetSorry (e : Expr) (includeSynthetic : Bool) : Bool :=
 +  if includeSynthetic then e.hasSorry else e.hasNonSyntheticSorry
 +
@@ -1483,51 +1836,217 @@ index 1e68e45..a357509 100644
 +    let kb := key b
 +    ka.1 < kb.1 || (ka.1 == kb.1 && (ka.2.1 < kb.2.1 || (ka.2.1 == kb.2.1 && ka.2.2 < kb.2.2)))
 +
++private partial def truncateUtf8Go (s : String) (limit : Nat) (pos : String.Pos.Raw) : String :=
++  if pos.atEnd s then
++    (0 : String.Pos.Raw).extract s pos ++ "..."
++  else
++    let next := pos.next s
++    if next.byteIdx > limit then
++      (0 : String.Pos.Raw).extract s pos ++ "..."
++    else
++      truncateUtf8Go s limit next
++
++private def truncateUtf8Bytes (s : String) (maxBytes : Nat) : String :=
++  if s.utf8ByteSize <= maxBytes then
++    s
++  else if maxBytes <= 3 then
++    "..."
++  else
++    truncateUtf8Go s (maxBytes - 3) 0
++
++private def constantInfoKindStr : ConstantInfo → String
++  | .thmInfo _    => "thm"
++  | .defnInfo _   => "defn"
++  | .axiomInfo _  => "axiom"
++  | .opaqueInfo _ => "opaque"
++  | .inductInfo _ => "induct"
++  | .ctorInfo _   => "ctor"
++  | .recInfo _    => "rec"
++  | .quotInfo _   => "quot"
++
++private def isAuxDeclName (env : Environment) (n : Name) : Bool :=
++  let baseName := (Lean.privateToUserName? n).getD n
++  n.hasMacroScopes || baseName.isInternalDetail || Lean.isAuxRecursor env n || Lean.isNoConfusion env n
++
++private def pushExprConsts (e : Expr) (st : Std.HashSet Name × Array Name) :
++    Std.HashSet Name × Array Name :=
++  e.foldConsts st fun n (vis, stk) =>
++    if vis.contains n then (vis, stk) else (vis.insert n, stk.push n)
++
++private def pushNameConst (n : Name) (st : Std.HashSet Name × Array Name) :
++    Std.HashSet Name × Array Name :=
++  if st.1.contains n then st else (st.1.insert n, st.2.push n)
++
++/-- Collect all axioms transitively referenced by `root` in `env` via stack-safe worklist traversal. -/
++private def collectDeclAxioms (env : Environment) (root : Name) : List String := Id.run do
++  let mut st : Std.HashSet Name × Array Name := (({} : Std.HashSet Name).insert root, #[root])
++  let mut axioms : Array Name := #[]
++  while !st.2.isEmpty do
++    let c := st.2.back!
++    st := (st.1, st.2.pop)
++    match env.find? c with
++    | none => pure ()
++    | some ci =>
++      match ci with
++      | .axiomInfo v =>
++        axioms := axioms.push c
++        st := pushExprConsts v.type st
++      | .defnInfo v =>
++        st := pushExprConsts v.type st
++        st := pushExprConsts v.value st
++      | .thmInfo v =>
++        st := pushExprConsts v.type st
++        st := pushExprConsts v.value st
++      | .opaqueInfo v =>
++        st := pushExprConsts v.type st
++        st := pushExprConsts v.value st
++      | .ctorInfo v =>
++        st := pushExprConsts v.type st
++        st := pushNameConst v.induct st
++      | .inductInfo v =>
++        st := pushExprConsts v.type st
++        for a in v.all do
++          st := pushNameConst a st
++        for ct in v.ctors do
++          st := pushNameConst ct st
++      | .recInfo v =>
++        st := pushExprConsts v.type st
++        for a in v.all do
++          st := pushNameConst a st
++        for r in v.rules do
++          st := pushNameConst r.ctor st
++          st := pushExprConsts r.rhs st
++      | .quotInfo _ => pure ()
++  return (axioms.qsort Name.quickLt).toList.map Name.toString
++
++private def ppDeclType (cmdState : Command.State) (type : Expr)
++    (cancelTk? : Option IO.CancelToken := none) : IO String := do
++  let (opts, currNs, openDecls) :=
++    match cmdState.scopes with
++    | sc :: _ => (sc.opts, sc.currNamespace, sc.openDecls)
++    | [] => ({}, .anonymous, [])
++  try
++    let initHb ← IO.getNumHeartbeats
++    let ppMaxHb := (opts.get `maxHeartbeats 200000) * 1000
++    let coreCtx : Core.Context := {
++      fileName := "<input>"
++      fileMap := default
++      options := opts
++      maxHeartbeats := if ppMaxHb == 0 then 200000000 else ppMaxHb
++      initHeartbeats := initHb
++      currNamespace := currNs
++      openDecls := openDecls
++      cancelTk? := cancelTk?
++    }
++    let coreState : Core.State := { env := cmdState.env }
++    let ((fmt, _), _) ←
++      Lean.Core.CoreM.toIO
++        (Lean.Meta.MetaM.run (ctx := {}) (s := {}) (Meta.ppExpr type))
++        coreCtx coreState
++    return truncateUtf8Bytes (Format.pretty fmt).trimAscii.toString 4096
++  catch _ =>
++    return truncateUtf8Bytes (toString type).trimAscii.toString 4096
++
++/-- Collect structured kernel evidence for all constants added to `cmdState.env` relative to `baseEnv`. -/
++private def collectDeclEvidence (baseEnv : Environment) (cmdState : Command.State)
++    (cancelTk? : Option IO.CancelToken := none) : IO (List DeclEvidence) := do
++  let newEnv := cmdState.env
++  let mut raw : Array (Name × ConstantInfo × Option (Position × Position)) := #[]
++  for (n, ci) in newEnv.constants.map₂.toList do
++    if (baseEnv.constants.map₂.find? n).isNone && (baseEnv.find? n).isNone then
++      let range? := (Lean.declRangeExt.find? newEnv n).map fun r => (r.range.pos, r.range.endPos)
++      raw := raw.push (n, ci, range?)
++  let sortKey (e : Name × ConstantInfo × Option (Position × Position)) : Nat × Nat × Nat × String :=
++    match e.2.2 with
++    | some (p, _) => (0, p.line, p.column, e.1.toString)
++    | none => (1, 0, 0, e.1.toString)
++  let sorted := raw.qsort fun a b =>
++    let (a0, a1, a2, a3) := sortKey a
++    let (b0, b1, b2, b3) := sortKey b
++    a0 < b0 || (a0 == b0 && (a1 < b1 || (a1 == b1 && (a2 < b2 || (a2 == b2 && a3 < b3)))))
++  let mut out : Array DeclEvidence := Array.emptyWithCapacity sorted.size
++  for (n, ci, range?) in sorted do
++    if ← isTokenSet cancelTk? then
++      return []
++    let (hasSorryInType, hasSorryInValue) := constantInfoSorryParts ci true
++    let typePp ← ppDeclType cmdState ci.type (cancelTk? := cancelTk?)
++    let axioms := collectDeclAxioms newEnv n
++    let (pos?, endPos?) := match range? with
++      | some (sp, ep) => (some ⟨sp.line, sp.column⟩, some ⟨ep.line, ep.column⟩)
++      | none => (none, none)
++    out := out.push {
++      name := n.toString
++      kind := constantInfoKindStr ci
++      levelParams := ci.levelParams.map Name.toString
++      typePp
++      axioms
++      hasSorryInType
++      hasSorryInValue
++      isUnsafe := ci.isUnsafe
++      isPartial := ci.isPartial
++      isAux := isAuxDeclName newEnv n
++      pos := pos?
++      endPos := endPos?
++    }
++  return out.toList
+ 
  def ppTactic (ctx : ContextInfo) (stx : Syntax) : IO Format :=
    ctx.runMetaM {} try
-     Lean.PrettyPrinter.ppTactic ⟨stx⟩
+@@ -121,22 +366,38 @@ def ppTactic (ctx : ContextInfo) (stx : Syntax) : IO Format :=
    catch _ =>
      pure "<failed to pretty print>"
  
 -def tactics (trees : List InfoTree) (env? : Option Environment) : M m (List Tactic) :=
-+def tactics (trees : List InfoTree) (env? : Option Environment)
-+    (recordProofs : Bool := true) : M m (List Tactic) :=
-   trees.flatMap InfoTree.tactics |>.mapM
-     fun ⟨ctx, stx, rootGoals, goals, pos, endPos, ns⟩ => do
+-  trees.flatMap InfoTree.tactics |>.mapM
+-    fun ⟨ctx, stx, rootGoals, goals, pos, endPos, ns⟩ => do
 -      let proofState := some (← ProofSnapshot.create ctx none env? goals rootGoals)
 -      let goals := s!"{(← ctx.ppGoals goals)}".trimAscii.toString
-+      let goalsText := s!"{(← ctx.ppGoals goals)}".trimAscii.toString
-       let tactic := Format.pretty (← ppTactic ctx stx)
+-      let tactic := Format.pretty (← ppTactic ctx stx)
 -      let proofStateId ← proofState.mapM recordProofSnapshot
 -      return Tactic.of goals tactic pos endPos proofStateId ns
--
++def tactics (trees : List InfoTree) (env? : Option Environment)
++    (recordProofs : Bool := true) (cancelTk? : Option IO.CancelToken := none) : M m (List Tactic) := do
++  let items := trees.flatMap InfoTree.tactics
++  let mut out : Array Tactic := Array.emptyWithCapacity items.length
++  for (ctx, stx, rootGoals, goals, pos, endPos, ns) in items do
++    if ← isTokenSet cancelTk? then
++      return []
++    let goalsText := s!"{(← ctx.ppGoals goals)}".trimAscii.toString
++    let tactic := Format.pretty (← ppTactic ctx stx)
++    let proofStateId ← if recordProofs then do
++      let ps ← ProofSnapshot.create ctx none env? goals rootGoals
++      some <$> recordProofSnapshot ps
++    else
++      pure none
++    out := out.push (Tactic.of goalsText tactic pos endPos proofStateId ns)
++  return out.toList
+ 
 -def collectRootGoalsAsSorries (trees : List InfoTree) (env? : Option Environment) : M m (List Sorry) := do
-+      let proofStateId ← if recordProofs then do
-+        let ps ← ProofSnapshot.create ctx none env? goals rootGoals
-+        some <$> recordProofSnapshot ps
-+      else
-+        pure none
-+      return Tactic.of goalsText tactic pos endPos proofStateId ns
-+
-+def collectRootGoalsAsSorries (trees : List InfoTree) (env? : Option Environment)
-+    (recordProofs : Bool := true) : M m (List Sorry) := do
-   trees.flatMap InfoTree.rootGoals |>.mapM
-     fun ⟨ctx, goals, pos⟩ => do
+-  trees.flatMap InfoTree.rootGoals |>.mapM
+-    fun ⟨ctx, goals, pos⟩ => do
 -      let proofState := some (← ProofSnapshot.create ctx none env? goals goals)
 -      let goals := s!"{(← ctx.ppGoals goals)}".trimAscii.toString
 -      let proofStateId ← proofState.mapM recordProofSnapshot
 -      return Sorry.of goals pos pos proofStateId
-+      let goalsText := s!"{(← ctx.ppGoals goals)}".trimAscii.toString
-+      let proofStateId ← if recordProofs then do
-+        let ps ← ProofSnapshot.create ctx none env? goals goals
-+        some <$> recordProofSnapshot ps
-+      else
-+        pure none
-+      return Sorry.of goalsText pos pos proofStateId
++def collectRootGoalsAsSorries (trees : List InfoTree) (env? : Option Environment)
++    (recordProofs : Bool := true) (cancelTk? : Option IO.CancelToken := none) : M m (List Sorry) := do
++  let items := trees.flatMap InfoTree.rootGoals
++  let mut out : Array Sorry := Array.emptyWithCapacity items.length
++  for (ctx, goals, pos) in items do
++    if ← isTokenSet cancelTk? then
++      return []
++    let goalsText := s!"{(← ctx.ppGoals goals)}".trimAscii.toString
++    let proofStateId ← if recordProofs then do
++      let ps ← ProofSnapshot.create ctx none env? goals goals
++      some <$> recordProofSnapshot ps
++    else
++      pure none
++    out := out.push (Sorry.of goalsText pos pos proofStateId)
++  return out.toList
  
  
  private def collectFVarsAux : Expr → NameSet
-@@ -233,8 +293,8 @@ def getProofStatus (proofState : ProofSnapshot) : M m String := do
+@@ -233,8 +494,8 @@ def getProofStatus (proofState : ProofSnapshot) : M m String := do
  /-- Record a `ProofSnapshot` and generate a JSON response for it. -/
  def createProofStepReponse (proofState : ProofSnapshot) (old? : Option ProofSnapshot := none) :
      M m ProofStepResponse := do
@@ -1538,7 +2057,7 @@ index 1e68e45..a357509 100644
    let traces ← proofState.newTraces old?
    let trees := proofState.newInfoTrees old?
    let trees ← match old? with
-@@ -246,6 +306,13 @@ def createProofStepReponse (proofState : ProofSnapshot) (old? : Option ProofSnap
+@@ -246,6 +507,13 @@ def createProofStepReponse (proofState : ProofSnapshot) (old? : Option ProofSnap
    -- For debugging purposes, sometimes we print out the trees here:
    -- trees.forM fun t => do IO.println (← t.format)
    let sorries ← sorries trees none (some proofState.rootGoals)
@@ -1552,7 +2071,7 @@ index 1e68e45..a357509 100644
    let id ← recordProofSnapshot proofState
    return {
      proofState := id
-@@ -258,7 +325,7 @@ def createProofStepReponse (proofState : ProofSnapshot) (old? : Option ProofSnap
+@@ -258,7 +526,7 @@ def createProofStepReponse (proofState : ProofSnapshot) (old? : Option ProofSnap
  /-- Pickle a `CommandSnapshot`, generating a JSON response. -/
  def pickleCommandSnapshot (n : PickleEnvironment) : M m (CommandResponse ⊕ Error) := do
    match (← get).cmdStates[n.env]? with
@@ -1561,7 +2080,7 @@ index 1e68e45..a357509 100644
    | some env =>
      discard <| env.pickle n.pickleTo
      return .inl { env := n.env }
-@@ -273,7 +340,7 @@ def unpickleCommandSnapshot (n : UnpickleEnvironment) : M IO CommandResponse :=
+@@ -273,7 +541,7 @@ def unpickleCommandSnapshot (n : UnpickleEnvironment) : M IO CommandResponse :=
  -- This generates a new identifier, which perhaps is not what we want?
  def pickleProofSnapshot (n : PickleProofState) : M m (ProofStepResponse ⊕ Error) := do
    match (← get).proofStates[n.proofState]? with
@@ -1570,7 +2089,7 @@ index 1e68e45..a357509 100644
    | some proofState =>
      discard <| proofState.pickle n.pickleTo
      return .inl (← createProofStepReponse proofState)
-@@ -286,67 +353,189 @@ def unpickleProofSnapshot (n : UnpickleProofState) : M IO (ProofStepResponse ⊕
+@@ -286,67 +554,267 @@ def unpickleProofSnapshot (n : UnpickleProofState) : M IO (ProofStepResponse ⊕
      | some env => pure (some env, false)
      | none => pure (none, true)
    if notFound then
@@ -1579,31 +2098,25 @@ index 1e68e45..a357509 100644
    let (proofState, _) ← ProofSnapshot.unpickle n.unpickleProofStateFrom cmdSnapshot?
    Sum.inl <$> createProofStepReponse proofState
  
- /--
- Run a command, returning the id of the new environment, and any messages and sorries.
- -/
+-/--
+-Run a command, returning the id of the new environment, and any messages and sorries.
+--/
 -def runCommand (s : Command) : M IO (CommandResponse ⊕ Error) := do
-+def runCommand (s : Command) (defaultLeakEnv0 : Bool := false)
-+    (prefixCacheMax : Nat := 0) (prefixRssLimitMb : Nat := 1400)
-+    (allowCustomPrefixBase : Bool := false) : M IO (CommandResponse ⊕ Error) := do
-+  if s.env.isNone && s.ephemeral == some true then
-+    return .inr { message := "ephemeral mode requires an explicit base `env`.", rid := s.rid }
-   let (cmdSnapshot?, notFound) ← do match s.env with
-   | none => pure (none, false)
-   | some i => do match (← get).cmdStates[i]? with
-     | some env => pure (some env, false)
-     | none => pure (none, true)
-   if notFound then
+-  let (cmdSnapshot?, notFound) ← do match s.env with
+-  | none => pure (none, false)
+-  | some i => do match (← get).cmdStates[i]? with
+-    | some env => pure (some env, false)
+-    | none => pure (none, true)
+-  if notFound then
 -    return .inr ⟨"Unknown environment."⟩
-+    return .inr { message := "Unknown environment.", rid := s.rid }
-+  if let some ref := (← get).deferredDropRef? then
-+    ref.set none
-+  let prefixCacheRef? := (← get).prefixCacheRef?
-+  if let some prefRef := prefixCacheRef? then
-+    IO.drainPrefixGraveyard prefRef
-+  let isEphemeral := s.env.isSome && (s.ephemeral == some true || s.gc == some true)
-+  let isFirstBase := s.env.isNone && (← get).cmdStates.isEmpty
-+  let useLeakEnv := isFirstBase && (s.leakEnv.getD defaultLeakEnv0)
++private def runCommandArmed
++    (s : Command) (cmdSnapshot? : Option CommandSnapshot)
++    (isEphemeral useLeakEnv allowPrefixCache allowCustomPrefixBase : Bool)
++    (prefixCacheRef? : Option IO.PrefixCacheRef)
++    (prefixEnvId? : Option Nat) (prefixCacheMax prefixRssLimitMb : Nat)
++    (prefixInfotreeMode : String)
++    (activeCancelRef? : Option ActiveCancelRef)
++    (cancelTk? : Option IO.CancelToken) : M IO (CommandResponse ⊕ Error) := do
    let initialCmdState? := cmdSnapshot?.map fun c => c.cmdState
 -  let (initialCmdState, cmdState, messages, trees) ← try
 -    IO.processInput s.cmd initialCmdState?
@@ -1613,43 +2126,31 @@ index 1e68e45..a357509 100644
 -  -- For debugging purposes, sometimes we print out the trees here:
 -  -- trees.forM fun t => do IO.println (← t.format)
 -  let sorries ← sorries trees initialCmdState.env none
-+  let allowPrefixCache :=
-+    isEphemeral &&
-+    prefixCacheMax != 0 &&
-+    s.prefixCache.getD true &&
-+    (s.infotree.isNone || s.infotree == some "failure_goals") &&
-+    s.allTactics != some true &&
-+    s.rootGoals != some true
-+  let prefixEnvId? := if allowPrefixCache then s.env else none
-+  let prefixInfotreeMode := s.infotree.getD "none"
-+  let allowCustomPrefix := allowCustomPrefixBase || (s.prefixCache == some true)
-+  let activeCancelRef? := (← get).activeCancelRef?
-+  let savedTraceOpts? ← if isEphemeral then some <$> Lean.inheritedTraceOptions.get else pure none
-+  let cancelTk? ← activeCancelRef?.mapM fun ref => do
-+    let tk ← IO.CancelToken.new
-+    ref.set (.running s.rid tk)
-+    return tk
+-  let sorries ← match s.rootGoals with
+-  | some true => pure (sorries ++ (← collectRootGoalsAsSorries trees initialCmdState.env))
+-  | _ => pure sorries
+-  let tactics ← match s.allTactics with
+-  | some true => tactics trees initialCmdState.env
+-  | _ => pure []
+-  let cmdSnapshot :=
+-  { cmdState
+-    cmdContext := (cmdSnapshot?.map fun c => c.cmdContext).getD
+-      { fileName := "",
+-        fileMap := default,
+-        snap? := none,
+-        cancelTk? := none } }
+-  let env ← recordCommandSnapshot cmdSnapshot
 +  let hb0 ← IO.getNumHeartbeats
-+  let (result, wasCancelled) ← try
-+    let res ← (IO.processInput s.cmd initialCmdState? (leakEnv := useLeakEnv) (cancelTk? := cancelTk?)
-+      (prefixCacheRef? := if allowPrefixCache then prefixCacheRef? else none)
-+      (prefixBaseEnvId? := prefixEnvId?)
-+      (prefixCacheMax := if allowPrefixCache then prefixCacheMax else 0)
-+      (prefixRssLimitMb := prefixRssLimitMb)
-+      (prefixInfotreeMode := prefixInfotreeMode)
-+      (allowCustomPrefixBase := allowCustomPrefix)).toBaseIO
-+    let cancelled ← match activeCancelRef? with
-+      | some ref => ref.modifyGet fun
-+        | .cancelled => (true, .idle)
-+        | _ => (false, .idle)
-+      | none => pure false
-+    pure (res, cancelled)
-+  finally
-+    activeCancelRef?.forM (·.set .idle)
-+    if let some savedTraceOpts := savedTraceOpts? then
-+      Lean.inheritedTraceOptions.set savedTraceOpts
-+  let (initialCmdState, cmdState, rawMessages, trees) ← match result with
-+    | .ok (.error isDirty) =>
++  let result ← (IO.processInput s.cmd initialCmdState? (leakEnv := useLeakEnv) (cancelTk? := cancelTk?)
++    (prefixCacheRef? := if allowPrefixCache then prefixCacheRef? else none)
++    (prefixBaseEnvId? := prefixEnvId?)
++    (prefixCacheMax := if allowPrefixCache then prefixCacheMax else 0)
++    (prefixRssLimitMb := prefixRssLimitMb)
++    (prefixInfotreeMode := prefixInfotreeMode)
++    (allowCustomPrefixBase := allowCustomPrefixBase)
++    (maxHeartbeats? := s.maxHeartbeats)).toBaseIO
++  let (initialCmdState, cmdState, rawMessages, trees, prefixReusedCmds?, sawTainted) ← match result with
++    | .ok (.error (isDirty, sawTainted)) =>
 +      if let some prefRef := prefixCacheRef? then
 +        IO.clearPrefixCache prefRef
 +      return .inr {
@@ -1657,35 +2158,64 @@ index 1e68e45..a357509 100644
 +        rid := s.rid
 +        cancelled := some true
 +        dirty := if isDirty then some true else none
++        tainted := if sawTainted then some true else none
 +      }
-+    | .ok (.ok res) =>
-+      if wasCancelled then
-+        if let some prefRef := prefixCacheRef? then
-+          IO.clearPrefixCache prefRef
-+        return .inr { message := "Command cancelled", rid := s.rid, cancelled := some true }
-+      pure res
 +    | .error ex =>
 +      if let some prefRef := prefixCacheRef? then
 +        IO.clearPrefixCache prefRef
-+      if wasCancelled then
-+        return .inr { message := "Command cancelled", rid := s.rid, cancelled := some true }
++      if ← checkCancelled cancelTk? activeCancelRef? then
++        return .inr {
++          message := "Command cancelled"
++          rid := s.rid
++          cancelled := some true
++          dirty := some true
++        }
 +      return .inr { message := ex.toString, rid := s.rid }
++    | .ok (.ok res) => pure res
++  let postDirty :=
++    !cmdState.snapshotTasks.isEmpty ||
++    !cmdState.infoState.lazyAssignment.isEmpty ||
++    !cmdState.scopes.all (fun sc => !Lean.Elab.async.get sc.opts)
++  let mkCancelResp : IO (CommandResponse ⊕ Error) := do
++    if let some prefRef := prefixCacheRef? then
++      IO.clearPrefixCache prefRef
++    return .inr {
++      message := "Command cancelled"
++      rid := s.rid
++      cancelled := some true
++      dirty := if postDirty then some true else none
++      tainted := if sawTainted then some true else none
++    }
++  if ← checkCancelled cancelTk? activeCancelRef? then
++    return (← mkCancelResp)
 +  let hb1 ← IO.getNumHeartbeats
 +  let heartbeats := some (hb1 - hb0)
-+  let messages ← rawMessages.mapM fun m => Message.of m
++  let mut messagesArr : Array Message := Array.emptyWithCapacity rawMessages.length
++  for m in rawMessages do
++    if ← checkCancelled cancelTk? activeCancelRef? then
++      return (← mkCancelResp)
++    messagesArr := messagesArr.push (← Message.of m)
++  let messages := messagesArr.toList
 +  let recordProofs := !isEphemeral
 +  let failureGoals := s.infotree == some "failure_goals"
 +  let hasError := rawMessages.any (·.severity == .error)
-+  let syntaxPositions : Array Position :=
-+    if trees.any InfoTree.mayContainReplSorry then
-+      (trees.flatMap InfoTree.sorries).toArray.map fun ⟨_, _, pos, _⟩ => pos
++  let rawSorries : List (ContextInfo × InfoTree.SorryType × Position × Position) :=
++    if trees.isEmpty || !(trees.any InfoTree.mayContainReplSorry) then
++      []
 +    else
-+      #[]
-+  let sorries ← sorries trees initialCmdState.env none (recordProofs := recordProofs)
-   let sorries ← match s.rootGoals with
--  | some true => pure (sorries ++ (← collectRootGoalsAsSorries trees initialCmdState.env))
-+  | some true => pure (sorries ++ (← collectRootGoalsAsSorries trees initialCmdState.env (recordProofs := recordProofs)))
-   | _ => pure sorries
++      trees.flatMap InfoTree.sorries
++  let syntaxPositions : Array Position :=
++    rawSorries.toArray.map fun (_, _, pos, _) => pos
++  let mut sorryList ← renderSorries rawSorries initialCmdState.env none
++    (recordProofs := recordProofs) (cancelTk? := cancelTk?)
++  if ← checkCancelled cancelTk? activeCancelRef? then
++    return (← mkCancelResp)
++  if s.rootGoals == some true then
++    let rg ← collectRootGoalsAsSorries trees initialCmdState.env
++      (recordProofs := recordProofs) (cancelTk? := cancelTk?)
++    if ← checkCancelled cancelTk? activeCancelRef? then
++      return (← mkCancelResp)
++    sorryList := sorryList ++ rg
 +  let envSorryDecls := envDeltaSorryDecls initialCmdState.env cmdState.env (!hasError)
 +  let mut extraSorries : Array Sorry := #[]
 +  for (declName, typeHas, range?) in envSorryDecls do
@@ -1704,19 +2234,48 @@ index 1e68e45..a357509 100644
 +      extraSorries := extraSorries.push (Sorry.of label pos endPos none)
 +  for (pos, endPos) in InfoTree.findSorryAxInExampleTrees trees (!hasError) do
 +    extraSorries := extraSorries.push (Sorry.of "example uses 'sorryAx'" pos endPos none)
-+  let sorries := sorries ++ extraSorries.toList
-   let tactics ← match s.allTactics with
--  | some true => tactics trees initialCmdState.env
-+  | some true => tactics trees initialCmdState.env (recordProofs := recordProofs)
-   | _ => pure []
--  let cmdSnapshot :=
--  { cmdState
--    cmdContext := (cmdSnapshot?.map fun c => c.cmdContext).getD
--      { fileName := "",
--        fileMap := default,
--        snap? := none,
--        cancelTk? := none } }
--  let env ← recordCommandSnapshot cmdSnapshot
++  let sorries := sorryList ++ extraSorries.toList
++  let mut tacticList : List Tactic := []
++  if s.allTactics == some true then
++    let ts ← tactics trees initialCmdState.env
++      (recordProofs := recordProofs) (cancelTk? := cancelTk?)
++    if ← checkCancelled cancelTk? activeCancelRef? then
++      return (← mkCancelResp)
++    tacticList := ts
+   let jsonTrees := match s.infotree with
+   | some "full" => trees
+   | some "tactics" => trees.flatMap InfoTree.retainTacticInfo
+   | some "original" => trees.flatMap InfoTree.retainTacticInfo |>.flatMap InfoTree.retainOriginal
+   | some "substantive" => trees.flatMap InfoTree.retainTacticInfo |>.flatMap InfoTree.retainSubstantive
+   | _ => []
+-  let infotree ← if jsonTrees.isEmpty then
+-    pure none
+-  else
+-    pure <| some <| Json.arr (← jsonTrees.toArray.mapM fun t => t.toJson none)
++  let mut infotree : Option Json := none
++  if failureGoals then
++    if hasError then
++      let fg ← InfoTree.failureGoals trees rawMessages (cancelTk? := cancelTk?)
++      if ← checkCancelled cancelTk? activeCancelRef? then
++        return (← mkCancelResp)
++      infotree := some fg
++    else
++      infotree := some (Json.arr #[])
++  else if !jsonTrees.isEmpty then
++    let mut treeJsons : Array Json := Array.emptyWithCapacity jsonTrees.length
++    for t in jsonTrees do
++      if ← checkCancelled cancelTk? activeCancelRef? then
++        return (← mkCancelResp)
++      treeJsons := treeJsons.push (← t.toJson none)
++    infotree := some (Json.arr treeJsons)
++  let mut declarations : Option (List DeclEvidence) := none
++  if s.includeDecls == some true then
++    let ds ← collectDeclEvidence initialCmdState.env cmdState (cancelTk? := cancelTk?)
++    if ← checkCancelled cancelTk? activeCancelRef? then
++      return (← mkCancelResp)
++    declarations := some ds
++  if ← checkCancelled cancelTk? activeCancelRef? then
++    return (← mkCancelResp)
 +  let env ← match s.env with
 +  | some baseEnv =>
 +    if isEphemeral then
@@ -1741,22 +2300,6 @@ index 1e68e45..a357509 100644
 +            snap? := none,
 +            cancelTk? := none } }
 +    recordCommandSnapshot cmdSnapshot
-   let jsonTrees := match s.infotree with
-   | some "full" => trees
-   | some "tactics" => trees.flatMap InfoTree.retainTacticInfo
-   | some "original" => trees.flatMap InfoTree.retainTacticInfo |>.flatMap InfoTree.retainOriginal
-   | some "substantive" => trees.flatMap InfoTree.retainTacticInfo |>.flatMap InfoTree.retainSubstantive
-   | _ => []
--  let infotree ← if jsonTrees.isEmpty then
-+  let infotree ← if failureGoals then
-+    if hasError then
-+      pure (some (← InfoTree.failureGoals trees rawMessages))
-+    else
-+      pure (some (Json.arr #[]))
-+  else if jsonTrees.isEmpty then
-     pure none
-   else
-     pure <| some <| Json.arr (← jsonTrees.toArray.mapM fun t => t.toJson none)
 +  -- Stash transient state in local ST ref so RC teardown runs after `printFlush` on the ST fast path
 +  if let some ref := (← get).deferredDropRef? then
 +    ref.set (some (cmdState, rawMessages, trees))
@@ -1766,10 +2309,80 @@ index 1e68e45..a357509 100644
        sorries,
 -      tactics
 -      infotree }
-+      tactics,
++      tactics := tacticList,
 +      infotree,
 +      rid := s.rid,
-+      heartbeats }
++      heartbeats,
++      prefixReusedCmds := prefixReusedCmds?,
++      declarations,
++      tainted := if sawTainted then some true else none }
++
++/--
++Run a command, returning the id of the new environment, and any messages and sorries.
++-/
++def runCommand (s : Command) (defaultLeakEnv0 : Bool := false)
++    (prefixCacheMax : Nat := 0) (prefixRssLimitMb : Nat := 1400)
++    (allowCustomPrefixBase : Bool := false) : M IO (CommandResponse ⊕ Error) := do
++  if s.env.isNone && s.ephemeral == some true then
++    return .inr { message := "ephemeral mode requires an explicit base `env`.", rid := s.rid }
++  let (cmdSnapshot?, notFound) ← do match s.env with
++  | none => pure (none, false)
++  | some i => do match (← get).cmdStates[i]? with
++    | some env => pure (some env, false)
++    | none => pure (none, true)
++  if notFound then
++    return .inr { message := "Unknown environment.", rid := s.rid }
++  if let some ref := (← get).deferredDropRef? then
++    ref.set none
++  let prefixCacheRef? := (← get).prefixCacheRef?
++  if let some prefRef := prefixCacheRef? then
++    IO.drainPrefixGraveyard prefRef
++  let isEphemeral := s.env.isSome && (s.ephemeral == some true || s.gc == some true)
++  let isFirstBase := s.env.isNone && (← get).cmdStates.isEmpty
++  let useLeakEnv := isFirstBase && (s.leakEnv.getD defaultLeakEnv0)
++  let allowPrefixCache :=
++    isEphemeral &&
++    prefixCacheMax != 0 &&
++    s.prefixCache.getD true &&
++    (s.infotree.isNone || s.infotree == some "failure_goals") &&
++    s.allTactics != some true &&
++    s.rootGoals != some true
++  let prefixEnvId? := if allowPrefixCache then s.env else none
++  let prefixInfotreeMode := s.infotree.getD "none"
++  let activeCancelRef? := (← get).activeCancelRef?
++  let mut cancelTk? : Option IO.CancelToken := none
++  let mut preCancelled : Bool := false
++  if let some ref := activeCancelRef? then
++    let tk ← IO.CancelToken.new
++    let (tk?, wasPre) : Option IO.CancelToken × Bool ← ref.modifyGet fun
++      | .idle pending =>
++        match s.rid with
++        | some rid =>
++          if pending.contains rid then
++            ((none, true), .idle (pending.filter (· != rid)))
++          else
++            ((some tk, false), .running s.rid tk)
++        | none =>
++          ((some tk, false), .running none tk)
++      | _ =>
++        ((some tk, false), .running s.rid tk)
++    cancelTk? := tk?
++    preCancelled := wasPre
++  if preCancelled then
++    return .inr { message := "Command cancelled", rid := s.rid, cancelled := some true }
++  let savedTraceOpts? ← if isEphemeral then some <$> Lean.inheritedTraceOptions.get else pure none
++  try
++    runCommandArmed s cmdSnapshot? isEphemeral useLeakEnv allowPrefixCache allowCustomPrefixBase
++      prefixCacheRef? prefixEnvId? prefixCacheMax prefixRssLimitMb prefixInfotreeMode
++      activeCancelRef? cancelTk?
++  finally
++    if let some ref := activeCancelRef? then
++      ref.modify fun
++        | .idle pending => .idle pending
++        | .running _ _ => .idle #[]
++        | .cancelled => .idle #[]
++    if let some savedTraceOpts := savedTraceOpts? then
++      Lean.inheritedTraceOptions.set savedTraceOpts
  
 -def processFile (s : File) : M IO (CommandResponse ⊕ Error) := do
 +def processFile (s : File) (defaultLeakEnv0 : Bool := false)
@@ -1787,7 +2400,7 @@ index 1e68e45..a357509 100644
  
  /--
  Run a single tactic, returning the id of the new proof statement, and the new goals.
-@@ -354,19 +543,19 @@ Run a single tactic, returning the id of the new proof statement, and the new go
+@@ -354,19 +822,19 @@ Run a single tactic, returning the id of the new proof statement, and the new go
  -- TODO detect sorries?
  def runProofStep (s : ProofStep) : M IO (ProofStepResponse ⊕ Error) := do
    match (← get).proofStates[s.proofState]? with
@@ -1810,7 +2423,7 @@ index 1e68e45..a357509 100644
  partial def getLines : IO String := do
    let line ← (← IO.getStdin).getLine
    if line.trimAscii.isEmpty then
-@@ -374,6 +563,16 @@ partial def getLines : IO String := do
+@@ -374,6 +842,16 @@ partial def getLines : IO String := do
    else
      return line.trimAsciiEnd.toString ++ (← getLines)
  
@@ -1827,11 +2440,12 @@ index 1e68e45..a357509 100644
  instance [ToJson α] [ToJson β] : ToJson (α ⊕ β) where
    toJson x := match x with
    | .inl a => toJson a
-@@ -388,29 +587,50 @@ inductive Input
+@@ -388,29 +866,50 @@ inductive Input
  | unpickleEnvironment : REPL.UnpickleEnvironment → Input
  | pickleProofSnapshot : REPL.PickleProofState → Input
  | unpickleProofSnapshot : REPL.UnpickleProofState → Input
--
++| stats : REPL.StatsRequest → Input
+ 
 -/-- Parse a user input string to an input command. -/
 -def parse (query : String) : IO Input := do
 -  let json := Json.parse query
@@ -1854,8 +2468,6 @@ index 1e68e45..a357509 100644
 -    | .ok (r : REPL.File) => return .file r
 -    | .error e => throw <| IO.userError <| toString <| toJson <|
 -        (⟨"Could not parse as a valid JSON command:\n" ++ e⟩ : Error)
-+| stats : REPL.StatsRequest → Input
-+
 +private def hasJsonKey (j : Json) (k : String) : Bool :=
 +  match j.getObjVal? k with
 +  | .ok _ => true
@@ -1901,9 +2513,34 @@ index 1e68e45..a357509 100644
  
  /-- Avoid buffering the output. -/
  def printFlush [ToString α] (s : α) : IO Unit := do
-@@ -419,25 +639,186 @@ def printFlush [ToString α] (s : α) : IO Unit := do
+@@ -418,26 +917,228 @@ def printFlush [ToString α] (s : α) : IO Unit := do
+   out.putStr (toString s)
    out.flush -- Flush the output
  
++/-- Write and flush a protocol frame to an explicit output stream. -/
++def printFlushStream [ToString α] (out : IO.FS.Stream) (s : α) : IO Unit := do
++  out.putStr (toString s)
++  out.flush
++
++/-- Open optional `LEAN_REPL_RESULT_FD` for isolated protocol JSON output, defaulting to stdout. -/
++private def openResultStream (resultFd? : Option String) : IO IO.FS.Stream := do
++  match resultFd? with
++  | none => IO.getStdout
++  | some rawFd =>
++    let fdStr := rawFd.trimAscii.toString
++    if fdStr.isEmpty then
++      IO.getStdout
++    else
++      let some n := fdStr.toNat?
++        | throw (IO.userError s!"invalid result fd: {fdStr}")
++      if n == 0 then
++        throw (IO.userError "stdin (fd 0) cannot be used as result fd")
++      if n == 1 then
++        IO.getStdout
++      else
++        let h ← IO.FS.Handle.mk s!"/proc/self/fd/{n}" .write <|> IO.FS.Handle.mk s!"/dev/fd/{n}" .write
++        return IO.FS.Stream.ofHandle h
++
  /-- Read-eval-print loop for Lean. -/
 -unsafe def repl : IO Unit :=
 -  StateT.run' loop {}
@@ -1912,14 +2549,15 @@ index 1e68e45..a357509 100644
 +    (deferredDropRef? : Option DeferredDropRef := none)
 +    (prefixCacheRef? : Option IO.PrefixCacheRef := none)
 +    (prefixCacheMax : Nat := 8) (prefixRssLimitMb : Nat := 1400)
-+    (allowCustomPrefixBase : Bool := false) : IO Unit :=
++    (allowCustomPrefixBase : Bool := false)
++    (outStream? : Option IO.FS.Stream := none) : IO Unit :=
 +  StateT.run' loop { activeCancelRef?, deferredDropRef?, prefixCacheRef? }
  where loop : M IO Unit := do
 -  let query ← getLines
 +  let query ← if ndjson then getLineNdjson else getLines
    if query = "" then
      return ()
-   if query.startsWith "#" || query.startsWith "--" then loop else
+-  if query.startsWith "#" || query.startsWith "--" then loop else
 -  IO.println <| toString <| ← match ← parse query with
 -  | .command r => pure <| toJson (← runCommand r)
 -  | .file r => pure <| toJson (← processFile r)
@@ -1929,6 +2567,7 @@ index 1e68e45..a357509 100644
 -  | .pickleProofSnapshot r => pure <| toJson (← pickleProofSnapshot r)
 -  | .unpickleProofSnapshot r => pure <| toJson (← unpickleProofSnapshot r)
 -  printFlush "\n" -- easier to parse the output if there are blank lines
++  if !ndjson && (query.startsWith "#" || query.startsWith "--") then loop else
 +  let outJson : Json ← match Json.parse query with
 +  | .error e => pure <| toJson ({ message := "Could not parse JSON:\n" ++ e } : Error)
 +  | .ok j =>
@@ -1964,10 +2603,12 @@ index 1e68e45..a357509 100644
 +        if let some prefRef := prefixCacheRef? then
 +          IO.clearPrefixCache prefRef
 +        pure <| toJson ({ message := ex.toString, rid := reqRid? } : Error)
-+  if ndjson then
-+    printFlush (Json.compress outJson ++ "\n")
-+  else
-+    printFlush (toString outJson ++ "\n\n")
++  let frame :=
++    if ndjson then Json.compress outJson ++ "\n"
++    else toString outJson ++ "\n\n"
++  match outStream? with
++  | some out => printFlushStream out frame
++  | none => printFlush frame
 +  if let some ref := deferredDropRef? then
 +    ref.set none
 +  if let some prefRef := prefixCacheRef? then
@@ -1979,7 +2620,7 @@ index 1e68e45..a357509 100644
 +    let some n := fd.toNat? | throw (IO.userError "expected a file descriptor")
 +    if n == 0 then throw (IO.userError "stdin is reserved for commands")
 +    let h ← IO.FS.Handle.mk s!"/dev/fd/{n}" .read <|> IO.FS.Handle.mk s!"/proc/self/fd/{n}" .read
-+    let activeCancelRef : ActiveCancelRef ← IO.mkRef .idle
++    let activeCancelRef : ActiveCancelRef ← IO.mkRef (.idle #[])
 +    discard <| IO.asTask (prio := .dedicated) do
 +      try
 +        repeat
@@ -1996,9 +2637,10 @@ index 1e68e45..a357509 100644
 +            | .error _ => none
 +          if let some tag := tag? then
 +            let tk? ← activeCancelRef.modifyGet fun
++              | .idle pending => (none, .idle (CancelSlot.pushPending pending tag))
 +              | .running rid? tk =>
 +                if rid? == some tag then (some tk, .cancelled) else (none, .running rid? tk)
-+              | other => (none, other)
++              | .cancelled => (none, .cancelled)
 +            if let some tk := tk? then tk.set
 +      catch ex => IO.eprintln s!"warning: cancel fd {fd}: {ex}"
 +    return some activeCancelRef
@@ -2014,6 +2656,7 @@ index 1e68e45..a357509 100644
 +  let mut flags := #[]
 +  let mut libs := ((← IO.getEnv "LEAN_SERVER_PRECOMPILED_SO").getD "").splitOn ":" |>.toArray
 +  let mut fd? ← IO.getEnv "LEAN_REPL_CANCEL_FD"
++  let mut resultFd? ← IO.getEnv "LEAN_REPL_RESULT_FD"
 +  let profile := ((← IO.getEnv "LEAN_SERVER_PROFILE").getD "").trimAscii.toString.toLower
 +  let isRepro := profile == "repro" || profile == "reproducible" || profile == "physical" || profile == "strict"
 +  let mut prefixCacheMax : Nat :=
@@ -2027,13 +2670,15 @@ index 1e68e45..a357509 100644
 +  let mut rest := args
 +  while let flag :: tail := rest do
 +    rest := tail
-+    if flag == "--cancel-fd" || flag == "--load-dynlib" || flag == "--prefix-cache-docs" || flag == "--prefix-cache-rss-mb" then
++    if flag == "--cancel-fd" || flag == "--result-fd" || flag == "--load-dynlib" || flag == "--prefix-cache-docs" || flag == "--prefix-cache-rss-mb" then
 +      let value :: more := tail |
 +        IO.eprintln s!"warning: missing argument for {flag}"
 +        break
 +      rest := more
 +      if flag == "--cancel-fd" then
 +        fd? := some value
++      else if flag == "--result-fd" then
++        resultFd? := some value
 +      else if flag == "--prefix-cache-docs" then
 +        prefixCacheMax := value.trimAscii.toString.toNat?.getD prefixCacheMax
 +      else if flag == "--prefix-cache-rss-mb" then
@@ -2081,6 +2726,13 @@ index 1e68e45..a357509 100644
 +      ("st_local_refs", true),
 +      ("prefix_cache", prefixCacheMax != 0),
 +      ("prefix_cache_sync", prefixCacheMax != 0),
++      ("declarations", true),
++      ("maxHeartbeats", true),
++      ("max_heartbeats", true),
++      ("resultFd", true),
++      ("result_fd", true),
++      ("patchId", toJson "repl-fastpath-v3"),
++      ("patch_id", toJson "repl-fastpath-v3"),
 +      ("lean_githash", toJson Lean.githash),
 +      ("loaded_dynlibs", toJson loadedDynlibs),
 +      ("failed_dynlibs", toJson failedDynlibs)
@@ -2093,12 +2745,15 @@ index 1e68e45..a357509 100644
 +      s == "1" || s == "true" || s == "yes" || s == "on"
 +    | none => false
 +  let allowCustomPrefixBase := envAllowCustomPrefix || flags.contains "--prefix-cache-allow-custom"
++  let outStream ← openResultStream resultFd?
 +  IO.ensureSearchPathInitialized
 +  let activeCancelRef? ← fd?.bindM watchCancelFd
 +  let deferredDropRef : DeferredDropRef ← IO.mkRef none
 +  let prefixCacheRef : IO.PrefixCacheRef ← IO.mkPrefixCacheRef
 +  repl (flags.contains "--ndjson") (flags.contains "--leak-env") activeCancelRef?
-+    (some deferredDropRef) (some prefixCacheRef) prefixCacheMax prefixRssLimitMb allowCustomPrefixBase
++    (some deferredDropRef) (some prefixCacheRef) prefixCacheMax prefixRssLimitMb
++    allowCustomPrefixBase (some outStream)
++  outStream.flush
 +  if activeCancelRef?.isSome then
 +    (← IO.getStdout).flush
 +    (← IO.getStderr).flush

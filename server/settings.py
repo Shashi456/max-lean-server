@@ -87,10 +87,32 @@ def is_valid_env_id(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
 
-class LeanError(Exception): pass
-class ReplError(Exception): pass
-class NoAvailableReplError(Exception): pass
-class StaleWorkerFrameError(ReplError): pass
+class LeanError(Exception):
+    pass
+
+
+class ReplError(Exception):
+    pass
+
+
+class NoAvailableReplError(Exception):
+    pass
+
+
+class QueueTimeoutError(NoAvailableReplError):
+    pass
+
+
+class ServerDrainingError(NoAvailableReplError):
+    pass
+
+
+class LeanExecTimeoutError(TimeoutError):
+    pass
+
+
+class StaleWorkerFrameError(ReplError):
+    pass
 
 
 class Environment(str, Enum):
@@ -156,10 +178,36 @@ def wrap_raw_json_fragment(raw_bytes: bytes) -> Any:
     return _orjson.Fragment(raw_bytes) if (HAS_ORJSON_FRAGMENT and _orjson is not None) else loads_bytes(raw_bytes)
 
 
+_STRICT_REPL_KEYS = frozenset({"rid", "env", "cancelled", "dirty", "message", "declarations", "tainted"})
+_STRICT_KEY_NEEDLES = (b'"rid"', b'"env"', b'"cancelled"', b'"dirty"', b'"message"', b'"declarations"', b'"tainted"')
+
+
+def _strict_repl_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out and k in _STRICT_REPL_KEYS:
+            raise ValueError(f"Duplicate protocol JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def loads_bytes_strict_repl(data: bytes | bytearray | memoryview | str) -> Any:
+    if isinstance(data, memoryview):
+        raw_bytes = data.tobytes()
+    elif isinstance(data, str):
+        raw_bytes = data.encode("utf-8")
+    else:
+        raw_bytes = bytes(data)
+    if b"\\u" in raw_bytes or any(raw_bytes.count(tok) > 1 for tok in _STRICT_KEY_NEEDLES):
+        return json.loads(raw_bytes.decode("utf-8"), object_pairs_hook=_strict_repl_pairs_hook)
+    return loads_bytes(raw_bytes)
+
+
 def splice_json_object_field(raw_bytes: bytes, key: str, value: Any) -> Any:
     trimmed = raw_bytes.strip()
-    if len(trimmed) >= 2 and trimmed[0] == 0x7B and trimmed[-1] == 0x7D:
-        inner, field_b = trimmed[1:-1].strip(), dumps_bytes(key) + b":" + dumps_bytes(value)
+    key_prefix = dumps_bytes(key) + b":"
+    if len(trimmed) >= 2 and trimmed[0] == 0x7B and trimmed[-1] == 0x7D and key_prefix not in trimmed:
+        inner, field_b = trimmed[1:-1].strip(), key_prefix + dumps_bytes(value)
         return wrap_raw_json_fragment((b"{" + inner + b"," + field_b + b"}") if inner else (b"{" + field_b + b"}"))
     try:
         return {**parsed, key: value} if isinstance(parsed := loads_bytes(raw_bytes), dict) else parsed

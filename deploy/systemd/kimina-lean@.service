@@ -7,7 +7,7 @@ Wants=network.target
 Type=simple
 User=leanpool
 Group=leanpool
-WorkingDirectory=/opt/max-lean-server
+WorkingDirectory=/opt/max-lean-server/%i
 Slice=kimina-lean.slice
 
 LimitNOFILE=65536
@@ -17,7 +17,7 @@ OOMScoreAdjust=-500
 NoNewPrivileges=yes
 IPAddressDeny=any
 IPAddressAllow=localhost
-ReadOnlyPaths=-/home/leanpool/.elan -/opt/max-lean-server/mathlib4/.lake/build -/opt/max-lean-server/mathlib4/.lake/packages -/opt/max-lean-server/repl
+ReadOnlyPaths=-/home/leanpool/.elan -/opt/max-lean-server/%i/mathlib4/.lake/build -/opt/max-lean-server/%i/mathlib4/.lake/packages -/opt/max-lean-server/%i/repl -/opt/max-lean-server/%i/native_tactics
 InaccessiblePaths=-/home/leanpool/.ssh -/home/leanpool/.config/gcloud
 
 Environment="HOME=/home/leanpool"
@@ -25,14 +25,14 @@ Environment="PATH=/home/leanpool/.elan/bin:/usr/local/sbin:/usr/local/bin:/usr/s
 Environment="PYTHONUNBUFFERED=1"
 Environment="LEAN_SERVER_HOST=127.0.0.1"
 Environment="LEAN_NUM_THREADS=1"
-EnvironmentFile=-/opt/max-lean-server/.env
+Environment="LEAN_SERVER_DRAIN_TIMEOUT_S=90"
 EnvironmentFile=/etc/kimina-lean/%i.env
 
-ExecStart=/opt/max-lean-server/.venv/bin/python -m server
-KillMode=mixed
+ExecStart=/opt/max-lean-server/%i/.venv/bin/python -m server
+KillMode=control-group
 KillSignal=SIGTERM
-TimeoutStopSec=15
-Restart=on-failure
+TimeoutStopSec=120
+Restart=always
 RestartSec=2
 
 StandardOutput=journal

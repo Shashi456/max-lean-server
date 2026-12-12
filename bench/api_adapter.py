@@ -142,6 +142,23 @@ class _ThreadLocalConnPool:
         return 0, {}, None, (time.perf_counter() - t0) * 1000.0, last_err
 
 
+_NON_ERROR_SEVERITIES = frozenset({"info", "information", "warning", "trace"})
+_SORRY_WARN_SNIPPETS = (
+    "declaration uses 'sorry'",
+    "declaration uses `sorry`",
+    "using '#exit' to interrupt Lean",
+    "using 'exit' to interrupt Lean",
+)
+_SERVER_OUTCOME_KINDS = frozenset({
+    "queue_timeout",
+    "overloaded",
+    "worker_crash",
+    "protocol_error",
+    "shutting_down",
+    "cancelled",
+})
+
+
 def classify_response_item(
     item: Optional[Dict[str, Any]], http_status: int, http_error: Optional[str] = None
 ) -> Tuple[str, bool, List[str], Optional[float], Optional[str]]:
@@ -156,55 +173,77 @@ def classify_response_item(
     if not isinstance(item, dict):
         return OUTCOME_SERVER_ERROR, False, [], None, f"Missing or non-dict result item: {item!r}"
 
-    srv_ms = next((float(item[k]) * 1000.0 for k in ("time", "elapsed_s", "duration_s") if isinstance(item.get(k), (int, float))), None)
-    if srv_ms is None and isinstance(item.get("time_ms"), (int, float)):
+    srv_ms = next((float(item[k]) * 1000.0 for k in ("time", "elapsed_s", "duration_s") if isinstance(item.get(k), (int, float)) and not isinstance(item.get(k), bool)), None)
+    if srv_ms is None and isinstance(item.get("time_ms"), (int, float)) and not isinstance(item.get("time_ms"), bool):
         srv_ms = float(item["time_ms"])
+
+    raw_kind = item.get("outcome_kind")
+    outcome_kind = str(raw_kind).strip().lower() if isinstance(raw_kind, str) and raw_kind.strip() else None
+
+    if item.get("cancelled") is True or outcome_kind == "cancelled":
+        err_detail = str(item.get("error") or "Verification cancelled")
+        return OUTCOME_SERVER_ERROR, False, [err_detail], srv_ms, err_detail
+
+    if outcome_kind in _SERVER_OUTCOME_KINDS:
+        err_detail = str(item.get("error") or f"Server outcome: {outcome_kind}")
+        return OUTCOME_SERVER_ERROR, False, [err_detail], srv_ms, err_detail
+
+    if outcome_kind == "lean_timeout":
+        err_detail = str(item.get("error") or "Lean execution timed out")
+        return OUTCOME_TIMEOUT, False, [err_detail], srv_ms, err_detail
 
     if (top_err := item.get("error")) is not None and str(top_err).strip():
         err_s, low = str(top_err), str(top_err).lower()
-        if any(t in low for t in ("timeout", "timed out", "time out", "deadline", "sigkill", "killed")):
-            return OUTCOME_TIMEOUT, False, [err_s], srv_ms, err_s
-        if any(t in low for t in ("repl", "broken pipe", "eof", "connection", "500", "internal", "oom", "memory")):
+        if any(t in low for t in ("waiting for", "queue", "draining", "saturated", "overloaded", "shutting down")):
             return OUTCOME_SERVER_ERROR, False, [err_s], srv_ms, err_s
-        return OUTCOME_INVALID, False, [err_s], srv_ms, err_s
+        if any(t in low for t in ("timeout", "timed out", "time out", "deadline")):
+            return OUTCOME_TIMEOUT, False, [err_s], srv_ms, err_s
+        return OUTCOME_SERVER_ERROR, False, [err_s], srv_ms, err_s
 
     resp_obj = item.get("response")
-    if resp_obj is None and any(k in item for k in ("messages", "sorries", "env", "success")):
+    if resp_obj is None and any(k in item for k in ("messages", "sorries", "env")):
         resp_obj = item
     if resp_obj is None:
-        if item.get("status") in ("valid", "ok", "success") or item.get("success") is True:
-            return OUTCOME_VALID, False, [], srv_ms, None
         return OUTCOME_SERVER_ERROR, False, [], srv_ms, "Null response object with no error"
     if not isinstance(resp_obj, dict):
         return OUTCOME_SERVER_ERROR, False, [], srv_ms, f"Non-dict response payload: {type(resp_obj).__name__}"
-    if srv_ms is None and isinstance(resp_obj.get("time"), (int, float)):
+    if srv_ms is None and isinstance(resp_obj.get("time"), (int, float)) and not isinstance(resp_obj.get("time"), bool):
         srv_ms = float(resp_obj["time"]) * 1000.0
-
-    if isinstance(resp_obj.get("message"), str) and "messages" not in resp_obj:
-        msg = resp_obj["message"]
-        return (OUTCOME_TIMEOUT if ("timeout" in msg.lower() or "timed out" in msg.lower()) else OUTCOME_INVALID), False, [msg], srv_ms, msg
     if not resp_obj:
-        return (OUTCOME_VALID, False, [], srv_ms, None) if item.get("success") is True else (OUTCOME_SERVER_ERROR, False, [], srv_ms, "Empty response dict `{}` missing REPL witness")
+        return OUTCOME_SERVER_ERROR, False, [], srv_ms, "Empty response dict `{}` missing REPL witness"
+    if resp_obj.get("dirty") is True or resp_obj.get("cancelled") is True:
+        return OUTCOME_SERVER_ERROR, False, ["dirty or cancelled REPL frame"], srv_ms, "dirty or cancelled REPL frame"
 
-    has_env = "env" in resp_obj and isinstance(resp_obj["env"], int) and not isinstance(resp_obj["env"], bool)
-    if not (has_env or isinstance(resp_obj.get("messages"), list) or isinstance(resp_obj.get("sorries"), list)):
-        if item.get("success") is True or resp_obj.get("success") is True:
-            return OUTCOME_VALID, False, [], srv_ms, None
-        return OUTCOME_SERVER_ERROR, False, [], srv_ms, "Unwitnessed response payload (missing integer 'env' and 'messages')"
+    if "message" in resp_obj:
+        raw_msg = resp_obj.get("message")
+        msg = str(raw_msg) if isinstance(raw_msg, str) and raw_msg.strip() else f"Malformed scalar message: {raw_msg!r}"
+        return OUTCOME_SERVER_ERROR, False, [msg], srv_ms, msg
 
-    error_msgs, has_sorry = [], bool(resp_obj.get("sorries"))
-    for m in resp_obj.get("messages") or ():
-        if isinstance(m, dict):
-            sev, data = str(m.get("severity", "")).lower(), str(m.get("data", ""))
-            if sev == "error":
-                error_msgs.append(data)
-            elif sev == "warning" and "sorry" in data.lower():
-                has_sorry = True
-    if error_msgs:
-        return OUTCOME_INVALID, has_sorry, error_msgs, srv_ms, error_msgs[0]
+    has_env = "env" in resp_obj and isinstance(resp_obj["env"], int) and not isinstance(resp_obj["env"], bool) and resp_obj["env"] >= 0
+    if not has_env:
+        return OUTCOME_SERVER_ERROR, False, [], srv_ms, f"Invalid or missing non-negative integer 'env': {resp_obj.get('env')!r}"
+
+    error_msgs: List[str] = []
+    has_sorry = bool(resp_obj.get("sorries"))
+    raw_msgs = resp_obj.get("messages")
+    if raw_msgs is not None and not isinstance(raw_msgs, list):
+        return OUTCOME_SERVER_ERROR, False, [], srv_ms, f"Malformed 'messages' field: {type(raw_msgs).__name__}"
+    for m in raw_msgs or ():
+        if not isinstance(m, dict):
+            return OUTCOME_SERVER_ERROR, False, [], srv_ms, f"Malformed message entry: {m!r}"
+        sev, data = str(m.get("severity", "")).strip().lower(), str(m.get("data", ""))
+        if sev == "error":
+            error_msgs.append(data)
+        elif sev not in _NON_ERROR_SEVERITIES:
+            return OUTCOME_SERVER_ERROR, False, [data], srv_ms, f"Unknown message severity: {sev!r}"
+        elif sev == "warning" and ("sorry" in data.lower() or any(w in data for w in _SORRY_WARN_SNIPPETS)):
+            has_sorry = True
+    if error_msgs or outcome_kind in ("lean_error", "heartbeat_limit"):
+        detail = error_msgs[0] if error_msgs else str(outcome_kind)
+        return OUTCOME_INVALID, has_sorry, error_msgs or [detail], srv_ms, detail
     if item.get("success") is False or resp_obj.get("success") is False:
         return OUTCOME_INVALID, has_sorry, ["success=false"], srv_ms, "success=false"
-    if has_sorry:
+    if has_sorry or outcome_kind == "sorry":
         return OUTCOME_SORRY, True, [], srv_ms, "declaration uses 'sorry'"
     return OUTCOME_VALID, False, [], srv_ms, None
 
