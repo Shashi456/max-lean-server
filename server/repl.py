@@ -10,14 +10,16 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import sys
 from typing import Any
 from uuid import UUID, uuid4
 
 from kimina_client import CommandResponse, Diagnostics, Error, Infotree
 
-from .lean_env import ALLOWED_BASE_ENV_KEYS, build_bwrap_prefix, is_repro_profile, safe_close_fds, set_process_tree_affinity
+from .lean_env import (
+    ALLOWED_BASE_ENV_KEYS, build_bwrap_prefix, is_repro_profile, kill_process_group,
+    safe_close_fds, sample_proc_anon_rss_kb, set_process_tree_affinity,
+)
 from .settings import LeanError, ReplError, StaleWorkerFrameError, dumps_bytes, dumps_newline_frame, loads_bytes, logger, settings
 
 DEFAULT_STREAM_LIMIT = 16 * 1024 * 1024
@@ -71,52 +73,6 @@ async def _verify_linux_proc_quiescent(pid: int | None, window_s: float = 0.04) 
     return True
 
 
-def _repl_descendant_pids(root_pid: int) -> list[int]:
-    pids, seen, stack = [root_pid], {root_pid}, [root_pid]
-    while stack:
-        if not (task_dir := Path(f"/proc/{stack.pop()}/task")).is_dir():
-            continue
-        try:
-            for tid_entry in task_dir.iterdir():
-                try:
-                    raw = (tid_entry / "children").read_text(encoding="ascii")
-                except OSError:
-                    continue
-                for tok in raw.split():
-                    if tok.isdigit() and (cpid := int(tok)) not in seen:
-                        seen.add(cpid)
-                        pids.append(cpid)
-                        stack.append(cpid)
-        except OSError:
-            continue
-    return pids
-
-
-def sample_proc_anon_rss_kb(pid: int) -> int:
-    if sys.platform == "linux":
-        total_kb = 0
-        for p in _repl_descendant_pids(pid):
-            read_status = False
-            try:
-                for ln in Path(f"/proc/{p}/status").read_text(encoding="ascii", errors="ignore").splitlines():
-                    if ln.startswith("RssAnon:"):
-                        parts = ln[8:].strip().split()
-                        if parts and parts[0].isdigit():
-                            total_kb += int(parts[0])
-                            read_status = True
-                        break
-            except OSError:
-                pass
-            if not read_status:
-                try:
-                    if len(parts_b := Path(f"/proc/{p}/statm").read_bytes().split()) > 2:
-                        total_kb += (max(0, int(parts_b[1]) - int(parts_b[2])) * _PAGE_SIZE) // 1024
-                except (OSError, ValueError):
-                    pass
-        return total_kb
-    return 0
-
-
 def _utf8_truncate(text: str, max_bytes: int) -> tuple[str, bool]:
     encoded = text.encode("utf-8")
     return (text, False) if len(encoded) <= max_bytes else (("" if max_bytes <= 3 else encoded[: max_bytes - 3].decode("utf-8", errors="ignore") + "..."), True)
@@ -143,7 +99,7 @@ def project_failure_goals_from_infotree(resp: dict[str, Any], max_bytes: int | N
                 continue
             node = entry["node"] if isinstance(entry.get("node"), dict) else entry
             kids = entry.get("children") if isinstance(entry.get("children"), list) else (entry.get("kids") if isinstance(entry.get("kids"), list) else [])
-            stx, gb = (node.get("stx") if isinstance(node, dict) else None), (node.get("goalsBefore") if isinstance(node, dict) else None)
+            stx, gb = (node.get("stx"), node.get("goalsBefore")) if isinstance(node, dict) else (None, None)
             rng = stx.get("range") if isinstance(stx, dict) else None
             if isinstance(rng, dict) and isinstance(gb, list):
                 st, fn = rng.get("start"), (rng.get("finish") or rng.get("stop") or rng.get("end"))
@@ -151,37 +107,31 @@ def project_failure_goals_from_infotree(resp: dict[str, Any], max_bytes: int | N
                     sl, sc, fl, fc = int(st["line"]), int(st["column"]), int(fn["line"]), int(fn["column"])
                     if (sl, sc) <= (err_line, err_col) <= (fl, fc) and (best_span is None or (fl - sl, fc - sc) < best_span):
                         best_span, best_key = (fl - sl, fc - sc), (sl, sc, fl, fc)
-                        best_node = {"start": {"line": sl, "column": sc}, "finish": {"line": fl, "column": fc}, "pp": str(stx.get("pp") or ""), "goalsBefore": [str(g) for g in gb]}
+                        best_node = ({"line": sl, "column": sc}, {"line": fl, "column": fc}, str(stx.get("pp") or ""), [str(g) for g in gb])
             stack.extend(reversed(kids))
         if best_node is None or best_key is None or best_key in seen_spans:
             continue
         seen_spans.add(best_key)
-        full_entry: dict[str, Any] = {"node": {"stx": {"range": {"start": best_node["start"], "finish": best_node["finish"]}, "pp": best_node["pp"]}, "goalsBefore": list(best_node["goalsBefore"]), "goalsAfter": []}, "children": []}
-        entry_sz = len(dumps_bytes(full_entry)) + 1
-        if used_bytes + entry_sz <= budget:
-            selected.append(full_entry)
-            used_bytes += entry_sz
-            continue
-        if err_idx > 0 and selected:
-            break
-        rem = max(256, budget - used_bytes)
-        pp_txt, pp_trunc = _utf8_truncate(best_node["pp"], max(64, rem // 4))
-        kept, list_trunc = best_node["goalsBefore"][:8], len(best_node["goalsBefore"]) > 8
-        per_goal = max(32, (rem - len(pp_txt.encode("utf-8")) - 220) // max(1, len(kept)))
-        while True:
-            capped = [_utf8_truncate(g, per_goal) for g in kept]
-            full_entry["node"]["stx"]["pp"], full_entry["node"]["goalsBefore"] = pp_txt, [c[0] for c in capped]
-            if pp_trunc or list_trunc or any(c[1] for c in capped):
-                full_entry["node"]["truncated"] = True
-            entry_sz = len(dumps_bytes(full_entry)) + 1
-            if used_bytes + entry_sz <= budget:
+        st_d, fn_d, pp_raw, gb_raw = best_node
+        full_entry: dict[str, Any] = {"node": {"stx": {"range": {"start": st_d, "finish": fn_d}, "pp": pp_raw}, "goalsBefore": list(gb_raw), "goalsAfter": []}, "children": []}
+        if used_bytes + (entry_sz := len(dumps_bytes(full_entry)) + 1) > budget:
+            if err_idx > 0 and selected:
                 break
-            if per_goal <= 16:
-                if len(kept) <= 1:
+            rem = max(256, budget - used_bytes)
+            pp_txt, pp_trunc = _utf8_truncate(pp_raw, max(64, rem // 4))
+            kept, list_trunc = gb_raw[:8], len(gb_raw) > 8
+            per_goal = max(32, (rem - len(pp_txt.encode("utf-8")) - 220) // max(1, len(kept)))
+            while True:
+                capped = [_utf8_truncate(g, per_goal) for g in kept]
+                full_entry["node"]["stx"]["pp"], full_entry["node"]["goalsBefore"] = pp_txt, [c[0] for c in capped]
+                if pp_trunc or list_trunc or any(c[1] for c in capped):
+                    full_entry["node"]["truncated"] = True
+                if used_bytes + (entry_sz := len(dumps_bytes(full_entry)) + 1) <= budget or (per_goal <= 16 and len(kept) <= 1):
                     break
-                kept, list_trunc = kept[: max(1, len(kept) // 2)], True
-            else:
-                per_goal = max(16, int(per_goal * 0.7))
+                if per_goal <= 16:
+                    kept, list_trunc = kept[: max(1, len(kept) // 2)], True
+                else:
+                    per_goal = max(16, int(per_goal * 0.7))
         selected.append(full_entry)
         used_bytes += entry_sz
     return selected
@@ -225,12 +175,9 @@ class Repl:
             set_process_tree_affinity(self.pid, {cpu_core})
 
     @property
-    def exhausted(self) -> bool:
-        return self.retire_requested or (self.max_repl_uses >= 0 and self.user_queries >= self.max_repl_uses)
-
+    def exhausted(self) -> bool: return self.retire_requested or (self.max_repl_uses >= 0 and self.user_queries >= self.max_repl_uses)
     @property
-    def is_running(self) -> bool:
-        return (not self._closed) and (self.proc is not None) and (self.proc.returncode is None)
+    def is_running(self) -> bool: return (not self._closed) and (self.proc is not None) and (self.proc.returncode is None)
 
     def _clear_inflight(self) -> None:
         self._inflight_read_task = self._inflight_rid = None
@@ -241,8 +188,7 @@ class Repl:
             self.last_anon_rss_kb = anon_kb
             if self.anon_rss_max_kb > 0 and anon_kb > self.anon_rss_max_kb:
                 self.retire_requested = True
-                if self.retire_reason is None:
-                    self.retire_reason = "rss"
+                self.retire_reason = self.retire_reason or "rss"
 
     def can_attempt_soft_cancel(self) -> bool:
         t = self._inflight_read_task
@@ -263,6 +209,9 @@ class Repl:
         except OSError:
             return False
 
+    def _has_unread_stdout(self) -> bool:
+        return bool(self._stdout is not None and bytes(getattr(self._stdout, "_buffer", b"")).strip())
+
     async def await_soft_cancel_drain(self, grace_s: float) -> bool:
         if (task := self._inflight_read_task) is None:
             return False
@@ -274,11 +223,11 @@ class Repl:
             self._clear_inflight()
             return False
         self._clear_inflight()
-        if not isinstance(resp, dict) or not self.is_running or self.protocol_violation or resp.get("dirty") is True:
-            return False
-        if not (resp.get("cancelled") is True or (resp.get("env") == self.base_env_id and "message" not in resp)):
-            return False
-        if (self._stdout is not None and bytes(getattr(self._stdout, "_buffer", b"")).strip()) or not await _verify_linux_proc_quiescent(self.pid, window_s=min(0.04, grace_s * 0.25)):
+        if (
+            not isinstance(resp, dict) or not self.is_running or self.protocol_violation or resp.get("dirty") is True
+            or not (resp.get("cancelled") is True or (resp.get("env") == self.base_env_id and "message" not in resp))
+            or self._has_unread_stdout() or not await _verify_linux_proc_quiescent(self.pid, window_s=min(0.04, grace_s * 0.25))
+        ):
             return False
         next_csc, saved_q = self.consecutive_soft_cancels + 1, self.user_queries
         try:
@@ -287,9 +236,7 @@ class Repl:
             return False
         finally:
             self.user_queries, self.consecutive_soft_cancels = saved_q, next_csc
-        if not isinstance(ping_resp, dict) or "message" in ping_resp or any(isinstance(m, dict) and m.get("severity") == "error" for m in (ping_resp.get("messages") or [])):
-            return False
-        if self._stdout is not None and bytes(getattr(self._stdout, "_buffer", b"")).strip():
+        if not isinstance(ping_resp, dict) or "message" in ping_resp or any(isinstance(m, dict) and m.get("severity") == "error" for m in (ping_resp.get("messages") or [])) or self._has_unread_stdout():
             return False
         self.user_queries += 1
         self._maybe_sample_anon_rss(elapsed)
@@ -535,13 +482,7 @@ class Repl:
                 self._stdin.close()
             except Exception:
                 pass
-        if self.pid is not None:
-            for killer in (lambda p: os.killpg(p, signal.SIGKILL), lambda p: os.kill(p, signal.SIGKILL)):
-                try:
-                    killer(self.pid)
-                    break
-                except OSError:
-                    continue
+        kill_process_group(self.pid)
         if self.proc is not None:
             try:
                 await self.proc.wait()

@@ -156,20 +156,13 @@ class VerificationCacheSingleflight:
         self.stats = CacheStats()
 
     @property
-    def enabled(self) -> bool:
-        return self.cache_enabled or self.singleflight_enabled
-
+    def enabled(self) -> bool: return self.cache_enabled or self.singleflight_enabled
     @enabled.setter
-    def enabled(self, val: bool) -> None:
-        self.cache_enabled = self.singleflight_enabled = bool(val)
-
+    def enabled(self, val: bool) -> None: self.cache_enabled = self.singleflight_enabled = bool(val)
     @property
-    def current_bytes(self) -> int:
-        return self._current_bytes
-
+    def current_bytes(self) -> int: return self._current_bytes
     @property
-    def generation(self) -> int:
-        return self._generation
+    def generation(self) -> int: return self._generation
 
     def clear(self) -> None:
         self._generation += 1

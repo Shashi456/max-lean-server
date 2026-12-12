@@ -7,63 +7,34 @@ from enum import Enum
 import hashlib
 import hmac
 import json
-import os
 from pathlib import Path
 import re
 import time
 from typing import Any, Mapping
 
+from .lean_env import atomic_write_bytes
 from .rl_models import DEFAULT_ALLOWED_AXIOMS
 
+NEVER_ALLOWED_AXIOMS = frozenset({"sorryAx", "Lean.ofReduceBool", "Lean.ofReduceNat", "Lean.trustCompiler"})
 _OPT_SEG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_']*$")
-_ALLOWED_REG_OPT_EXACT = frozenset({
-    "autoImplicit",
-    "relaxedAutoImplicit",
-    "maxHeartbeats",
-    "maxRecDepth",
-    "Elab.async",
-    "debug.skipKernelTC",
-    "warn.sorry",
-})
-_ALLOWED_REG_OPT_PREFIXES = ("linter.", "pp.", "synthInstance.", "tactic.")
-_BOOL_OPT_EXACT = frozenset({
-    "autoImplicit",
-    "relaxedAutoImplicit",
-    "Elab.async",
-    "debug.skipKernelTC",
-    "warn.sorry",
-})
+_CAND_OPT_EXACT = frozenset({"autoImplicit", "relaxedAutoImplicit", "maxHeartbeats", "maxRecDepth"})
+_REG_ONLY_BOOL_OPTS = frozenset({"Elab.async", "debug.skipKernelTC", "warn.sorry"})
+_ALLOWED_OPT_PREFIXES = ("linter.", "pp.", "synthInstance.", "tactic.")
+_BOOL_OPT_EXACT = frozenset({"autoImplicit", "relaxedAutoImplicit"}) | _REG_ONLY_BOOL_OPTS
 _NAT_OPT_EXACT = frozenset({
-    "maxHeartbeats",
-    "maxRecDepth",
-    "synthInstance.maxHeartbeats",
-    "synthInstance.maxSize",
-    "pp.maxSteps",
-    "pp.maxDepth",
-    "pp.deepTerms.threshold",
-    "pp.Raw.maxDepth",
+    "maxHeartbeats", "maxRecDepth", "synthInstance.maxHeartbeats", "synthInstance.maxSize",
+    "pp.maxSteps", "pp.maxDepth", "pp.deepTerms.threshold", "pp.Raw.maxDepth",
 })
 _SAFE_PROBLEM_FILE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _SAFE_DIGEST_FILE_RE = re.compile(r"^b2b128_[0-9a-f]{32}$")
 
 
 class ProblemState(str, Enum):
-    ACTIVE = "active"
-    SUPERSEDED = "superseded"
-    DELETED = "deleted"
+    ACTIVE, SUPERSEDED, DELETED = "active", "superseded", "deleted"
 
 
-def _is_digits_nat(s: str) -> bool:
-    return bool(s) and len(s) <= 20 and all("0" <= c <= "9" for c in s)
-
-
-def _seg_needs_guillemets(s: str) -> bool:
-    return (
-        not s
-        or s == "[anonymous]"
-        or _is_digits_nat(s)
-        or any(c in ".«»#" or c.isspace() for c in s)
-    )
+_is_digits_nat = lambda s: bool(s) and len(s) <= 20 and all("0" <= c <= "9" for c in s)
+_seg_needs_guillemets = lambda s: not s or s == "[anonymous]" or _is_digits_nat(s) or any(c in ".«»#" or c.isspace() for c in s)
 
 
 def _parse_name_parts_strict(raw: Any) -> list[tuple[str, str | int]]:
@@ -71,45 +42,31 @@ def _parse_name_parts_strict(raw: Any) -> list[tuple[str, str | int]]:
         if not raw or raw == "[anonymous]":
             return []
         parts: list[tuple[str, str | int]] = []
-        i, n = 0, len(raw)
-        expect_seg = True
+        i, n, expect_seg = 0, len(raw), True
         while i < n:
             expect_seg = False
             if raw[i] == "«":
-                i += 1
-                start = i
-                closed = False
-                while i < n:
-                    if raw[i] == "»":
-                        closed = True
-                        seg = raw[start:i]
-                        i += 1
-                        break
-                    i += 1
-                if not closed:
+                close = raw.find("»", i + 1)
+                if close == -1:
                     raise ValueError(f"unterminated_guillemet_name:{raw}")
-                parts.append(("s", seg))
+                parts.append(("s", raw[i + 1 : close]))
+                i = close + 1
                 if i < n:
                     if raw[i] != ".":
                         raise ValueError(f"invalid_name_separator:{raw}")
                     i += 1
                     expect_seg = True
             else:
-                start = i
-                while i < n and raw[i] != ".":
-                    if raw[i] in ("«", "»"):
-                        raise ValueError(f"unexpected_guillemet_in_name:{raw}")
-                    i += 1
-                seg = raw[start:i]
+                dot = raw.find(".", i)
+                end = n if dot == -1 else dot
+                seg = raw[i:end]
+                if "«" in seg or "»" in seg:
+                    raise ValueError(f"unexpected_guillemet_in_name:{raw}")
                 if not seg:
                     raise ValueError(f"empty_name_segment:{raw}")
-                if _is_digits_nat(seg):
-                    parts.append(("n", int(seg)))
-                else:
-                    parts.append(("s", seg))
-                if i < n:
-                    i += 1
-                    expect_seg = True
+                parts.append(("n", int(seg)) if _is_digits_nat(seg) else ("s", seg))
+                i = end + (1 if dot != -1 else 0)
+                expect_seg = dot != -1
         if expect_seg:
             raise ValueError(f"trailing_dot_in_name:{raw}")
         return parts
@@ -129,61 +86,68 @@ def _parse_name_parts_strict(raw: Any) -> list[tuple[str, str | int]]:
 
 
 def canonicalize_lean_name(raw: Any) -> str:
-    parts = _parse_name_parts_strict(raw)
-    if not parts:
+    if not (parts := _parse_name_parts_strict(raw)):
         return "[anonymous]"
-    formatted: list[str] = []
-    for kind, val in parts:
-        if kind == "n":
-            formatted.append(str(val))
-        else:
-            s = str(val)
-            formatted.append(f"«{s}»" if _seg_needs_guillemets(s) else s)
-    return ".".join(formatted)
+    return ".".join(
+        str(val) if kind == "n" else (f"«{val}»" if _seg_needs_guillemets(str(val)) else str(val))
+        for kind, val in parts
+    )
 
 
-def canonicalize_allowed_axioms(raw_axioms: Any) -> list[str]:
-    if raw_axioms is None:
-        items = list(DEFAULT_ALLOWED_AXIOMS)
-    elif isinstance(raw_axioms, (list, tuple)):
-        items = list(raw_axioms)
-    else:
+def canonicalize_allowed_axioms(raw_axioms: Any, *, reject_forbidden: bool = False) -> list[str]:
+    if raw_axioms is not None and not isinstance(raw_axioms, (list, tuple)):
         raise ValueError("invalid_allowed_axioms")
     canon_set: set[str] = set()
-    for item in items:
-        nm = canonicalize_lean_name(item)
-        if not nm or nm == "[anonymous]":
+    for item in (DEFAULT_ALLOWED_AXIOMS if raw_axioms is None else raw_axioms):
+        if not (nm := canonicalize_lean_name(item)) or nm == "[anonymous]":
             raise ValueError("anonymous_allowed_axiom")
+        if reject_forbidden and nm in NEVER_ALLOWED_AXIOMS:
+            raise ValueError(f"forbidden_allowed_axiom:{item}")
         canon_set.add(nm)
     return sorted(canon_set)
 
 
-def validate_option_entry(k: Any, v: Any) -> tuple[str, bool | int | str]:
-    if not isinstance(k, str) or not k or k.strip() != k or k.startswith(".") or k.endswith("."):
+def validate_option_entry(k: Any, v: Any, *, candidate: bool = False, max_heartbeats: int | None = None) -> tuple[str, bool | int | str]:
+    if not isinstance(k, str) or not k or k.strip() != k or k.startswith(".") or k.endswith(".") or any(not _OPT_SEG_RE.match(s) for s in k.split(".")):
         raise ValueError(f"invalid_option_key:{k}")
-    if any(not _OPT_SEG_RE.match(seg) for seg in k.split(".")):
-        raise ValueError(f"invalid_option_key:{k}")
-    if k not in _ALLOWED_REG_OPT_EXACT and not k.startswith(_ALLOWED_REG_OPT_PREFIXES):
+    if k not in (_CAND_OPT_EXACT if candidate else (_CAND_OPT_EXACT | _REG_ONLY_BOOL_OPTS)) and not k.startswith(_ALLOWED_OPT_PREFIXES):
         raise ValueError(f"forbidden_option:{k}")
+    is_nat = isinstance(v, int) and not isinstance(v, bool) and v >= 0
+    if candidate and k == "maxHeartbeats":
+        if not is_nat:
+            raise ValueError(f"invalid_option_value:{k}")
+        assert max_heartbeats is not None
+        return k, (max_heartbeats if v == 0 else min(v, max_heartbeats))
+    if candidate and k == "maxRecDepth":
+        if not is_nat or v < 1:
+            raise ValueError(f"invalid_option_value:{k}")
+        return k, max(64, min(v, 4096))
     if k in _BOOL_OPT_EXACT or k.startswith("linter."):
         if not isinstance(v, bool):
             raise ValueError(f"invalid_option_type:{k}:expected_bool")
         return k, v
     if k in _NAT_OPT_EXACT:
-        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        if not is_nat:
             raise ValueError(f"invalid_option_type:{k}:expected_nat")
         if k == "maxRecDepth" and v < 1:
             raise ValueError(f"invalid_option_value:{k}")
         return k, v
-    if isinstance(v, bool):
-        return k, v
-    if isinstance(v, int):
-        if v < 0:
-            raise ValueError(f"invalid_option_value:{k}")
-        return k, v
-    if isinstance(v, str):
+    if isinstance(v, (bool, str)) or is_nat:
         return k, v
     raise ValueError(f"invalid_option_value:{k}")
+
+
+def sanitize_candidate_options(
+    prob_opts: Mapping[str, Any], cand_opts: Mapping[str, Any] | None, max_heartbeats: int
+) -> tuple[dict[str, Any], str | None]:
+    merged = dict(prob_opts)
+    for k, v in (cand_opts or {}).items():
+        try:
+            ck, cv = validate_option_entry(k, v, candidate=True, max_heartbeats=max_heartbeats)
+        except ValueError as exc:
+            return {}, str(exc)
+        merged[ck] = cv
+    return merged, None
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,41 +173,23 @@ class RegisteredProblem:
 
     def to_summary(self) -> dict[str, Any]:
         return {
-            "problem_id": self.problem_id,
-            "spec_digest": self.spec_digest,
-            "revision": self.revision,
-            "env_id": self.env_id,
-            "base_imports": list(self.base_imports),
-            "targets": list(self.targets),
-            "locked_defs": list(self.locked_defs),
-            "open_holes": list(self.open_holes),
-            "has_def_holes": self.has_def_holes,
-            "allowed_axioms": list(self.allowed_axioms),
-            "allow_opaque": self.allow_opaque,
-            "options": dict(self.options),
+            "problem_id": self.problem_id, "spec_digest": self.spec_digest, "revision": self.revision,
+            "env_id": self.env_id, "base_imports": list(self.base_imports), "targets": list(self.targets),
+            "locked_defs": list(self.locked_defs), "open_holes": list(self.open_holes),
+            "has_def_holes": self.has_def_holes, "allowed_axioms": list(self.allowed_axioms),
+            "allow_opaque": self.allow_opaque, "options": dict(self.options),
         }
 
     def to_persisted_dict(self) -> dict[str, Any]:
-        return {
-            "schema": "lean_rl_registered_problem/1",
-            **self.to_summary(),
-            "spec_json": self.spec_json,
-            "registered_at": self.registered_at,
-        }
+        return {"schema": "lean_rl_registered_problem/1", **self.to_summary(), "spec_json": self.spec_json, "registered_at": self.registered_at}
 
     @classmethod
     def from_persisted_dict(
-        cls,
-        raw: Mapping[str, Any],
-        *,
-        expected_env_id: str,
-        expected_base_imports: tuple[str, ...],
+        cls, raw: Mapping[str, Any], *, expected_env_id: str, expected_base_imports: tuple[str, ...]
     ) -> "RegisteredProblem":
         if not isinstance(raw, Mapping):
             raise ValueError("invalid_persisted_record")
-        pid = str(raw.get("problem_id") or "")
-        digest = str(raw.get("spec_digest") or "")
-        env_id = str(raw.get("env_id") or "")
+        pid, digest, env_id = str(raw.get("problem_id") or ""), str(raw.get("spec_digest") or ""), str(raw.get("env_id") or "")
         if not pid or not digest:
             raise ValueError("missing_persisted_problem_id_or_digest")
         if expected_env_id and env_id != expected_env_id:
@@ -251,33 +197,21 @@ class RegisteredProblem:
         raw_imports = tuple(str(x) for x in (raw.get("base_imports") or ()))
         if expected_base_imports and raw_imports != expected_base_imports:
             raise ValueError("persisted_base_imports_mismatch")
-        spec_json = raw.get("spec_json")
-        if not isinstance(spec_json, dict):
+        if not isinstance(spec_json := raw.get("spec_json"), dict):
             raise ValueError("missing_persisted_spec_json")
         norm_opts = normalize_effective_options(raw.get("options") if isinstance(raw.get("options"), Mapping) else spec_json.get("options"))
-        recomputed = compute_spec_digest(
-            base_imports=raw_imports,
-            spec_json=spec_json,
-            problem_id=pid,
-            options=norm_opts,
-            env_id=env_id,
-        )
+        recomputed = compute_spec_digest(base_imports=raw_imports, spec_json=spec_json, problem_id=pid, options=norm_opts, env_id=env_id)
         if recomputed != digest:
             raise ValueError(f"persisted_spec_digest_tampered:expected={digest}:recomputed={recomputed}")
-        canon_axioms = tuple(canonicalize_allowed_axioms(raw.get("allowed_axioms", spec_json.get("allowed_axioms"))))
         return cls(
-            problem_id=pid,
-            spec_digest=digest,
-            base_imports=raw_imports,
+            problem_id=pid, spec_digest=digest, base_imports=raw_imports,
             targets=tuple(dict(t) for t in (raw.get("targets") or ()) if isinstance(t, Mapping)),
             locked_defs=tuple(str(x) for x in (raw.get("locked_defs") or ())),
             open_holes=tuple(str(x) for x in (raw.get("open_holes") or ())),
             has_def_holes=bool(raw.get("has_def_holes", False)),
-            allowed_axioms=canon_axioms,
+            allowed_axioms=tuple(canonicalize_allowed_axioms(raw.get("allowed_axioms", spec_json.get("allowed_axioms")))),
             allow_opaque=bool(raw.get("allow_opaque", False)),
-            spec_json=dict(spec_json),
-            options=norm_opts,
-            env_id=env_id,
+            spec_json=dict(spec_json), options=norm_opts, env_id=env_id,
             revision=max(1, int(raw.get("revision") or 1)),
             registered_at=float(raw.get("registered_at") or time.time()),
         )
@@ -307,12 +241,8 @@ def normalize_effective_options(raw_opts: Mapping[str, Any] | None) -> dict[str,
 
 
 def compute_spec_digest(
-    *,
-    base_imports: list[str] | tuple[str, ...],
-    spec_json: dict[str, Any],
-    problem_id: str | None = None,
-    options: Mapping[str, Any] | None = None,
-    env_id: str | None = None,
+    *, base_imports: list[str] | tuple[str, ...], spec_json: dict[str, Any],
+    problem_id: str | None = None, options: Mapping[str, Any] | None = None, env_id: str | None = None,
 ) -> str:
     raw_ao, raw_hh = spec_json.get("allow_opaque"), spec_json.get("has_def_holes")
     if raw_ao is not None and not isinstance(raw_ao, bool):
@@ -322,68 +252,43 @@ def compute_spec_digest(
     open_holes = spec_json.get("open_holes") or []
     if raw_hh is True and not open_holes:
         raise ValueError("inconsistent_has_def_holes")
-    norm_axioms = canonicalize_allowed_axioms(spec_json.get("allowed_axioms"))
-    raw_opts = options if options is not None else spec_json.get("options")
-    norm_opts = normalize_effective_options(raw_opts)
-    eff_env_id = str((env_id if env_id is not None else spec_json.get("env_id", "")) or "")
     canonical = {
         "protocol": str(spec_json.get("protocol", "")),
-        "env_id": eff_env_id,
+        "env_id": str((env_id if env_id is not None else spec_json.get("env_id", "")) or ""),
         "problem_id": str((problem_id if problem_id is not None else spec_json.get("problem_id", "")) or ""),
         "base_imports": list(base_imports),
-        "options": norm_opts,
-        "names": spec_json.get("names", []),
-        "levels": spec_json.get("levels", []),
-        "exprs": spec_json.get("exprs", []),
-        "targets": spec_json.get("targets", []),
-        "locked_defs": spec_json.get("locked_defs", []),
-        "open_holes": open_holes,
+        "options": normalize_effective_options(options if options is not None else spec_json.get("options")),
+        "names": spec_json.get("names", []), "levels": spec_json.get("levels", []),
+        "exprs": spec_json.get("exprs", []), "targets": spec_json.get("targets", []),
+        "locked_defs": spec_json.get("locked_defs", []), "open_holes": open_holes,
         "has_def_holes": bool(open_holes),
-        "allowed_axioms": norm_axioms,
+        "allowed_axioms": canonicalize_allowed_axioms(spec_json.get("allowed_axioms")),
         "allow_opaque": bool(raw_ao) if raw_ao is not None else False,
     }
     raw = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return "b2b128:" + hashlib.blake2b(raw, digest_size=16).hexdigest()
 
 
+def _sign_receipt_body(body: Mapping[str, Any], secret_key: str) -> str:
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hmac.new(secret_key.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+
+
 def build_rl_receipt(
-    *,
-    secret_key: str,
-    env_id: str,
-    problem_id: str,
-    spec_digest: str,
-    candidate_id: str,
-    status: str,
-    verified: bool,
-    reward: float | None,
-    reward_eligible: bool,
-    source_sha256: str | None,
-    delta_sha256: str | None,
-    axioms: list[str],
-    matched_polarities: dict[str, str],
-    tier2_binary_sha256: str,
-    tier2_heartbeats: int | None,
+    *, secret_key: str, env_id: str, problem_id: str, spec_digest: str, candidate_id: str,
+    status: str, verified: bool, reward: float | None, reward_eligible: bool,
+    source_sha256: str | None, delta_sha256: str | None, axioms: list[str],
+    matched_polarities: dict[str, str], tier2_binary_sha256: str, tier2_heartbeats: int | None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
-        "schema": "lean_rl_receipt/1",
-        "env_id": env_id,
-        "problem_id": problem_id,
-        "spec_digest": spec_digest,
-        "candidate_id": candidate_id,
-        "status": status,
-        "verified": verified,
-        "reward": reward,
-        "reward_eligible": reward_eligible,
-        "source_sha256": source_sha256,
-        "delta_sha256": delta_sha256,
-        "axioms": list(axioms),
-        "matched_polarities": dict(matched_polarities),
-        "tier2_binary_sha256": tier2_binary_sha256,
-        "tier2_heartbeats": tier2_heartbeats,
+        "schema": "lean_rl_receipt/1", "env_id": env_id, "problem_id": problem_id,
+        "spec_digest": spec_digest, "candidate_id": candidate_id, "status": status,
+        "verified": verified, "reward": reward, "reward_eligible": reward_eligible,
+        "source_sha256": source_sha256, "delta_sha256": delta_sha256,
+        "axioms": list(axioms), "matched_polarities": dict(matched_polarities),
+        "tier2_binary_sha256": tier2_binary_sha256, "tier2_heartbeats": tier2_heartbeats,
     }
-    canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    mac = hmac.new(secret_key.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
-    return {**body, "hmac_sha256": mac}
+    return {**body, "hmac_sha256": _sign_receipt_body(body, secret_key)}
 
 
 def verify_rl_receipt(receipt: Mapping[str, Any], secret_key: str) -> bool:
@@ -392,43 +297,29 @@ def verify_rl_receipt(receipt: Mapping[str, Any], secret_key: str) -> bool:
     provided_mac = receipt.get("hmac_sha256")
     if not isinstance(provided_mac, str) or len(provided_mac) != 64:
         return False
-    body = {k: v for k, v in receipt.items() if k != "hmac_sha256"}
-    canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    expected_mac = hmac.new(secret_key.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    expected_mac = _sign_receipt_body({k: v for k, v in receipt.items() if k != "hmac_sha256"}, secret_key)
     return hmac.compare_digest(provided_mac, expected_mac)
 
 
 def _problem_filename(problem_id: str) -> str:
-    if (
-        _SAFE_PROBLEM_FILE_RE.match(problem_id)
-        and problem_id not in (".", "..")
-        and not problem_id.startswith(("b2b128_", "pid_"))
-    ):
+    if _SAFE_PROBLEM_FILE_RE.match(problem_id) and problem_id not in (".", "..") and not problem_id.startswith(("b2b128_", "pid_")):
         return f"{problem_id}.json"
-    dig = hashlib.sha256(problem_id.encode("utf-8")).hexdigest()[:32]
-    return f"pid_{dig}.json"
+    return f"pid_{hashlib.sha256(problem_id.encode('utf-8')).hexdigest()[:32]}.json"
 
 
 def _digest_filename(spec_digest: str) -> str | None:
     norm = spec_digest.replace(":", "_")
-    if _SAFE_DIGEST_FILE_RE.match(norm):
-        return f"{norm}.json"
-    return None
+    return f"{norm}.json" if _SAFE_DIGEST_FILE_RE.match(norm) else None
 
 
-def _atomic_write_json(target: Path, payload: Mapping[str, Any]) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.{time.time_ns()}.tmp")
+def _read_persisted_file(
+    path: Path, *, expected_env_id: str, expected_base_imports: tuple[str, ...]
+) -> RegisteredProblem | None:
     try:
-        tmp.write_bytes(raw)
-        os.replace(tmp, target)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return RegisteredProblem.from_persisted_dict(raw, expected_env_id=expected_env_id, expected_base_imports=expected_base_imports)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
 
 
 class TargetRegistry:
@@ -444,17 +335,16 @@ class TargetRegistry:
     def persist_problem(self, problem: RegisteredProblem) -> None:
         if self.persist_dir is None:
             return
-        data = problem.to_persisted_dict()
+        raw = json.dumps(problem.to_persisted_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
         if df := _digest_filename(problem.spec_digest):
-            _atomic_write_json(self.persist_dir / df, data)
-        _atomic_write_json(self.persist_dir / _problem_filename(problem.problem_id), data)
+            atomic_write_bytes(self.persist_dir / df, raw)
+        atomic_write_bytes(self.persist_dir / _problem_filename(problem.problem_id), raw)
 
     def unpersist_problem(self, problem_id: str) -> None:
         if self.persist_dir is None:
             return
-        pfile = self.persist_dir / _problem_filename(problem_id)
         try:
-            pfile.unlink(missing_ok=True)
+            (self.persist_dir / _problem_filename(problem_id)).unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -473,117 +363,57 @@ class TargetRegistry:
         versioned = replace(problem, revision=rev)
         if persist:
             self.persist_problem(versioned)
-        self._entries[problem.problem_id] = ProblemVersionEntry(
-            problem_id=problem.problem_id,
-            revision=rev,
-            state=ProblemState.ACTIVE,
-            problem=versioned,
-        )
+        self._entries[problem.problem_id] = ProblemVersionEntry(problem.problem_id, rev, ProblemState.ACTIVE, versioned)
         return versioned
 
     def get(self, problem_id: str) -> RegisteredProblem | None:
-        entry = self._entries.get(problem_id)
-        if entry is not None and entry.state == ProblemState.ACTIVE:
-            return entry.problem
-        return None
+        return e.problem if ((e := self._entries.get(problem_id)) is not None and e.state == ProblemState.ACTIVE) else None
 
     def get_state(self, problem_id: str) -> ProblemState | None:
-        entry = self._entries.get(problem_id)
-        return entry.state if entry is not None else None
-
-    def get_version_entry(self, problem_id: str) -> ProblemVersionEntry | None:
-        return self._entries.get(problem_id)
+        return e.state if (e := self._entries.get(problem_id)) is not None else None
 
     def is_current(self, problem_id: str, revision: int) -> bool:
-        entry = self._entries.get(problem_id)
-        return bool(entry is not None and entry.state == ProblemState.ACTIVE and entry.revision == revision)
+        return (e := self._entries.get(problem_id)) is not None and e.state == ProblemState.ACTIVE and e.revision == revision
 
     def delete(self, problem_id: str) -> bool:
-        deleted, _ = self.delete_versioned(problem_id)
-        return deleted
+        return self.delete_versioned(problem_id)[0]
 
     def delete_versioned(self, problem_id: str) -> tuple[bool, int]:
         entry = self._entries.get(problem_id)
-        had_disk = False
-        if self.persist_dir is not None:
-            pfile = self.persist_dir / _problem_filename(problem_id)
-            if pfile.is_file():
-                had_disk = True
-                self.unpersist_problem(problem_id)
+        had_disk = self.persist_dir is not None and (self.persist_dir / _problem_filename(problem_id)).is_file()
         if (entry is None or entry.state != ProblemState.ACTIVE) and not had_disk:
             return False, (entry.revision if entry is not None else 0)
         rev = self._next_revision()
         self.unpersist_problem(problem_id)
-        self._entries[problem_id] = ProblemVersionEntry(
-            problem_id=problem_id,
-            revision=rev,
-            state=ProblemState.DELETED,
-            problem=None,
-        )
+        self._entries[problem_id] = ProblemVersionEntry(problem_id, rev, ProblemState.DELETED, None)
         return True, rev
 
-    def load_persisted_problems(
-        self,
-        *,
-        expected_env_id: str,
-        expected_base_imports: tuple[str, ...],
-    ) -> list[RegisteredProblem]:
+    def load_persisted_problems(self, *, expected_env_id: str, expected_base_imports: tuple[str, ...]) -> list[RegisteredProblem]:
         if self.persist_dir is None or not self.persist_dir.is_dir():
             return []
-        loaded: list[RegisteredProblem] = []
-        for path in sorted(self.persist_dir.glob("*.json")):
-            stem = path.stem
-            if stem.startswith(".") or _SAFE_DIGEST_FILE_RE.match(stem):
-                continue
-            try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
-                prob = RegisteredProblem.from_persisted_dict(
-                    raw,
-                    expected_env_id=expected_env_id,
-                    expected_base_imports=expected_base_imports,
-                )
-                loaded.append(prob)
-            except (OSError, ValueError, json.JSONDecodeError):
-                continue
-        return loaded
+        return [
+            prob for path in sorted(self.persist_dir.glob("*.json"))
+            if not path.stem.startswith(".") and not _SAFE_DIGEST_FILE_RE.match(path.stem)
+            and (prob := _read_persisted_file(path, expected_env_id=expected_env_id, expected_base_imports=expected_base_imports)) is not None
+        ]
 
     def load_persisted_single(
-        self,
-        problem_id: str,
-        *,
-        expected_spec_digest: str | None = None,
-        expected_env_id: str,
-        expected_base_imports: tuple[str, ...],
+        self, problem_id: str, *, expected_spec_digest: str | None = None,
+        expected_env_id: str, expected_base_imports: tuple[str, ...],
     ) -> RegisteredProblem | None:
         if self.persist_dir is None or not self.persist_dir.is_dir():
             return None
         pfile = self.persist_dir / _problem_filename(problem_id)
-        cands: list[Path] = []
-        if pfile.is_file():
-            cands.append(pfile)
-        elif self.get_state(problem_id) != ProblemState.DELETED and expected_spec_digest:
-            if (df := _digest_filename(expected_spec_digest)) and (dpath := self.persist_dir / df).is_file():
-                cands.append(dpath)
-        for cand in cands:
-            try:
-                raw = json.loads(cand.read_text(encoding="utf-8"))
-                prob = RegisteredProblem.from_persisted_dict(
-                    raw,
-                    expected_env_id=expected_env_id,
-                    expected_base_imports=expected_base_imports,
-                )
-                if prob.problem_id == problem_id:
-                    return prob
-            except (OSError, ValueError, json.JSONDecodeError):
-                continue
+        cand = (
+            pfile if pfile.is_file()
+            else (dpath if (self.get_state(problem_id) != ProblemState.DELETED and expected_spec_digest and (df := _digest_filename(expected_spec_digest)) and (dpath := self.persist_dir / df).is_file()) else None)
+        )
+        if cand is not None and (prob := _read_persisted_file(cand, expected_env_id=expected_env_id, expected_base_imports=expected_base_imports)) is not None and prob.problem_id == problem_id:
+            return prob
         return None
 
     def list_summaries(self) -> list[dict[str, Any]]:
-        return [
-            e.problem.to_summary()
-            for e in self._entries.values()
-            if e.state == ProblemState.ACTIVE and e.problem is not None
-        ]
+        return [e.problem.to_summary() for e in self._entries.values() if e.state == ProblemState.ACTIVE and e.problem is not None]
 
     def __len__(self) -> int:
         return sum(1 for e in self._entries.values() if e.state == ProblemState.ACTIVE and e.problem is not None)

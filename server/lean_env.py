@@ -2,36 +2,40 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import os
 from pathlib import Path
 import select
 import shutil
+import signal
 import subprocess
 import time
 from typing import Any
+
+try:
+    import psutil as _psutil
+except ImportError:  # pragma: no cover
+    _psutil = None  # type: ignore[assignment]
 
 DEFAULT_STREAM_READER_LIMIT = 16 * 1024 * 1024
 MAX_STREAM_READER_LIMIT = 64 * 1024 * 1024
 DEFAULT_HUGETEXT_DIR = "/opt/leanhuge"
 REPRO_PROFILES = frozenset({"repro", "reproducible", "physical", "strict"})
 ALLOWED_BASE_ENV_KEYS = (
-    "PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "ELAN_HOME",
-    "LEAN_PATH", "LEAN_SRC_PATH", "LEAN_SYSROOT", "LEAN_GITHASH",
-    "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "LEAN_NUM_THREADS", "LEAN_IMPORT_WORKERS",
-    "LEAN_REPL_PREFIX_CACHE_DOCS", "LEAN_REPL_PREFIX_CACHE_RSS_MB",
+    "PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "ELAN_HOME", "LEAN_PATH", "LEAN_SRC_PATH",
+    "LEAN_SYSROOT", "LEAN_GITHASH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "LEAN_NUM_THREADS",
+    "LEAN_IMPORT_WORKERS", "LEAN_REPL_PREFIX_CACHE_DOCS", "LEAN_REPL_PREFIX_CACHE_RSS_MB",
 )
 DEFAULT_MIMALLOC_ENV: dict[str, str] = {
-    "MIMALLOC_ALLOW_THP": "1",
-    "MIMALLOC_ALLOW_LARGE_OS_PAGES": "1",
-    "MIMALLOC_EAGER_COMMIT": "1",
-    "MIMALLOC_ARENA_EAGER_COMMIT": "1",
-    "MIMALLOC_PURGE_DELAY": "-1",
-    "MIMALLOC_PURGE_DECOMMITS": "0",
+    "MIMALLOC_ALLOW_THP": "1", "MIMALLOC_ALLOW_LARGE_OS_PAGES": "1",
+    "MIMALLOC_EAGER_COMMIT": "1", "MIMALLOC_ARENA_EAGER_COMMIT": "1",
+    "MIMALLOC_PURGE_DELAY": "-1", "MIMALLOC_PURGE_DECOMMITS": "0",
 }
 _OFF_TOKENS = frozenset({"", "0", "off", "false", "no", "none"})
+_HEX_CHARS = frozenset("0123456789abcdef")
+_PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
 
 
 def safe_close_fds(*fds: int | None) -> None:
@@ -43,9 +47,109 @@ def safe_close_fds(*fds: int | None) -> None:
                 pass
 
 
+def kill_process_group(pid: int | None) -> None:
+    if pid is None:
+        return
+    for fn in (os.killpg, os.kill):
+        try:
+            fn(pid, signal.SIGKILL)
+            return
+        except OSError:
+            continue
+
+
+def atomic_write_bytes(target: Path, data: bytes, *, mode: int | None = None) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def file_digest(path: str | Path, *, sha256: bool = False, digest_size: int = 16) -> bytes | None:
+    h = hashlib.sha256() if sha256 else hashlib.blake2b(digest_size=digest_size)
+    try:
+        with open(path, "rb") as f:
+            while chunk := f.read(1024 * 1024):
+                h.update(chunk)
+        return h.digest()
+    except OSError:
+        return None
+
+
+def file_digest_hex(path: str | Path | None, *, sha256: bool = False, digest_size: int = 16) -> str:
+    return d.hex() if (path is not None and (d := file_digest(path, sha256=sha256, digest_size=digest_size)) is not None) else ""
+
+
+def proc_descendant_pids(root_pid: int) -> list[int]:
+    pids, seen, stack = [root_pid], {root_pid}, [root_pid]
+    while stack:
+        if not (task_dir := Path(f"/proc/{stack.pop()}/task")).is_dir():
+            continue
+        try:
+            for tid in task_dir.iterdir():
+                try:
+                    raw = (tid / "children").read_text(encoding="ascii")
+                except OSError:
+                    continue
+                for tok in raw.split():
+                    if tok.isdigit() and (cpid := int(tok)) not in seen:
+                        seen.add(cpid)
+                        pids.append(cpid)
+                        stack.append(cpid)
+        except OSError:
+            continue
+    return pids
+
+
+def sample_proc_anon_rss_kb(pid: int, *, psutil_fallback: bool = False) -> int:
+    """Private anonymous RSS (`RssAnon:` / `res - shr`) across `pid` and descendants."""
+    if Path(f"/proc/{pid}").is_dir():
+        total_kb = 0
+        for p in proc_descendant_pids(pid):
+            anon_kb: int | None = None
+            try:
+                for ln in Path(f"/proc/{p}/status").read_bytes().splitlines():
+                    if ln.startswith(b"RssAnon:") and len(parts := ln.split()) >= 2 and parts[1].isdigit():
+                        anon_kb = int(parts[1])
+                        break
+            except OSError:
+                pass
+            if anon_kb is not None:
+                total_kb += anon_kb
+                continue
+            try:
+                parts_b = Path(f"/proc/{p}/statm").read_bytes().split()
+                pages = max(0, int(parts_b[1]) - int(parts_b[2])) if len(parts_b) > 2 else (int(parts_b[1]) if len(parts_b) > 1 else 0)
+                total_kb += (pages * _PAGE_SIZE) // 1024
+            except (OSError, ValueError):
+                continue
+        return total_kb
+    if psutil_fallback and _psutil is not None:
+        try:
+            proc = _psutil.Process(pid)
+            total = proc.memory_info().rss
+            for child in proc.children(recursive=True):
+                try:
+                    total += child.memory_info().rss
+                except Exception:
+                    pass
+            return total // 1024
+        except Exception:
+            pass
+    return 0
+
+
 def is_repro_profile(profile: str | None = None) -> bool:
-    raw = os.environ.get("LEAN_SERVER_PROFILE", "throughput") if profile is None else profile
-    return raw.strip().lower() in REPRO_PROFILES
+    return (os.environ.get("LEAN_SERVER_PROFILE", "throughput") if profile is None else profile).strip().lower() in REPRO_PROFILES
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,10 +175,6 @@ class ReplCapabilities:
     @property
     def rid_echo(self) -> bool:
         return self.rid
-
-    @property
-    def infotree_failure_goals(self) -> bool:
-        return self.failure_goals
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,20 +215,14 @@ class ReplLaunchSpec:
     stream_limit: int = DEFAULT_STREAM_READER_LIMIT
     extra: dict[str, Any] = field(default_factory=dict)
 
-    def to_dict(self) -> dict[str, Any]:
-        topo = {**asdict(self.topology), "physical_worker_cpus": list(self.topology.physical_worker_cpus), "smt_worker_cpus": list(self.topology.smt_worker_cpus)}
-        return {
-            "project_dir": self.project_dir, "repl_bin": self.repl_bin,
-            "lean_toolchain": self.lean_toolchain, "lean_sysroot": self.lean_sysroot,
-            "workspace_fingerprint": self.workspace_fingerprint, "args": list(self.args),
-            "protocol": self.protocol, "capabilities": asdict(self.capabilities),
-            "topology": topo, "tmpfs_active": self.tmpfs_active, "stream_limit": self.stream_limit,
-        }
 
-
-def read_lean_toolchain(project_dir: str) -> str:
-    tc = Path(project_dir) / "lean-toolchain"
-    return tc.read_text(encoding="utf-8").strip() if tc.is_file() else os.environ.get("LEAN_SERVER_LEAN_VERSION", "unknown")
+def read_lean_toolchain(project_dir: str, fallback: str | None = None) -> str:
+    if (tc := Path(project_dir) / "lean-toolchain").is_file():
+        try:
+            return tc.read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+    return fallback if fallback is not None else os.environ.get("LEAN_SERVER_LEAN_VERSION", "unknown")
 
 
 def read_manifest_mathlib_rev(project_dir: str) -> str | None:
@@ -169,54 +263,23 @@ def compute_workspace_fingerprint(project_dir: str, repl_bin: str) -> str:
     return h.hexdigest()
 
 
-def _file_digest(path: str | Path, digest_size: int = 16) -> bytes | None:
-    h = hashlib.blake2b(digest_size=digest_size)
+def verify_hugetext_binary(
+    bin_path: Path, *, src_path: Path | None = None, src_hex: str | None = None, require_exec: bool = True
+) -> bool:
+    if not (bin_path.is_file() and os.access(bin_path, os.R_OK | (os.X_OK if require_exec else 0))):
+        return False
     try:
-        with open(path, "rb") as f:
-            while chunk := f.read(1024 * 1024):
-                h.update(chunk)
-        return h.digest()
-    except OSError:
-        return None
-
-
-def _files_match(src_path: str, cand_path: str) -> bool:
-    try:
-        if os.stat(src_path).st_size != os.stat(cand_path).st_size:
-            return False
+        parts = bin_path.with_name(bin_path.name + ".src_b2b").read_text(encoding="ascii").strip().lower().split()
     except OSError:
         return False
-    return (d_src := _file_digest(src_path)) is not None and d_src == _file_digest(cand_path)
-
-
-def _parse_hugetext_sidecar(sidecar: Path) -> tuple[str, str] | None:
-    try:
-        parts = sidecar.read_text(encoding="ascii").strip().lower().split()
-    except OSError:
-        return None
-    if len(parts) == 2 and all(len(p) == 32 and all(c in "0123456789abcdef" for c in p) for p in parts):
-        return parts[0], parts[1]
-    return None
-
-
-def verify_hugetext_binary(bin_path: Path, *, src_path: Path | None = None) -> bool:
-    if not (bin_path.is_file() and os.access(bin_path, os.X_OK)):
+    if len(parts) != 2 or not all(len(p) == 32 and set(p) <= _HEX_CHARS for p in parts):
         return False
-    sidecar = bin_path.with_name(bin_path.name + ".src_b2b")
-    if not sidecar.is_file():
-        return False
-    parsed = _parse_hugetext_sidecar(sidecar)
-    if parsed is None:
-        return False
-    exp_src, exp_bin = parsed
-    if (d_bin := _file_digest(bin_path)) is None or d_bin.hex() != exp_bin:
-        return False
-    if src_path is not None:
-        if not src_path.is_file():
-            return False
-        if (d_src := _file_digest(src_path)) is None or d_src.hex() != exp_src:
-            return False
-    return True
+    exp_src, exp_bin = parts
+    return (
+        (src_hex is None or exp_src == src_hex)
+        and file_digest_hex(bin_path) == exp_bin
+        and (src_path is None or (src_path.is_file() and file_digest_hex(src_path) == exp_src))
+    )
 
 
 def _is_linux_tmpfs(dir_path: str) -> bool:
@@ -234,26 +297,11 @@ def _is_linux_tmpfs(dir_path: str) -> bool:
     return best_fs in ("tmpfs", "hugetlbfs")
 
 
-def _verify_staged_file_with_sidecar(cand_path: str, src_hex: str, *, require_exec: bool) -> bool:
-    mode_flag = os.R_OK | (os.X_OK if require_exec else 0)
-    if not (os.path.isfile(cand_path) and os.access(cand_path, mode_flag)):
-        return False
-    sidecar = Path(f"{cand_path}.src_b2b")
-    if not sidecar.is_file():
-        return False
-    parsed = _parse_hugetext_sidecar(sidecar)
-    if parsed is None:
-        return False
-    exp_src, exp_bin = parsed
-    if exp_src != src_hex:
-        return False
-    d_cand = _file_digest(cand_path)
-    return d_cand is not None and d_cand.hex() == exp_bin
-
-
 def resolve_hugetext_path(source_path: str, hugetext_dir: str | None = None, *, require_exec: bool = False) -> tuple[str, bool]:
     if require_exec and hugetext_dir is None and (explicit_bin := os.environ.get("LEAN_SERVER_HUGETEXT_REPL", "").strip()):
-        if explicit_bin.lower() not in _OFF_TOKENS and verify_hugetext_binary(Path(explicit_bin), src_path=Path(source_path) if os.path.isfile(source_path) else None):
+        if explicit_bin.lower() not in _OFF_TOKENS and verify_hugetext_binary(
+            Path(explicit_bin), src_path=Path(source_path) if os.path.isfile(source_path) else None
+        ):
             return os.path.realpath(explicit_bin), True
     explicit_env = os.environ.get("LEAN_SERVER_HUGETEXT_DIR")
     raw_dir = (explicit_env if explicit_env is not None else DEFAULT_HUGETEXT_DIR) if hugetext_dir is None else hugetext_dir
@@ -262,44 +310,35 @@ def resolve_hugetext_path(source_path: str, hugetext_dir: str | None = None, *, 
     real_src, hdir = os.path.realpath(source_path), os.path.realpath(hdir_raw)
     if os.path.dirname(real_src) == hdir or os.path.dirname(os.path.dirname(real_src)) == hdir:
         return (real_src, True) if (not require_exec or verify_hugetext_binary(Path(real_src))) else (source_path, False)
-    d_src = _file_digest(real_src)
-    if d_src is None:
+    if not (src_hex := file_digest_hex(real_src)):
         return source_path, False
-    src_hex = d_src.hex()
-    b2b16 = src_hex[:16]
     fname = os.path.basename(real_src)
-    ns_dir = os.path.join(hdir, b2b16)
+    ns_dir = os.path.join(hdir, src_hex[:16])
     ns_cand = os.path.join(ns_dir, fname)
-    flat_cand = os.path.join(hdir, fname)
-
-    for cand in (ns_cand, flat_cand):
-        if _verify_staged_file_with_sidecar(cand, src_hex, require_exec=require_exec):
+    for cand in (ns_cand, os.path.join(hdir, fname)):
+        if verify_hugetext_binary(Path(cand), src_hex=src_hex, require_exec=require_exec):
             return cand, True
 
     auto_stage = os.environ.get("LEAN_SERVER_HUGETEXT_AUTO_STAGE", "1").strip().lower() not in _OFF_TOKENS
     if not (auto_stage and (hugetext_dir is not None or explicit_env is not None or _is_linux_tmpfs(hdir)) and os.access(hdir, os.W_OK)):
         return source_path, False
     tmp_cand = f"{ns_cand}.{os.getpid()}.tmp"
-    tmp_sidecar = f"{ns_cand}.src_b2b.{os.getpid()}.tmp"
     try:
         os.makedirs(ns_dir, exist_ok=True)
         shutil.copyfile(real_src, tmp_cand)
         os.chmod(tmp_cand, (os.stat(real_src).st_mode & 0o777) | (0o111 if require_exec else 0o444))
-        Path(tmp_sidecar).write_text(f"{src_hex} {src_hex}\n", encoding="ascii")
-        os.chmod(tmp_sidecar, 0o644)
         os.replace(tmp_cand, ns_cand)
-        os.replace(tmp_sidecar, f"{ns_cand}.src_b2b")
-        if _verify_staged_file_with_sidecar(ns_cand, src_hex, require_exec=require_exec):
+        atomic_write_bytes(Path(f"{ns_cand}.src_b2b"), f"{src_hex} {src_hex}\n".encode("ascii"), mode=0o644)
+        if verify_hugetext_binary(Path(ns_cand), src_hex=src_hex, require_exec=require_exec):
             return ns_cand, True
     except OSError:
         pass
     finally:
-        for tp in (tmp_cand, tmp_sidecar):
-            if os.path.exists(tp):
-                try:
-                    os.unlink(tp)
-                except OSError:
-                    pass
+        if os.path.exists(tmp_cand):
+            try:
+                os.unlink(tmp_cand)
+            except OSError:
+                pass
     return source_path, False
 
 
@@ -342,8 +381,7 @@ def discover_cpu_topology(
         cpu_to_l3[cpu] = tuple(parse_cpu_list(l3.read_text(encoding="utf-8"))) if l3.is_file() else (0,)
 
     phys_cores = sorted(core_groups.values(), key=lambda g: g[0])
-    orch = phys_cores[0]
-    orch_cpu, hk_cpu = orch[0], (orch[1] if len(orch) > 1 else None)
+    orch_cpu, hk_cpu = phys_cores[0][0], (phys_cores[0][1] if len(phys_cores[0]) > 1 else None)
     if not (workers := phys_cores[1:]):
         return CpuTopologyPlan(orch_cpu, hk_cpu, (orch_cpu,), (hk_cpu,) if hk_cpu is not None else (), 1)
 
@@ -361,66 +399,47 @@ def capture_initial_allowed_cpus(cpu_list_spec: str | None = None, *, fallback_c
         try:
             initial = sorted(os.sched_getaffinity(0))
         except OSError:
-            initial = []
+            pass
     if spec := (cpu_list_spec or "").strip():
         try:
-            parsed = parse_cpu_list(spec)
-            if parsed:
-                if initial:
-                    inter = [c for c in parsed if c in set(initial)]
-                    if inter:
-                        return tuple(inter)
-                return tuple(parsed)
+            if parsed := parse_cpu_list(spec):
+                return tuple([c for c in parsed if c in set(initial)] or parsed) if initial else tuple(parsed)
         except ValueError:
             pass
-    if initial:
-        return tuple(initial)
-    cnt = max(1, fallback_cpu_count or os.cpu_count() or 1)
-    return tuple(range(cnt))
+    return tuple(initial) if initial else tuple(range(max(1, fallback_cpu_count or os.cpu_count() or 1)))
+
+
+def _topo_worker_lists(topo: Any) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    return (
+        tuple(getattr(topo, "physical_worker_cpus", None) or getattr(topo, "physical_cpus", ()) or ()),
+        tuple(getattr(topo, "smt_worker_cpus", None) or getattr(topo, "smt_cpus", ()) or ()),
+    )
 
 
 def build_cpu_plan(
-    allowed_cpus: tuple[int, ...] | list[int] | set[int] | None,
-    launch_spec: Any | None = None,
-    *,
-    profile: str = "throughput",
-    sysfs_cpu_root: str = "/sys/devices/system/cpu",
+    allowed_cpus: tuple[int, ...] | list[int] | set[int] | None, launch_spec: Any | None = None, *,
+    profile: str = "throughput", sysfs_cpu_root: str = "/sys/devices/system/cpu",
 ) -> CpuPlan:
     topo = getattr(launch_spec, "topology", None) if launch_spec is not None else None
     if allowed_cpus:
         allowed_tuple = tuple(sorted(set(allowed_cpus)))
     elif topo is not None and not hasattr(os, "sched_getaffinity"):
-        t_orch = getattr(topo, "orchestrator_cpu", None)
-        t_phys = tuple(getattr(topo, "physical_worker_cpus", None) or getattr(topo, "physical_cpus", ()) or ())
-        t_smt = tuple(getattr(topo, "smt_worker_cpus", None) or getattr(topo, "smt_cpus", ()) or ())
-        t_all = sorted({*([int(t_orch)] if isinstance(t_orch, int) else []), *t_phys, *t_smt})
-        allowed_tuple = tuple(t_all) if t_all else capture_initial_allowed_cpus()
+        t_orch, (t_phys, t_smt) = getattr(topo, "orchestrator_cpu", None), _topo_worker_lists(topo)
+        allowed_tuple = tuple(sorted({*([int(t_orch)] if isinstance(t_orch, int) else []), *t_phys, *t_smt})) or capture_initial_allowed_cpus()
     else:
         allowed_tuple = capture_initial_allowed_cpus()
-    if not allowed_tuple:
-        allowed_tuple = (0,)
+    allowed_tuple = allowed_tuple or (0,)
     allowed_set = set(allowed_tuple)
-    repro = str(profile).strip().lower() in REPRO_PROFILES
     if topo is None:
         topo = discover_cpu_topology(sysfs_cpu_root=sysfs_cpu_root, allowed_cpus=allowed_set, fallback_cpu_count=max(allowed_tuple) + 1)
 
     raw_orch = getattr(topo, "orchestrator_cpu", None)
     orch_cpu: int | None = int(raw_orch) if (isinstance(raw_orch, int) and raw_orch in allowed_set) else allowed_tuple[0]
-    raw_phys = tuple(getattr(topo, "physical_worker_cpus", None) or getattr(topo, "physical_cpus", ()) or ())
-    raw_smt = tuple(getattr(topo, "smt_worker_cpus", None) or getattr(topo, "smt_cpus", ()) or ())
-
-    phys = tuple(c for c in raw_phys if c in allowed_set and (len(allowed_tuple) == 1 or c != orch_cpu))
-    smt = () if repro else tuple(c for c in raw_smt if c in allowed_set and (len(allowed_tuple) == 1 or c != orch_cpu))
-    if not phys:
-        phys = tuple(c for c in allowed_tuple if len(allowed_tuple) == 1 or c != orch_cpu) or allowed_tuple
-    worker_cpus = tuple(dict.fromkeys(phys + smt)) or allowed_tuple
-    return CpuPlan(
-        allowed_cpus=allowed_tuple,
-        orchestrator_cpu=orch_cpu,
-        worker_cpus=worker_cpus,
-        physical_worker_cpus=phys,
-        smt_worker_cpus=smt,
-    )
+    raw_phys, raw_smt = _topo_worker_lists(topo)
+    keep = lambda cs: tuple(c for c in cs if c in allowed_set and (len(allowed_tuple) == 1 or c != orch_cpu))
+    phys = keep(raw_phys) or keep(allowed_tuple) or allowed_tuple
+    smt = () if str(profile).strip().lower() in REPRO_PROFILES else keep(raw_smt)
+    return CpuPlan(allowed_tuple, orch_cpu, tuple(dict.fromkeys(phys + smt)) or allowed_tuple, phys, smt)
 
 
 def set_process_tree_affinity(pid: int, cpus: set[int]) -> int:
@@ -437,7 +456,7 @@ def set_process_tree_affinity(pid: int, cpus: set[int]) -> int:
             pinned += 1
         except OSError:
             pass
-    if pinned == 0:
+    if pinned == 0 and tids:
         try:
             os.sched_setaffinity(pid, cpus)
             return 1
@@ -451,25 +470,21 @@ def resolve_lean_sysroot(project_dir: str, env: dict[str, str]) -> str:
         return os.path.realpath(existing)
     try:
         p = subprocess.run(["lean", "--print-prefix"], cwd=project_dir, env=env, capture_output=True, text=True, timeout=10, check=True)
-        if os.path.isdir(p.stdout.strip()):
-            return os.path.realpath(p.stdout.strip())
+        if os.path.isdir(out := p.stdout.strip()):
+            return os.path.realpath(out)
     except (OSError, subprocess.SubprocessError):
         pass
     return ""
 
 
 def resolve_lake_env_once(project_dir: str, *, allowlist_only: bool = True) -> dict[str, str]:
-    raw_env: dict[str, str] = {}
     try:
         p0 = subprocess.run(["lake", "env", "env", "-0"], cwd=project_dir, capture_output=True, timeout=30, check=True)
         entries = [x.decode("utf-8", errors="surrogateescape") for x in p0.stdout.split(b"\0") if b"=" in x]
     except (OSError, subprocess.SubprocessError):
         p = subprocess.run(["lake", "env", "printenv"], cwd=project_dir, capture_output=True, text=True, timeout=30, check=True)
         entries = [ln for ln in p.stdout.splitlines() if "=" in ln]
-    for item in entries:
-        k, v = item.split("=", 1)
-        raw_env[k] = v
-
+    raw_env = dict(item.split("=", 1) for item in entries)
     env = {k: v for k, v in raw_env.items() if k in ALLOWED_BASE_ENV_KEYS or k.startswith("MIMALLOC_")} if allowlist_only else raw_env
     if "LEAN_PATH" in env:
         parts = [os.path.realpath(p) if os.path.exists(p) else p for e in env["LEAN_PATH"].split(":") if e for p in (e if os.path.isabs(e) else os.path.join(project_dir, e),)]
@@ -484,8 +499,7 @@ def resolve_lake_env_once(project_dir: str, *, allowlist_only: bool = True) -> d
 def resolve_dynlib_paths(raw_spec: str, project_dir: str, *, expected_githash: str | None = None) -> tuple[list[str], bool]:
     if not (entries := [p.strip() for p in raw_spec.split(":") if p.strip()]):
         return [], True
-    mathlib_rev = read_manifest_mathlib_rev(project_dir)
-    out, seen, all_valid = [], set(), True
+    mathlib_rev, out, seen, all_valid = read_manifest_mathlib_rev(project_dir), [], set(), True
     for raw in entries:
         joined = raw if os.path.isabs(raw) else os.path.join(project_dir, raw)
         if not os.path.isfile(joined):
@@ -496,9 +510,7 @@ def resolve_dynlib_paths(raw_spec: str, project_dir: str, *, expected_githash: s
         if (meta_p := Path(canon + ".meta.json")).is_file():
             try:
                 meta = json.loads(meta_p.read_text(encoding="utf-8"))
-                if (expected_githash and meta.get("lean_githash") and meta["lean_githash"] != expected_githash) or (
-                    mathlib_rev and meta.get("mathlib_rev") and meta["mathlib_rev"] != mathlib_rev
-                ):
+                if (expected_githash and meta.get("lean_githash") and meta["lean_githash"] != expected_githash) or (mathlib_rev and meta.get("mathlib_rev") and meta["mathlib_rev"] != mathlib_rev):
                     all_valid = False
                     continue
             except (OSError, json.JSONDecodeError):
@@ -514,7 +526,7 @@ def compute_dynlib_fingerprint(paths: list[str]) -> str | None:
         return None
     h = hashlib.blake2b(digest_size=12)
     for p in existing:
-        if (d := _file_digest(p, digest_size=32)) is None:
+        if (d := file_digest(p, digest_size=32)) is None:
             return None
         h.update(os.path.basename(p).encode("utf-8") + d)
     return h.hexdigest()
@@ -535,17 +547,12 @@ def _probe_ndjson_live(
             try:
                 c_r, c_w = os.pipe()
                 os.set_inheritable(c_r, True)
-                probe_env["LEAN_REPL_CANCEL_FD"] = str(c_r)
-                pass_fds = (c_r,)
+                probe_env["LEAN_REPL_CANCEL_FD"], pass_fds = str(c_r), (c_r,)
             except OSError:
                 c_r = c_w = None
-        proc = subprocess.Popen(
-            cmd, cwd=project_dir, env=probe_env, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1, pass_fds=pass_fds,
-        )
+        proc = subprocess.Popen(cmd, cwd=project_dir, env=probe_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1, pass_fds=pass_fds)
         safe_close_fds(c_r)
-        c_r = None
-        deadline = time.monotonic() + 10.0
+        c_r, deadline = None, time.monotonic() + 10.0
 
         def exchange(obj: dict[str, Any]) -> dict[str, Any] | None:
             assert proc is not None and proc.stdin and proc.stdout
@@ -561,20 +568,13 @@ def _probe_ndjson_live(
 
         rid_opt = lambda s: {"rid": s} if expect_rid else {}
         r1 = exchange({"cmd": "def _probe1 : Nat := 1", **rid_opt("probe-1")})
-        r2 = exchange({
-            "cmd": "def _probe2 : Nat := 2", "env": 0, **rid_opt("probe-2"),
-            **({"ephemeral": True} if expect_ephemeral else {}),
-            **({"infotree": "failure_goals"} if expect_failure_goals else {}),
-        })
+        r2 = exchange({"cmd": "def _probe2 : Nat := 2", "env": 0, **rid_opt("probe-2"), **({"ephemeral": True} if expect_ephemeral else {}), **({"infotree": "failure_goals"} if expect_failure_goals else {})})
         if not (r1 and r2 and type(r1.get("env")) is int and type(r2.get("env")) is int):
             return (False,) * 7
 
         eph_ok = expect_ephemeral and r1["env"] == 0 and r2["env"] == 0
-        if eph_ok and expect_stats:
-            rs = exchange({"stats": True, **rid_opt("probe-st")})
-            if rs is not None and type(rs.get("cmdStatesSize")) is int and rs["cmdStatesSize"] != 1:
-                eph_ok = False
-
+        if eph_ok and expect_stats and (rs := exchange({"stats": True, **rid_opt("probe-st")})) is not None and type(rs.get("cmdStatesSize")) is int and rs["cmdStatesSize"] != 1:
+            eph_ok = False
         rid_ok = expect_rid and r1.get("rid") == "probe-1" and r2.get("rid") == "probe-2"
         hb_ok = expect_heartbeats and type(r1.get("heartbeats")) is int and type(r2.get("heartbeats")) is int
         fg_ok = expect_failure_goals and r2.get("infotree") == []
@@ -629,19 +629,15 @@ def probe_repl_capabilities(repl_bin: str, env: dict[str, str], project_dir: str
         out = (p.stdout or "").strip()
         if p.returncode == 0 and out.startswith("{") and isinstance(caps_obj := json.loads(out), dict) and caps_obj.get("repl_capabilities") is True:
             adv = {
-                "ephemeral": bool(caps_obj.get("ephemeral")),
-                "rid": bool(caps_obj.get("rid") or caps_obj.get("rid_echo")),
-                "heartbeats": bool(caps_obj.get("heartbeats")),
+                "ephemeral": bool(caps_obj.get("ephemeral")), "rid": bool(caps_obj.get("rid") or caps_obj.get("rid_echo")),
+                "heartbeats": bool(caps_obj.get("heartbeats")), "cancel_fd": bool(caps_obj.get("cancel_fd")),
                 "failure_goals": bool(caps_obj.get("failure_goals") or caps_obj.get("infotree_failure_goals")),
-                "cancel_fd": bool(caps_obj.get("cancel_fd")),
             }
             flags.update(
-                load_dynlib=bool(caps_obj.get("load_dynlib")),
+                load_dynlib=bool(caps_obj.get("load_dynlib")), leak_env=bool(caps_obj.get("leak_env")),
                 fast_sorry_scan=bool(caps_obj.get("fast_sorry_scan") or caps_obj.get("fast_sorry_prefilter")),
-                leak_env=bool(caps_obj.get("leak_env")),
                 prefix_cache=(not repro_mode) and bool(caps_obj.get("prefix_cache")),
-                sync_elab=bool(caps_obj.get("sync_elab")),
-                deferred_drop=bool(caps_obj.get("deferred_drop")),
+                sync_elab=bool(caps_obj.get("sync_elab")), deferred_drop=bool(caps_obj.get("deferred_drop")),
             )
             if dynlibs_valid and dynlib_paths and isinstance(gh := caps_obj.get("lean_githash"), str) and gh:
                 dynlib_paths, dynlibs_valid = resolve_dynlib_paths(raw_dynlibs, project_dir, expected_githash=gh)
@@ -665,13 +661,11 @@ def probe_repl_capabilities(repl_bin: str, env: dict[str, str], project_dir: str
     try:
         sysroot = clean_env.get("LEAN_SYSROOT", "")
         cand_lean = os.path.join(sysroot, "bin", "lean") if sysroot else ""
-        lean_bin = cand_lean if (cand_lean and os.path.isfile(cand_lean)) else "lean"
-        p_lean = subprocess.run([lean_bin, "--help"], cwd=project_dir, env=clean_env, input="", capture_output=True, text=True, timeout=5)
+        p_lean = subprocess.run([cand_lean if (cand_lean and os.path.isfile(cand_lean)) else "lean", "--help"], cwd=project_dir, env=clean_env, input="", capture_output=True, text=True, timeout=5)
         txt = f"{p_lean.stdout or ''}\n{p_lean.stderr or ''}"
         flags["native_header_snapshots"] = p_lean.returncode == 0 and "--incr-header-save" in txt and "--incr-load" in txt
     except (OSError, subprocess.SubprocessError):
         pass
-
     flags["bwrap_available"] = bool(shutil.which("bwrap"))
     return ReplCapabilities(**flags)
 
@@ -711,7 +705,6 @@ def get_repl_launch_spec(
         env.setdefault(mk, os.environ.get(mk, mv))
     if mimalloc_env:
         env.update({k: str(v) for k, v in mimalloc_env.items()})
-
     env.pop("LEAN_REPL_CANCEL_FD", None)
     repro_mode = is_repro_profile()
     prefix_disabled = repro_mode or os.environ.get("LEAN_SERVER_PREFIX_CACHE", "1").strip().lower() in _OFF_TOKENS
@@ -741,11 +734,10 @@ def get_repl_launch_spec(
     any_lib_huge = False
     if caps.native_tactics and precompiled_so and not repro_mode:
         resolved_libs, ok_libs = resolve_dynlib_paths(precompiled_so, real_project)
-        if ok_libs:
-            for lib_p in resolved_libs:
-                exec_lib, lib_huge = resolve_hugetext_path(lib_p, require_exec=False)
-                arg_list.extend(["--load-dynlib", exec_lib])
-                any_lib_huge = any_lib_huge or lib_huge
+        for lib_p in (resolved_libs if ok_libs else ()):
+            exec_lib, lib_huge = resolve_hugetext_path(lib_p, require_exec=False)
+            arg_list.extend(["--load-dynlib", exec_lib])
+            any_lib_huge = any_lib_huge or lib_huge
     return ReplLaunchSpec(
         project_dir=real_project, repl_bin=exec_repl, lean_toolchain=read_lean_toolchain(real_project),
         lean_sysroot=env.get("LEAN_SYSROOT", ""), workspace_fingerprint=fp, args=tuple(arg_list),

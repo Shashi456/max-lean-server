@@ -21,9 +21,7 @@ _is_ident_cont = lambda ch: _is_ascii_start(ch) or ("0" <= ch <= "9") or ch in (
 
 
 class RoutingMode(str, Enum):
-    CACHED_HEADER = "cached_header"
-    EMPTY_HEADER = "empty_header"
-    WHOLE_FILE_FRESH = "whole_file_fresh"
+    CACHED_HEADER, EMPTY_HEADER, WHOLE_FILE_FRESH = "cached_header", "empty_header", "whole_file_fresh"
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,20 +52,13 @@ class ParsedSnippet:
     body_col_offset: int
 
     @property
-    def imports(self) -> tuple[str, ...]:
-        return tuple(c.module if c.is_plain_import else c.format_canonical() for c in self.import_clauses)
-
+    def imports(self) -> tuple[str, ...]: return tuple(c.module if c.is_plain_import else c.format_canonical() for c in self.import_clauses)
     @property
-    def is_empty_header(self) -> bool:
-        return self.routing_mode == RoutingMode.EMPTY_HEADER
-
+    def is_empty_header(self) -> bool: return self.routing_mode == RoutingMode.EMPTY_HEADER
     @property
-    def is_whole_file_fresh(self) -> bool:
-        return self.routing_mode == RoutingMode.WHOLE_FILE_FRESH
-
+    def is_whole_file_fresh(self) -> bool: return self.routing_mode == RoutingMode.WHOLE_FILE_FRESH
     @property
-    def is_canonical_mathlib(self) -> bool:
-        return self.routing_mode == RoutingMode.CACHED_HEADER and len(self.import_clauses) == 1 and self.import_clauses[0].is_plain_import and self.import_clauses[0].module == "Mathlib"
+    def is_canonical_mathlib(self) -> bool: return self.routing_mode == RoutingMode.CACHED_HEADER and len(self.import_clauses) == 1 and self.import_clauses[0].is_plain_import and self.import_clauses[0].module == "Mathlib"
 
     def is_mathlib_closure_equivalent(self, mathlib_closure: Collection[str] | None = None) -> bool:
         if self.routing_mode != RoutingMode.CACHED_HEADER or not self.import_clauses or not all(c.is_plain_import for c in self.import_clauses) or self.import_clauses[0].module != "Mathlib":

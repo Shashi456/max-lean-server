@@ -6,15 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-RLOutcome = Literal[
-    "accepted",
-    "rejected",
-    "invalid_export",
-    "resource_limit",
-    "cancelled",
-    "infra_error",
-    "stale_spec",
-]
+RLOutcome = Literal["accepted", "rejected", "invalid_export", "resource_limit", "cancelled", "infra_error", "stale_spec"]
 RLLimitKind = Literal["heartbeats", "rec_depth", "wall_clock", "memory"]
 DEFAULT_ALLOWED_AXIOMS: tuple[str, ...] = ("propext", "Quot.sound", "Classical.choice")
 NameInput = str | list[str | int | dict[str, str]]

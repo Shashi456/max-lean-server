@@ -31,8 +31,7 @@ except ImportError:  # pragma: no cover
                 self._log.addHandler(logging.StreamHandler(sys.stderr))
             self._log.setLevel(logging.INFO)
 
-        def remove(self, *_: Any, **__: Any) -> None:
-            self._log.handlers.clear()
+        def remove(self, *_: Any, **__: Any) -> None: self._log.handlers.clear()
 
         def add(self, sink: Any = sys.stderr, *, level: str = "INFO", **__: Any) -> int:
             if hasattr(sink, "write"):
@@ -44,11 +43,11 @@ except ImportError:  # pragma: no cover
             if self._log.isEnabledFor(lvl):
                 self._log.log(lvl, str(msg).format(*args) if args else str(msg), exc_info=exc_info)
 
-        def debug(self, msg: Any, *args: Any, **__: Any) -> None: self._emit(logging.DEBUG, msg, *args)
-        def info(self, msg: Any, *args: Any, **__: Any) -> None: self._emit(logging.INFO, msg, *args)
-        def warning(self, msg: Any, *args: Any, **__: Any) -> None: self._emit(logging.WARNING, msg, *args)
-        def error(self, msg: Any, *args: Any, **__: Any) -> None: self._emit(logging.ERROR, msg, *args)
-        def exception(self, msg: Any, *args: Any, **__: Any) -> None: self._emit(logging.ERROR, msg, *args, exc_info=True)
+        def debug(self, m: Any, *a: Any, **__: Any) -> None: self._emit(logging.DEBUG, m, *a)
+        def info(self, m: Any, *a: Any, **__: Any) -> None: self._emit(logging.INFO, m, *a)
+        def warning(self, m: Any, *a: Any, **__: Any) -> None: self._emit(logging.WARNING, m, *a)
+        def error(self, m: Any, *a: Any, **__: Any) -> None: self._emit(logging.ERROR, m, *a)
+        def exception(self, m: Any, *a: Any, **__: Any) -> None: self._emit(logging.ERROR, m, *a, exc_info=True)
 
     logger = _StdlibLogger()  # type: ignore[assignment]
 
@@ -74,33 +73,23 @@ def _parse_dotenv_file(path: Path) -> dict[str, str]:
     try:
         real_key = os.path.realpath(path)
         st = os.stat(real_key)
-    except OSError:
-        return {}
-    cached = _DOTENV_CACHE.get(real_key)
-    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-        return cached[2]
-    parsed: dict[str, str] = {}
-    try:
+        if (cached := _DOTENV_CACHE.get(real_key)) is not None and cached[:2] == (st.st_mtime_ns, st.st_size):
+            return cached[2]
         raw_txt = Path(real_key).read_text(encoding="utf-8")
     except OSError:
         return {}
+    parsed: dict[str, str] = {}
     for raw_ln in raw_txt.splitlines():
-        ln = raw_ln.strip()
-        if not ln or ln.startswith("#"):
+        if not (ln := raw_ln.strip()) or ln.startswith("#"):
             continue
         if ln.startswith("export ") and "=" in ln[7:]:
             ln = ln[7:].strip()
         if "=" not in ln:
             continue
-        k, v = ln.split("=", 1)
-        k = k.strip()
+        k, v = (p.strip() for p in ln.split("=", 1))
         if not k:
             continue
-        v = v.strip()
-        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-            v = v[1:-1]
-        elif " #" in v:
-            v = v.split(" #", 1)[0].rstrip()
+        v = v[1:-1] if (len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"')) else (v.split(" #", 1)[0].rstrip() if " #" in v else v)
         parsed[k] = v
     _DOTENV_CACHE[real_key] = (st.st_mtime_ns, st.st_size, parsed)
     return parsed
@@ -115,24 +104,18 @@ def get_env(key: str, default: str | None = None) -> str | None:
     return default
 
 
-def is_valid_env_id(val: Any) -> bool:
-    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+def env_str(key: str, default: str = "") -> str: return (get_env(key) or default).strip()
+def env_bool(key: str, default: bool = False) -> bool: return default if not (raw := (get_env(key) or "").strip().lower()) else (raw not in ENV_OFF_TOKENS)
+def env_int(key: str, default: int) -> int: return int(raw) if (raw := (get_env(key) or "").strip()) else default
+def env_float(key: str, default: float) -> float: return float(raw) if (raw := (get_env(key) or "").strip()) else default
+def opt_int(val: Any) -> int | None: return val if isinstance(val, int) and not isinstance(val, bool) else None
+def is_valid_env_id(val: Any) -> bool: return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
 
-class LeanError(Exception):
-    pass
-
-
-class ReplError(Exception):
-    pass
-
-
-class NoAvailableReplError(Exception):
-    pass
-
-
-class StaleWorkerFrameError(ReplError):
-    pass
+class LeanError(Exception): pass
+class ReplError(Exception): pass
+class NoAvailableReplError(Exception): pass
+class StaleWorkerFrameError(ReplError): pass
 
 
 class Environment(str, Enum):
