@@ -246,12 +246,15 @@ class TestStep11ServerUpgrades(unittest.IsolatedAsyncioTestCase):
             p_stale, ok_stale = resolve_hugetext_path(str(repl), str(hdir), require_exec=True)
             self.assertEqual((p_stale, ok_stale), (str(repl), False))
 
-            # 4. BOLTed binary in HugeText dir with matching .src_b2b sidecar -> accepted; invalidated if source changes!
+            # 4. BOLTed binary in HugeText dir with dual-digest .src_b2b sidecar -> accepted; legacy 1-token or mismatched sidecar rejected!
             src_b2b = hashlib.blake2b(repl.read_bytes(), digest_size=16).hexdigest()
+            bin_b2b = hashlib.blake2b((hdir / "repl").read_bytes(), digest_size=16).hexdigest()
             (hdir / "repl.src_b2b").write_text(src_b2b + "\n", encoding="ascii")
+            self.assertEqual(resolve_hugetext_path(str(repl), str(hdir), require_exec=True), (str(repl), False))
+            (hdir / "repl.src_b2b").write_text(f"{src_b2b} {bin_b2b}\n", encoding="ascii")
             p_bolt, ok_bolt = resolve_hugetext_path(str(repl), str(hdir), require_exec=True)
             self.assertEqual((p_bolt, ok_bolt), (str(hdir / "repl"), True))
-            (hdir / "repl.src_b2b").write_text("0" * 32 + "\n", encoding="ascii")
+            (hdir / "repl.src_b2b").write_text(f"{'0' * 32} {bin_b2b}\n", encoding="ascii")
             self.assertEqual(resolve_hugetext_path(str(repl), str(hdir), require_exec=True), (str(repl), False))
 
             # 4b. LEAN_SERVER_HUGETEXT_REPL probes exec_repl capabilities directly and fails soft if broken!

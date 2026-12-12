@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import os
 import re
 import shutil
 import subprocess
@@ -28,6 +29,10 @@ COLD_DEF_RE = re.compile(
     r"(?m)^(?P<prefix>[ \t]*(?:(?:extern|LEAN_EXPORT|LEAN_COLD|LEAN_NOINLINE)\s+)*void\s+)"
     r"lean_dec_ref_cold\s*\(\s*(?:lean_object\s*\*|lean_obj_arg)\s*(?P<param>[A-Za-z_][A-Za-z0-9_]*)\s*\)\s*(?:noexcept\s*)?\{"
 )
+STOCK_DEF_RE = re.compile(
+    r"(?m)^LEAN_FRC_NOINLINE_COLD static void lean_dec_ref_cold_stock\(lean_object \* (?P<param>[A-Za-z_][A-Za-z0-9_]*)\) \{"
+)
+HUNK_HDR_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def strip_comments_and_strings(text: str) -> str:
@@ -164,56 +169,168 @@ def git_output(repo_dir: Path, *args: str) -> str | None:
         return None
 
 
+def untransform_object_cpp_for_check(patched_text: str) -> str | None:
+    if INCLUDE_DIRECTIVE not in patched_text or WRAPPER_MARKER not in patched_text:
+        return None
+    stripped = patched_text.replace(INCLUDE_DIRECTIVE + "\n", "", 1)
+    masked = strip_comments_and_strings(stripped)
+    sm = STOCK_DEF_RE.search(masked)
+    cm = COLD_DEF_RE.search(masked)
+    if sm is None or cm is None or sm.start() >= cm.start():
+        return None
+    stock_open = sm.end() - 1
+    stock_close = find_matching_brace(masked, stock_open)
+    wrap_open = cm.end() - 1
+    wrap_close = find_matching_brace(masked, wrap_open)
+    if stock_close is None or wrap_close is None or stock_close >= cm.start():
+        return None
+    orig_header = stripped[cm.start() : wrap_open]
+    cand = stripped[: sm.start()] + orig_header + stripped[stock_open : stock_close + 1] + stripped[wrap_close + 1 :]
+    try:
+        return cand if transform_object_cpp(cand) == patched_text else None
+    except ValueError:
+        return None
+
+
+def format_unified_lines(diff_iter) -> str:
+    out: list[str] = []
+    for ln in diff_iter:
+        if ln.endswith("\n"):
+            out.append(ln)
+        else:
+            out.append(ln + "\n\\ No newline at end of file\n")
+    return "".join(out)
+
+
 def build_manifest_patch(header_text: str, old_obj: str, new_obj: str) -> str:
     chunks: list[str] = []
-    hdr_diff = list(
+    hdr_body = format_unified_lines(
         difflib.unified_diff([], header_text.splitlines(keepends=True), "/dev/null", f"b/{HEADER_REL_DEST.as_posix()}")
     )
-    if hdr_diff:
+    if hdr_body:
         chunks.append(
-            f"diff --git a/{HEADER_REL_DEST.as_posix()} b/{HEADER_REL_DEST.as_posix()}\nnew file mode 100644\n"
-            + "".join(hdr_diff)
+            f"diff --git a/{HEADER_REL_DEST.as_posix()} b/{HEADER_REL_DEST.as_posix()}\nnew file mode 100644\n" + hdr_body
         )
-    obj_diff = list(
+    obj_body = format_unified_lines(
         difflib.unified_diff(old_obj.splitlines(keepends=True), new_obj.splitlines(keepends=True), f"a/{TARGET_REL_PATH}", f"b/{TARGET_REL_PATH}")
     )
-    if obj_diff:
-        chunks.append(f"diff --git a/{TARGET_REL_PATH} b/{TARGET_REL_PATH}\n" + "".join(obj_diff))
+    if obj_body:
+        chunks.append(f"diff --git a/{TARGET_REL_PATH} b/{TARGET_REL_PATH}\n" + obj_body)
     return "".join(chunks)
 
 
+def parse_unified_patch_hunks(patch_text: str) -> dict[str, list[tuple[int, int, list[str]]]] | None:
+    files: dict[str, list[tuple[int, int, list[str]]]] = {}
+    cur_path: str | None = None
+    cur_hunk: tuple[int, int, list[str]] | None = None
+    for ln in patch_text.splitlines(keepends=True):
+        if m := re.match(r"^diff --git a/(\S+) b/(\S+)\r?\n?$", ln):
+            if m.group(1) != m.group(2):
+                return None
+            cur_path = m.group(2)
+            files.setdefault(cur_path, [])
+            cur_hunk = None
+        elif cur_path is not None and cur_hunk is None and (
+            ln.startswith("new file mode ") or ln.startswith("index ") or ln.startswith("--- ") or ln.startswith("+++ ")
+        ):
+            continue
+        elif cur_path is not None and (hm := HUNK_HDR_RE.match(ln)):
+            new_start = int(hm.group(3))
+            new_count = int(hm.group(4)) if hm.group(4) is not None else 1
+            cur_hunk = (new_start, new_count, [])
+            files[cur_path].append(cur_hunk)
+        elif cur_hunk is not None and ln[:1] in (" ", "+", "-"):
+            cur_hunk[2].append(ln)
+        elif cur_hunk is not None and ln.startswith("\\ No newline at end of file"):
+            if cur_hunk[2]:
+                cur_hunk[2][-1] = cur_hunk[2][-1].rstrip("\r\n")
+        else:
+            return None
+    return files if files else None
+
+
+def reverse_file_hunks(cur_text: str, hunks: list[tuple[int, int, list[str]]]) -> str | None:
+    cur_lines = cur_text.splitlines(keepends=True)
+    out: list[str] = []
+    cursor = 0
+    for new_start, new_count, hlines in hunks:
+        idx = (new_start - 1) if new_count > 0 else new_start
+        if idx < cursor or idx > len(cur_lines):
+            return None
+        out.extend(cur_lines[cursor:idx])
+        pos = idx
+        seen_new = 0
+        for hl in hlines:
+            tag, body = hl[0], hl[1:]
+            if tag == " ":
+                if pos >= len(cur_lines) or cur_lines[pos] != body:
+                    return None
+                out.append(body)
+                pos += 1
+                seen_new += 1
+            elif tag == "+":
+                if pos >= len(cur_lines) or cur_lines[pos] != body:
+                    return None
+                pos += 1
+                seen_new += 1
+            elif tag == "-":
+                out.append(body)
+            else:
+                return None
+        if seen_new != new_count:
+            return None
+        cursor = pos
+    out.extend(cur_lines[cursor:])
+    return "".join(out)
+
+
+def write_text_atomic(path: Path, content: str) -> None:
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def revert_tree(repo_dir: Path, patch_file: Path, expected_header_bytes: bytes) -> int:
-    allowed = {HEADER_REL_DEST.as_posix(), TARGET_REL_PATH}
+    hdr_rel = HEADER_REL_DEST.as_posix()
+    allowed = {hdr_rel, TARGET_REL_PATH}
     hdr = repo_dir / HEADER_REL_DEST
-    if patch_file.is_file():
-        touched = {
-            p
-            for ln in patch_file.read_text(encoding="utf-8").splitlines()
-            if (m := re.match(r"^diff --git a/(\S+) b/(\S+)$", ln))
-            for p in (m.group(1), m.group(2))
-        }
-        if not touched or (touched - allowed):
-            print(f"ERROR: refusing to reverse {patch_file}; unexpected paths: {sorted(touched - allowed)}", file=sys.stderr)
-            return 3
-        chk = subprocess.run(["git", "-C", str(repo_dir), "apply", "--reverse", "--check", str(patch_file)], capture_output=True, text=True)
-        if chk.returncode != 0:
-            print(f"ERROR: patch does not reverse cleanly:\n{chk.stderr}", file=sys.stderr)
-            return 3
-        subprocess.run(["git", "-C", str(repo_dir), "apply", "--reverse", str(patch_file)], check=True)
-        print(f"Reversed fast-rc patch: {patch_file}")
-        return 0
+    obj_path = repo_dir / TARGET_REL_PATH
 
     if hdr.exists() and hdr.read_bytes() != expected_header_bytes:
         print(f"ERROR: refusing to unlink foreign {HEADER_REL_DEST}", file=sys.stderr)
         return 3
-    obj_path = repo_dir / TARGET_REL_PATH
-    base = git_output(repo_dir, "show", f"HEAD:{TARGET_REL_PATH}")
-    if base is not None and obj_path.is_file():
-        cur = obj_path.read_text(encoding="utf-8")
-        if cur not in (base, transform_object_cpp(base)):
-            print(f"ERROR: refusing to clobber unrelated edits in {TARGET_REL_PATH}", file=sys.stderr)
+
+    if patch_file.is_file():
+        hunks_by_file = parse_unified_patch_hunks(patch_file.read_text(encoding="utf-8"))
+        touched = set(hunks_by_file) if hunks_by_file else set()
+        if not touched or (touched - allowed) or TARGET_REL_PATH not in touched:
+            print(f"ERROR: refusing to reverse {patch_file}; unexpected paths: {sorted(touched - allowed)}", file=sys.stderr)
             return 3
-        obj_path.write_text(base, encoding="utf-8")
+        if not obj_path.is_file():
+            print(f"ERROR: missing {obj_path} required to reverse {patch_file}", file=sys.stderr)
+            return 3
+        restored = reverse_file_hunks(obj_path.read_text(encoding="utf-8"), hunks_by_file[TARGET_REL_PATH])
+        if restored is None or INCLUDE_DIRECTIVE in restored or WRAPPER_MARKER in restored:
+            print(f"ERROR: patch {patch_file} does not reverse cleanly on {TARGET_REL_PATH}", file=sys.stderr)
+            return 3
+        write_text_atomic(obj_path, restored)
+        if hdr.exists():
+            hdr.unlink()
+        print(f"Reversed fast-rc patch: {patch_file}")
+        return 0
+
+    base = git_output(repo_dir, "show", f"HEAD:{TARGET_REL_PATH}")
+    if base is None or not obj_path.is_file():
+        print(f"ERROR: cannot revert {TARGET_REL_PATH} without patch file {patch_file} or git HEAD baseline", file=sys.stderr)
+        return 3
+    cur = obj_path.read_text(encoding="utf-8")
+    if cur not in (base, transform_object_cpp(base)) or INCLUDE_DIRECTIVE in base:
+        print(f"ERROR: refusing to clobber unrelated edits in {TARGET_REL_PATH}", file=sys.stderr)
+        return 3
+    write_text_atomic(obj_path, base)
     if hdr.exists():
         hdr.unlink()
     print(f"Reverted {TARGET_REL_PATH} and removed {HEADER_REL_DEST}")
@@ -276,33 +393,35 @@ def main() -> int:
 
     current = obj_path.read_text(encoding="utf-8")
     base = git_output(repo_dir, "show", f"HEAD:{TARGET_REL_PATH}") if head is not None else None
+    if base is None:
+        for cand_patch in (out_patch, repo_dir / "applied_fast_rc.patch"):
+            if cand_patch.is_file():
+                parsed = parse_unified_patch_hunks(cand_patch.read_text(encoding="utf-8"))
+                if parsed and TARGET_REL_PATH in parsed:
+                    base = reverse_file_hunks(current, parsed[TARGET_REL_PATH])
+                    if base is not None:
+                        break
+    if base is None:
+        base = untransform_object_cpp_for_check(current)
+        if base is None and (INCLUDE_DIRECTIVE in current or WRAPPER_MARKER in current):
+            print(f"ERROR: {TARGET_REL_PATH} has modified fast-rc markers that do not match expected output", file=sys.stderr)
+            return 4
+        if base is None:
+            base = current
     hdr_synced = dest_header.is_file() and dest_header.read_bytes() == header_bytes
 
-    if base is not None:
-        try:
-            expected = transform_object_cpp(base)
-        except ValueError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 4
-        obj_patched = current == expected
-        if not obj_patched and current != base:
-            print(f"ERROR: {TARGET_REL_PATH} matches neither clean HEAD nor expected fast-rc output", file=sys.stderr)
-            return 4
-    else:
-        already = INCLUDE_DIRECTIVE in current and WRAPPER_MARKER in current and "lean_dec_ref_cold_stock" in current
-        base = current
-        if already:
-            expected, obj_patched = current, True
-        else:
-            try:
-                expected = transform_object_cpp(base)
-            except ValueError as exc:
-                print(f"ERROR: {exc}", file=sys.stderr)
-                return 4
-            obj_patched = False
+    try:
+        expected = transform_object_cpp(base)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 4
+    obj_patched = current == expected
+    if not obj_patched and current != base:
+        print(f"ERROR: {TARGET_REL_PATH} matches neither clean baseline nor expected fast-rc output", file=sys.stderr)
+        return 4
 
     if args.check:
-        ok = hdr_synced and obj_patched and (WRAPPER_MARKER in current)
+        ok = hdr_synced and obj_patched
         print(f"CHECK (fast-rc): header_synced={hdr_synced}, object_cpp_patched={obj_patched}")
         return 0 if ok else 1
 
@@ -313,10 +432,9 @@ def main() -> int:
     dest_header.parent.mkdir(parents=True, exist_ok=True)
     if not hdr_synced:
         shutil.copy2(src_header, dest_header)
+    write_text_atomic(out_patch, build_manifest_patch(header_bytes.decode("utf-8"), base, expected))
     if not obj_patched:
-        obj_path.write_text(expected, encoding="utf-8")
-    if head is not None or not obj_patched or not out_patch.is_file():
-        out_patch.write_text(build_manifest_patch(header_bytes.decode("utf-8"), base, expected), encoding="utf-8")
+        write_text_atomic(obj_path, expected)
     print(f"SUCCESS (fast-rc): wrapped lean_dec_ref_cold -> {out_patch}")
     return 0
 

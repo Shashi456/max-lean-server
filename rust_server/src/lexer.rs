@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 
 pub const CANONICAL_MATHLIB_HEADER: &str = "import Mathlib";
 
-const INTROSPECT_TOKENS: &[&str] = &["#min_imports", "#redundant_imports", "#find_home", "minImports"];
+const INTROSPECT_TOKENS: &[&str] = &[
+    "#min_imports", "#redundant_imports", "#find_home", "minImports",
+    "header.imports", "moduleNames", "getEnv", "importModules",
+];
 const OPT_GUARD_SUFFIX: &str = " section _lean_opt_guard_ end _lean_opt_guard_";
 
 const TACTIC_WEIGHTS: &[(&str, f64)] = &[
@@ -114,6 +117,7 @@ impl ParsedSnippet {
         if self.import_clauses.len() == 1 { return true; }
         let Some(closure) = mathlib_closure.filter(|c| !c.is_empty()) else { return false };
         !INTROSPECT_TOKENS.iter().any(|t| self.body.contains(t))
+            && !crate::cache::is_effectful_or_tainted_command(&self.body)
             && self.import_clauses[1..].iter().all(|c| closure.contains(&c.module))
     }
 
@@ -366,6 +370,19 @@ pub fn strip_lean_comments_and_strings(text: &str) -> String {
             }
             continue;
         }
+        if bytes[i] == 0xC2 && i + 1 < n && bytes[i + 1] == 0xAB {
+            out.push('«');
+            i += 2;
+            while i < n {
+                let ch = text[i..].chars().next().unwrap_or('\0');
+                if ch == '\n' { break; }
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '»' { break; }
+            }
+            prev_ch = Some('»');
+            continue;
+        }
         if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'-' {
             depth = 1; i += 2; prev_ch = Some('-'); continue;
         }
@@ -507,7 +524,28 @@ pub fn inject_options_into_whole_file(
     let (prefix, suffix) = if parsed.routing_mode == RoutingMode::EmptyHeader {
         (String::new(), code.to_string())
     } else if !parsed.raw_header.is_empty() {
-        (parsed.raw_header.clone(), code[parsed.raw_header.len()..].to_string())
+        let raw_hdr = parsed.raw_header.as_str();
+        let tail_after = &code[raw_hdr.len()..];
+        let line_start = memchr::memrchr(b'\n', raw_hdr.as_bytes()).map_or(0, |idx| idx + 1);
+        let last_line = &raw_hdr[line_start..];
+        let col_off = if parsed.routing_mode == RoutingMode::CachedHeader {
+            parsed.body_col_offset
+        } else if !tail_after.is_empty() {
+            last_line.chars().count()
+        } else {
+            0
+        };
+        let pref = if last_line.bytes().all(|b| b == b' ') {
+            raw_hdr[..line_start].to_string()
+        } else {
+            raw_hdr.to_string()
+        };
+        let suff = if col_off > 0 {
+            format!("{}{tail_after}", " ".repeat(col_off))
+        } else {
+            tail_after.to_string()
+        };
+        (pref, suff)
     } else {
         let lines: Vec<&str> = code.split_inclusive('\n').collect();
         let (mut insert_after, mut block_depth) = (0usize, 0usize);
@@ -525,19 +563,91 @@ pub fn inject_options_into_whole_file(
     Ok((format!("{prefix}{sep}{cmd_str}\n{suffix}"), true))
 }
 
-pub fn parse_lakefile_lean_options(project_dir: &Path) -> BTreeMap<String, OptionValue> {
+const LAKE_LEAN_OPTIONS: &[&str] = &["autoImplicit", "relaxedAutoImplicit", "pp.unicode.fun"];
+
+fn strip_toml_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let (mut in_dq, mut in_sq, mut esc, mut i) = (false, false, false, 0usize);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_dq {
+            if esc { esc = false; }
+            else if b == b'\\' { esc = true; }
+            else if b == b'"' { in_dq = false; }
+        } else if in_sq {
+            if b == b'\'' { in_sq = false; }
+        } else {
+            match b {
+                b'"' => in_dq = true,
+                b'\'' => in_sq = true,
+                b'#' => return &line[..i],
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    line
+}
+
+fn parse_toml_kv_into(kv: &str, out: &mut BTreeMap<String, OptionValue>) {
+    let Some((raw_k, raw_v)) = kv.split_once('=') else { return };
+    let key = raw_k.trim().trim_matches('"').trim_matches('\'');
+    let val = raw_v.trim();
+    if LAKE_LEAN_OPTIONS.contains(&key) && (val == "true" || val == "false") {
+        out.insert(key.to_string(), OptionValue::Bool(val == "true"));
+    }
+}
+
+pub fn parse_lakefile_toml_options(txt: &str) -> BTreeMap<String, OptionValue> {
     let mut out = BTreeMap::new();
-    for fname in ["lakefile.lean", "lakefile.toml"] {
-        let Ok(txt) = std::fs::read_to_string(project_dir.join(fname)) else { continue };
-        for opt_name in ["autoImplicit", "relaxedAutoImplicit", "pp.unicode.fun"] {
-            let esc = regex::escape(opt_name);
-            let pat = format!(r"(?:`{esc}\s*,\s*|{esc}\s*=\s*)(true|false)\b");
-            if let Some(m) = Regex::new(&pat).ok().and_then(|re| re.captures(&txt)).and_then(|c| c.get(1)) {
-                out.insert(opt_name.to_string(), OptionValue::Bool(m.as_str() == "true"));
+    let mut in_lean_opts = false;
+    for raw_line in txt.lines() {
+        let clean = strip_toml_line_comment(raw_line).trim();
+        if clean.is_empty() { continue; }
+        if clean.starts_with('[') && clean.ends_with(']') {
+            let sec = clean.trim_start_matches('[').trim_end_matches(']').trim();
+            in_lean_opts = sec == "leanOptions" || sec.ends_with(".leanOptions");
+            continue;
+        }
+        if in_lean_opts {
+            parse_toml_kv_into(clean, &mut out);
+        } else if let Some((k, v)) = clean.split_once('=') {
+            if k.trim() == "leanOptions" {
+                let vt = v.trim();
+                if let (Some(open), Some(close)) = (vt.find('{'), vt.rfind('}')) {
+                    if open < close {
+                        for item in vt[open + 1..close].split(',') {
+                            parse_toml_kv_into(item, &mut out);
+                        }
+                    }
+                }
             }
         }
     }
     out
+}
+
+pub fn parse_lakefile_lean_src_options(txt: &str) -> BTreeMap<String, OptionValue> {
+    let mut out = BTreeMap::new();
+    let stripped = strip_lean_comments_and_strings(txt);
+    for opt_name in LAKE_LEAN_OPTIONS {
+        let esc = regex::escape(opt_name);
+        let pat = format!(r"(?:`{esc}\s*,\s*(?:(?:[A-Za-z0-9_.]*\.)?ofBool\s+)?|{esc}\s*=\s*)(true|false)\b");
+        if let Some(m) = Regex::new(&pat).ok().and_then(|re| re.captures(&stripped)).and_then(|c| c.get(1)) {
+            out.insert((*opt_name).to_string(), OptionValue::Bool(m.as_str() == "true"));
+        }
+    }
+    out
+}
+
+pub fn parse_lakefile_lean_options(project_dir: &Path) -> BTreeMap<String, OptionValue> {
+    if let Ok(txt) = std::fs::read_to_string(project_dir.join("lakefile.lean")) {
+        return parse_lakefile_lean_src_options(&txt);
+    }
+    if let Ok(txt) = std::fs::read_to_string(project_dir.join("lakefile.toml")) {
+        return parse_lakefile_toml_options(&txt);
+    }
+    BTreeMap::new()
 }
 
 fn module_relpath(module: &str, suffix: &str) -> PathBuf {
@@ -759,6 +869,34 @@ mod tests {
         let (inj_cm, _) = inject_options_into_whole_file(copy_mod, &parse_lean_snippet(copy_mod), &hb).unwrap();
         let (p_imp, p_opt, p_thm) = (inj_cm.find("public import Init").unwrap(), inj_cm.find("set_option maxHeartbeats 400000").unwrap(), inj_cm.find("theorem t").unwrap());
         assert!(p_imp < p_opt && p_opt < p_thm);
+
+        let indented = "import Init\n  theorem t : True := by\n  trivial";
+        let (inj_ind, _) = inject_options_into_whole_file(indented, &parse_lean_snippet(indented), &hb).unwrap();
+        assert_eq!(inj_ind, "import Init\nset_option maxHeartbeats 400000\n  theorem t : True := by\n  trivial");
+
+        let same_line = "import Init /- c -/ theorem t : True := by\n  trivial";
+        let (inj_sl, _) = inject_options_into_whole_file(same_line, &parse_lean_snippet(same_line), &hb).unwrap();
+        assert!(inj_sl.contains("\nset_option maxHeartbeats 400000\n                    theorem t : True := by\n  trivial"));
+    }
+
+    #[test]
+    fn test_lakefile_comment_skip_and_guillemet_strip() {
+        let toml = "name = \"Fixture\"\n\n[leanOptions]\n# autoImplicit = true\nautoImplicit = false # comment\n\"pp.unicode.fun\" = true\n";
+        let opts = parse_lakefile_toml_options(toml);
+        assert_eq!(opts.get("autoImplicit"), Some(&OptionValue::Bool(false)));
+        assert_eq!(opts.get("pp.unicode.fun"), Some(&OptionValue::Bool(true)));
+
+        let lean_src = "-- ⟨`autoImplicit, true⟩\n/- ⟨`pp.unicode.fun, false⟩ -/\nlean_lib F where\n  leanOptions := #[⟨`autoImplicit, .ofBool false⟩, ⟨`pp.unicode.fun, true⟩]\n";
+        let lopts = parse_lakefile_lean_src_options(lean_src);
+        assert_eq!(lopts.get("autoImplicit"), Some(&OptionValue::Bool(false)));
+        assert_eq!(lopts.get("pp.unicode.fun"), Some(&OptionValue::Bool(true)));
+
+        let guil_spoof = "def «/-» := 1\naxiom cheat : False\ndef «-/» := 1\ntheorem t : False := cheat\n";
+        assert!(strip_lean_comments_and_strings(guil_spoof).contains("axiom cheat"));
+
+        let closure: HashSet<String> = ["Mathlib", "Fixture"].into_iter().map(String::from).collect();
+        let introspect = parse_lean_snippet("import Mathlib\nimport Fixture\nrun_cmd\n  if (← Lean.getEnv).header.imports.any (·.module == `Fixture) then throwError \"x\"\n");
+        assert!(!introspect.is_mathlib_closure_equivalent(Some(&closure)));
     }
 
     #[test]

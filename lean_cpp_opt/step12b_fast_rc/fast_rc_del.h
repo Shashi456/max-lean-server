@@ -4,6 +4,7 @@ Released under Apache 2.0 license as described in the file LICENSE.
 
 Single-threaded LIFO fast path for lean_dec_ref_cold (LEAN_MIMALLOC && !LEAN_LAZY_RC).
 Delegates MT (m_rc < 0), exotic tags, stack overflows, and non-mimalloc/lazy-RC builds to stock_cold.
+External finalizers follow Lean's C ABI and must not throw; sibling teardown order is unspecified.
 */
 #pragma once
 
@@ -35,7 +36,14 @@ namespace fast_rc {
 
 constexpr unsigned kStackCap = 256;
 
-// Omits `noexcept` to preserve exception unwinding across external finalizers.
+LEAN_FRC_INLINE int load_rc_relaxed(lean_object * o) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(&o->m_rc, __ATOMIC_RELAXED);
+#else
+    return lean_internal_get_rc(o);
+#endif
+}
+
 template <typename FreeSmallFn, typename FreeBigFn, typename StockColdFn>
 LEAN_FRC_INLINE void dec_child_st_or_delegate(
     lean_object * c,
@@ -43,9 +51,9 @@ LEAN_FRC_INLINE void dec_child_st_or_delegate(
     unsigned & sp,
     FreeSmallFn && free_small,
     FreeBigFn && free_big,
-    StockColdFn && stock_cold) {
+    StockColdFn && stock_cold) noexcept {
     if (lean_is_scalar(c)) return;
-    int rc = lean_internal_get_rc(c);
+    int rc = load_rc_relaxed(c);
     if (LEAN_FRC_LIKELY(rc > 1)) {
         lean_internal_sub_rc(c, 1);
     } else if (LEAN_FRC_LIKELY(rc == 1)) {
@@ -75,13 +83,13 @@ void dec_ref_cold_fast(
     lean_object * o,
     FreeSmallFn && free_small,
     FreeBigFn && free_big,
-    StockColdFn && stock_cold) {
+    StockColdFn && stock_cold) noexcept {
 #if defined(LEAN_LAZY_RC) || !defined(LEAN_MIMALLOC)
     (void)free_small;
     (void)free_big;
     stock_cold(o);
 #else
-    int rc = lean_internal_get_rc(o);
+    int rc = load_rc_relaxed(o);
     if (LEAN_FRC_UNLIKELY(rc != 1)) {
         // Guard rc < 0 explicitly: stock lean_dec_ref_cold runs atomic fetch_add(+1) whenever rc != 1.
         if (LEAN_FRC_LIKELY(rc < 0)) stock_cold(o);

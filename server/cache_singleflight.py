@@ -6,6 +6,7 @@ import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
+import re
 import time
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable
@@ -14,11 +15,15 @@ from .settings import dumps_bytes, is_valid_env_id, loads_bytes
 
 SEMANTICS_VERSION = 3
 _VOLATILE_KEYS = ("id", "custom_id", "diagnostics", "repl_uuid", "time")
-_NON_DET_IO_TOKENS = (
-    "IO.FS.", "IO.Process.", "IO.monoMsNow", "IO.monoNanosNow", "IO.rand", "IO.getEnv", "IO.getRandomBytes", "IO.asTask",
-    "open IO", "«IO»", "«IO.", "run_cmd", "run_elab", "run_meta", "run_tac", "by_elab", "initialize", "builtin_initialize",
-    "inheritedTraceOptions", "getFileMap", "fileMap", "include_str", "System.FilePath", "lintersRef", "persistentEnvExtensionsRef",
-    "declare_aesop_rule_sets", "simproc_decl", "dsimproc_decl",
+_COMMAND_EFFECT_RE = re.compile(
+    r"(?:#eval\b"
+    r"|\brun_(?:cmd|elab|meta|tac)\b|\bby_elab\b|\belab(?:_rules)?\b"
+    r"|\bd?simproc_decl\b|\bdeclare_aesop_rule_sets\b|\bregister_(?:simp_attr|label_attr|option)\b"
+    r"|\b(?:builtin_)?initialize\b|\bunsafe\b|\bextern\b|\bimplemented_by\b"
+    r"|\bIO\.(?:FS|Process|monoMsNow|monoNanosNow|rand|getEnv|getRandomBytes|asTask|sleep|println)\b"
+    r"|\bStd\.Time\.|\bTask\.spawn\b|\bSystem\.FilePath\b|\bopen\s+IO\b"
+    r"|\b(?:inheritedTraceOptions|getFileMap|fileMap|include_str|lintersRef|persistentEnvExtensionsRef)\b"
+    r"|«(?:IO|Lean|Elab|System|elab|run_|initialize))"
 )
 _SORRY_WARN_SNIPPETS = ("declaration uses 'sorry'", "declaration uses `sorry`", "using '#exit' to interrupt Lean", "using 'exit' to interrupt Lean")
 _KNOWN_NON_ERROR_SEVERITIES = frozenset({"info", "information", "warning", "trace"})
@@ -26,8 +31,12 @@ _STAT_KEYS = ("hits", "misses", "singleflight_coalesced", "singleflight_cancelle
 _PrepTuple = tuple[dict[str, Any], bytes | None, bool, int, bool]
 
 
+def has_command_side_effects(code: str) -> bool:
+    return _COMMAND_EFFECT_RE.search(code) is not None
+
+
 def is_deterministic_for_cache(code: str) -> bool:
-    return not any(tok in code for tok in _NON_DET_IO_TOKENS)
+    return not has_command_side_effects(code)
 
 
 def summarize_lean_payload(payload: dict[str, Any]) -> tuple[bool, int]:

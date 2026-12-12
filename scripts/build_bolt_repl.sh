@@ -79,6 +79,11 @@ stage_install() {
   else $SUDO install -m "$1" "$2" "${3}.tmp" && $SUDO mv -f "${3}.tmp" "$3"; fi
 }
 
+stage_rm() {
+  if [ -w "$STAGE_DIR" ]; then rm -f "$1"
+  else $SUDO rm -f "$1"; fi
+}
+
 echo "=== [1/3] Preparing staging directory ($STAGE_DIR) ==="
 if [ "$MOUNT_TMPFS" = "1" ] && [ "$(uname -s)" = "Linux" ]; then
   $SUDO mkdir -p "$STAGE_DIR"
@@ -94,19 +99,56 @@ fi
 echo "=== [2/3] Patching and building REPL ($REPL_DIR) with --emit-relocs + 2 MiB alignment ==="
 "$PY_BIN" "$REPO_DIR/repl_patches/apply_repl_patch.py" "$REPL_DIR"
 "$PY_BIN" - "$REPL_DIR" <<'PY'
-import re, sys
+import json, re, sys
 from pathlib import Path
 
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+
+REQUIRED = ["-Wl,--emit-relocs", "-Wl,-z,max-page-size=0x200000"]
 rdir = Path(sys.argv[1])
 toml_p, lean_p = rdir / "lakefile.toml", rdir / "lakefile.lean"
-if toml_p.is_file() and "--emit-relocs" not in (txt := toml_p.read_text(encoding="utf-8")):
-    anchor = "supportInterpreter = true" if "supportInterpreter = true" in txt else 'root = "REPL.Main"'
-    assert anchor in txt, f"Could not locate {anchor!r} in {toml_p}"
-    toml_p.write_text(txt.replace(anchor, f'{anchor}\nmoreLinkArgs = ["-Wl,--emit-relocs", "-Wl,-z,max-page-size=0x200000"]', 1), encoding="utf-8")
-elif lean_p.is_file() and "--emit-relocs" not in (txt := lean_p.read_text(encoding="utf-8")):
-    txt2, n = re.subn(r"(supportInterpreter\s*:=\s*true)", r'\1\n  moreLinkArgs := #["-Wl,--emit-relocs", "-Wl,-z,max-page-size=0x200000"]', txt, count=1)
-    assert n == 1, f"Could not patch {lean_p}"
-    lean_p.write_text(txt2, encoding="utf-8")
+if toml_p.is_file():
+    txt = toml_p.read_text(encoding="utf-8")
+    if tomllib is not None:
+        tomllib.loads(txt)
+    if not all(flag in txt for flag in REQUIRED):
+        m_sec = re.search(r'(?ms)(^\[\[lean_exe\]\][^\[]*?)(?=^\[|\Z)', txt)
+        matches = list(re.finditer(r'(?ms)^\[\[lean_exe\]\][^\[]*?(?=^\[|\Z)', txt))
+        target = next((m for m in matches if 'name = "repl"' in m.group(0) or 'root = "REPL.Main"' in m.group(0)), matches[0] if matches else None)
+        if target is None:
+            raise RuntimeError(f"Could not locate [[lean_exe]] section in {toml_p}")
+        sec = target.group(0)
+        m_args = re.search(r'(?m)^(\s*moreLinkArgs\s*=\s*)\[([^\]]*)\]', sec)
+        if m_args:
+            existing = re.findall(r'"([^"]*)"', m_args.group(2))
+            merged = existing + [f for f in REQUIRED if f not in existing]
+            new_sec = sec[:m_args.start()] + m_args.group(1) + json.dumps(merged) + sec[m_args.end():]
+        else:
+            anchor = "supportInterpreter = true" if "supportInterpreter = true" in sec else 'root = "REPL.Main"'
+            if anchor not in sec:
+                raise RuntimeError(f"Could not locate {anchor!r} in {toml_p}")
+            new_sec = sec.replace(anchor, f"{anchor}\nmoreLinkArgs = {json.dumps(REQUIRED)}", 1)
+        txt2 = txt[:target.start()] + new_sec + txt[target.end():]
+        if tomllib is not None:
+            tomllib.loads(txt2)
+        toml_p.write_text(txt2, encoding="utf-8")
+elif lean_p.is_file():
+    txt = lean_p.read_text(encoding="utf-8")
+    if not all(flag in txt for flag in REQUIRED):
+        m_args = re.search(r'(moreLinkArgs\s*:=\s*#\[)([^\]]*)(\])', txt)
+        if m_args:
+            existing = re.findall(r'"([^"]*)"', m_args.group(2))
+            merged = existing + [f for f in REQUIRED if f not in existing]
+            txt2 = txt[:m_args.start()] + m_args.group(1) + ", ".join(json.dumps(f) for f in merged) + m_args.group(3) + txt[m_args.end():]
+        else:
+            flags_lit = ", ".join(json.dumps(f) for f in REQUIRED)
+            txt2, n = re.subn(r"(supportInterpreter\s*:=\s*true)", rf"\1\n  moreLinkArgs := #[{flags_lit}]", txt, count=1)
+            if n != 1:
+                raise RuntimeError(f"Could not patch {lean_p}")
+        lean_p.write_text(txt2, encoding="utf-8")
 PY
 
 (cd "$REPL_DIR" && lake build repl)
@@ -118,10 +160,10 @@ if [ -n "$DYNLIB_SO" ]; then
 fi
 
 echo "=== [3/3] BOLT PGO instrumentation, training, optimization, and verification ==="
-PYTHONPATH="$REPO_DIR/server" "$PY_BIN" - "$MATHLIB_DIR" "$CANON_REPL" "$BOLT_BIN" "$WORK_DIR" "$BODIES_FILE" "$SO_STAGE" <<'PY'
-import hashlib, json, os, subprocess, sys, time
+PYTHONPATH="$REPO_DIR" "$PY_BIN" - "$MATHLIB_DIR" "$CANON_REPL" "$BOLT_BIN" "$WORK_DIR" "$BODIES_FILE" "$SO_STAGE" <<'PY'
+import hashlib, json, os, select, subprocess, sys, time
 from pathlib import Path
-from lean_env import DEFAULT_MIMALLOC_ENV, resolve_lake_env_once
+from server.lean_env import DEFAULT_MIMALLOC_ENV, resolve_lake_env_once
 
 mathlib_dir, canon_repl, bolt_bin, work_dir, bodies_path, so_path = sys.argv[1:7]
 work = Path(work_dir)
@@ -140,9 +182,10 @@ BUILTIN_CORPUS = [
     "open Filter in open scoped Topology in example {α : Type*} [PseudoMetricSpace α] (u v w : α) {l : Filter α} {f : α → ℝ} {r : ℝ} (hf : Tendsto f l (𝓝 r)) : dist u w ≤ dist u v + dist v w ∧ Continuous (fun x : ℝ => x ^ 2 + 1) ∧ Tendsto f l (𝓝 r) := ⟨dist_triangle u v w, (continuous_pow 2).add continuous_const, hf⟩",
     "example (P Q R : Prop) (h1 : P → Q) (h2 : Q → R) (hp : P) : Q ∧ R := by aesop",
 ]
-caps = json.loads(subprocess.check_output([canon_repl, "--capabilities"], text=True))
+caps = json.loads(subprocess.check_output([canon_repl, "--capabilities"], text=True, timeout=30))
 for k in ("repl_capabilities", "ndjson", "ephemeral", "leak_env", "rid", "heartbeats", "failure_goals", "cancel_fd", "load_dynlib"):
-    assert caps.get(k) is True, f"Missing capability {k!r}: {caps}"
+    if caps.get(k) is not True:
+        raise RuntimeError(f"Missing capability {k!r}: {caps}")
 raw = json.loads(Path(bodies_path).read_text(encoding="utf-8")) if bodies_path else None
 seq = ((raw.get("tier_a", []) + raw.get("tier_b", [])) if isinstance(raw, dict) else raw) if raw is not None else (BUILTIN_CORPUS * 3)
 bodies = [it["body"] if isinstance(it, dict) else str(it) for it in seq]
@@ -152,51 +195,81 @@ env = {k: v for k, v in {**resolve_lake_env_once(mathlib_dir), **DEFAULT_MIMALLO
 
 def run_session(binary: str, proofs: list[str], *, with_cancel_fd: bool = False) -> None:
     s_env, pass_fds, c_r, c_w = dict(env), (), None, None
+    err_path = work / f"stderr_{os.path.basename(binary)}_{int(with_cancel_fd)}.log"
     if with_cancel_fd:
         c_r, c_w = os.pipe()
         os.set_inheritable(c_r, True)
         s_env["LEAN_REPL_CANCEL_FD"], pass_fds = str(c_r), (c_r,)
-    proc = subprocess.Popen([binary, "--ndjson", *dyn_args], cwd=mathlib_dir, env=s_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1, pass_fds=pass_fds)
-    if c_r is not None:
-        os.close(c_r)
-    assert proc.stdin and proc.stdout
-    try:
-        def exch(obj):
-            proc.stdin.write(json.dumps(obj) + "\n")
-            proc.stdin.flush()
-            return json.loads(proc.stdout.readline())
-        assert exch({"cmd": "import Mathlib", "rid": "hdr"}).get("env") == 0
-        for i, body in enumerate(proofs):
-            r = exch({"cmd": body, "env": 0, "ephemeral": True, "rid": f"t-{i}"})
-            assert r.get("env") == 0 and not r.get("messages") and not r.get("sorries"), f"Proof {i} failed: {r}"
-        assert len(exch({"cmd": "example : False := by trivial", "env": 0, "ephemeral": True, "infotree": "failure_goals", "rid": "fg"}).get("infotree") or []) == 1
-        if with_cancel_fd:
-            assert exch({"stats": True, "rid": "st"}).get("cmdStatesSize") == 1
-    finally:
-        proc.stdin.close()
-        if c_w is not None:
-            os.close(c_w)
-        rc = proc.wait(timeout=180)
-    err = proc.stderr.read() if proc.stderr else ""
-    assert rc == 0 and "warning: cancel fd" not in err and "warning: could not load" not in err, f"rc={rc}, stderr={err[:500]}"
+    with err_path.open("w+", encoding="utf-8", errors="replace") as err_f:
+        proc = subprocess.Popen([binary, "--ndjson", *dyn_args], cwd=mathlib_dir, env=s_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_f, text=True, bufsize=1, pass_fds=pass_fds)
+        if c_r is not None:
+            os.close(c_r)
+        if proc.stdin is None or proc.stdout is None:
+            raise RuntimeError("Failed to open REPL stdio pipes")
+        try:
+            def exch(obj, timeout_s: float = 180.0):
+                proc.stdin.write(json.dumps(obj) + "\n")
+                proc.stdin.flush()
+                if not select.select([proc.stdout.fileno()], [], [], timeout_s)[0]:
+                    raise RuntimeError(f"REPL timed out waiting for response to rid={obj.get('rid')}")
+                ln = proc.stdout.readline()
+                if not ln:
+                    raise RuntimeError(f"REPL EOF waiting for response to rid={obj.get('rid')}")
+                return json.loads(ln)
+
+            if exch({"cmd": "import Mathlib", "rid": "hdr"}).get("env") != 0:
+                raise RuntimeError("Header import Mathlib did not return env=0")
+            for i, body in enumerate(proofs):
+                r = exch({"cmd": body, "env": 0, "ephemeral": True, "rid": f"t-{i}"})
+                if r.get("env") != 0 or r.get("messages") or r.get("sorries"):
+                    raise RuntimeError(f"Proof {i} failed: {r}")
+            fg_resp = exch({"cmd": "example : False := by trivial", "env": 0, "ephemeral": True, "infotree": "failure_goals", "rid": "fg"})
+            if len(fg_resp.get("infotree") or []) != 1:
+                raise RuntimeError(f"Unexpected failure_goals payload: {fg_resp}")
+            if with_cancel_fd:
+                st_resp = exch({"stats": True, "rid": "st"})
+                if st_resp.get("cmdStatesSize") != 1:
+                    raise RuntimeError(f"Unexpected cmdStatesSize: {st_resp}")
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            if c_w is not None:
+                try:
+                    os.close(c_w)
+                except OSError:
+                    pass
+            try:
+                rc = proc.wait(timeout=180)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                rc = proc.wait(timeout=5)
+        err_f.seek(0)
+        err = err_f.read()
+    if rc != 0 or "warning: cancel fd" in err or "warning: could not load" in err:
+        raise RuntimeError(f"REPL session failed: rc={rc}, stderr={err[:500]}")
 
 t0 = time.perf_counter()
 run_session(str(inst_bin), bodies, with_cancel_fd=False)
-assert fdata.is_file() and fdata.stat().st_size > 0, "Empty BOLT profile data"
+if not (fdata.is_file() and fdata.stat().st_size > 0):
+    raise RuntimeError("Empty BOLT profile data")
 print(f"BOLT training finished ({len(bodies)} proofs in {time.perf_counter() - t0:.2f}s)")
 
 subprocess.run([bolt_bin, canon_repl, "-o", str(bolt_out), f"-data={fdata}", "-reorder-blocks=ext-tsp", "-reorder-functions=cdsort", "-split-functions", "-split-all-cold", "-split-eh", "-icf=0", "-use-gnu-stack", "-dyno-stats"], check=True)
-bolt_caps = json.loads(subprocess.check_output([str(bolt_out), "--capabilities", *dyn_args], cwd=mathlib_dir, text=True))
-if so_path:
-    assert os.path.realpath(so_path) in [os.path.realpath(p) for p in (bolt_caps.get("loaded_dynlibs") or [])], bolt_caps
+bolt_caps = json.loads(subprocess.check_output([str(bolt_out), "--capabilities", *dyn_args], cwd=mathlib_dir, text=True, timeout=30))
+if so_path and os.path.realpath(so_path) not in [os.path.realpath(p) for p in (bolt_caps.get("loaded_dynlibs") or [])]:
+    raise RuntimeError(f"BOLT REPL failed to load dynlib {so_path}: {bolt_caps}")
 run_session(str(bolt_out), ["theorem _bolt_smoke : (2 : Nat) + 2 = 4 := by omega"], with_cancel_fd=True)
 
-digest = hashlib.blake2b(Path(canon_repl).read_bytes(), digest_size=16).hexdigest()
-b2b_out.write_text(digest + "\n", encoding="ascii")
-print(f"BOLT verification passed (source blake2b-128 = {digest})")
+src_digest = hashlib.blake2b(Path(canon_repl).read_bytes(), digest_size=16).hexdigest()
+bin_digest = hashlib.blake2b(bolt_out.read_bytes(), digest_size=16).hexdigest()
+b2b_out.write_text(f"{src_digest} {bin_digest}\n", encoding="ascii")
+print(f"BOLT verification passed (src={src_digest} bin={bin_digest})")
 PY
 
-stage_install 0644 "$WORK_DIR/repl.src_b2b" "$STAGE_DIR/repl.src_b2b"
+stage_rm "$STAGE_DIR/repl.src_b2b"
 stage_install 0755 "$WORK_DIR/repl.bolt" "$STAGE_DIR/repl"
+stage_install 0644 "$WORK_DIR/repl.src_b2b" "$STAGE_DIR/repl.src_b2b"
 ls -lh "$STAGE_DIR/repl" "$STAGE_DIR/repl.src_b2b" ${SO_STAGE:+"$SO_STAGE"}
 echo "=== BOLT REPL staged at $STAGE_DIR/repl ==="

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import os
 import re
 import shutil
 import subprocess
@@ -44,9 +45,12 @@ CLASS_HDR_RE = re.compile(
     r"([A-Za-z_][A-Za-z0-9_]*)\b"
 )
 UNSAFE_REF_TEMPLATES = (
-    r"\b(?:auto|[A-Za-z_][A-Za-z0-9_:<>]*)\s*(?:const\s*)?&\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*[^;]*\b{name}\b",
-    r"&\s*\(?{name}\s*\[",
+    r"\b(?:const\s+)?(?:auto|[A-Za-z_][A-Za-z0-9_:<>]*)(?:\s+const)?\s*&\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*[^;]*\b{name}\b",
+    r"\b(?:const\s+)?(?:auto|[A-Za-z_][A-Za-z0-9_:<>]*)(?:\s+const)?\s*\*\s*(?:const\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*[^;]*(?:&|\baddressof\b)[^;]*\b{name}\b",
+    r"\bauto\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:&|(?:std::)?addressof\s*\()[^;]*\b{name}\b",
+    r"(?:&\s*\(*|(?:std::)?addressof\s*\(\s*)(?:\*\s*)?\b{name}\s*(?:\[|\.\s*(?:at|find|begin|cbegin|emplace|try_emplace|insert|insert_or_assign)\b)",
 )
+HUNK_HDR_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 @dataclass
@@ -147,28 +151,75 @@ def statement_has_rhs_before_lhs_alias(stmt: str, name: str) -> bool:
     return False
 
 
+def statement_mutates_container(stmt: str, name: str) -> bool:
+    esc = re.escape(name)
+    return bool(
+        re.search(rf"\b{esc}\s*\[", stmt)
+        or re.search(rf"\b{esc}\s*\.\s*(?:emplace|try_emplace|insert|insert_or_assign|rehash|reserve|clear)\s*\(", stmt)
+    )
+
+
 def check_member_lifetimes(full_text: str, member_names: set[str]) -> list[str]:
-    """Static reference-lifetime and RHS-before-LHS aliasing check across statements."""
+    """Static reference/pointer-lifetime and RHS-before-LHS aliasing check across statements."""
     if not member_names:
         return []
     masked_full = "".join(mask_lines(full_text.splitlines(keepends=True)))
+    sorted_names = sorted(member_names)
     patterns = {
         name: [re.compile(t.format(name=re.escape(name)), re.S) for t in UNSAFE_REF_TEMPLATES]
-        for name in sorted(member_names)
+        for name in sorted_names
     }
+    alias_vars: dict[str, set[str]] = {name: set() for name in sorted_names}
     warnings: list[str] = []
-    pos = 0
-    for stmt in re.split(r"[;{}]", masked_full):
-        start_line = masked_full.count("\n", 0, pos) + 1
-        pos += len(stmt) + 1
-        if not stmt.strip():
-            continue
-        for name, rx_list in patterns.items():
-            if name not in stmt:
-                continue
-            if any(rx.search(stmt) for rx in rx_list) or statement_has_rhs_before_lhs_alias(stmt, name):
-                snippet = " ".join(stmt.strip().split())[:120]
-                warnings.append(f"line {start_line}: unsafe reference/aliasing on `{name}` -> {snippet}")
+    brace_depth = 0
+    for m in re.finditer(r"[^;{}]*[;{}]|[^;{}]+$", masked_full):
+        chunk = m.group(0)
+        delim = chunk[-1] if chunk and chunk[-1] in ";{}" else ""
+        stmt = chunk[:-1] if delim else chunk
+        start_line = masked_full.count("\n", 0, m.start()) + 1
+
+        if stmt.strip():
+            flagged_for: set[str] = set()
+            for name in sorted_names:
+                has_name = bool(re.search(rf"\b{re.escape(name)}\b", stmt))
+                used_aliases = [v for v in sorted(alias_vars[name]) if re.search(rf"\b{re.escape(v)}\b", stmt)]
+                unsafe = False
+                if has_name and (
+                    any(rx.search(stmt) for rx in patterns[name]) or statement_has_rhs_before_lhs_alias(stmt, name)
+                ):
+                    unsafe = True
+                if not unsafe and used_aliases:
+                    for v in used_aliases:
+                        ev = re.escape(v)
+                        if re.search(rf"(?:&|\baddressof\s*\()\s*\(*\s*(?:\*\s*{ev}\b|{ev}\s*(?:->|\.))", stmt) or re.search(
+                            rf"\b(?:const\s+)?(?:auto|[A-Za-z_][A-Za-z0-9_:<>]*)(?:\s+const)?\s*&\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*[^;]*\b{ev}\b",
+                            stmt,
+                        ):
+                            unsafe = True
+                            break
+                    if not unsafe and has_name and statement_mutates_container(stmt, name):
+                        unsafe = True
+                if unsafe and name not in flagged_for:
+                    flagged_for.add(name)
+                    snippet = " ".join(stmt.strip().split())[:120]
+                    warnings.append(f"line {start_line}: unsafe reference/pointer aliasing on `{name}` -> {snippet}")
+
+                if decl_m := re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^=].*)$", stmt, re.S):
+                    var_name, rhs = decl_m.group(1), decl_m.group(2)
+                    if re.search(rf"\b{re.escape(name)}\b", rhs) or any(
+                        re.search(rf"\b{re.escape(v)}\b", rhs) for v in alias_vars[name]
+                    ):
+                        alias_vars[name].add(var_name)
+                    elif var_name in alias_vars[name] and not has_name:
+                        alias_vars[name].discard(var_name)
+
+        if delim == "{":
+            brace_depth += 1
+        elif delim == "}":
+            brace_depth = max(0, brace_depth - 1)
+            if brace_depth <= 1:
+                for s in alias_vars.values():
+                    s.clear()
     return warnings
 
 
@@ -281,49 +332,128 @@ def git_output(repo_dir: Path, *args: str) -> str | None:
         return None
 
 
+def format_unified_lines(diff_iter) -> str:
+    out: list[str] = []
+    for ln in diff_iter:
+        if ln.endswith("\n"):
+            out.append(ln)
+        else:
+            out.append(ln + "\n\\ No newline at end of file\n")
+    return "".join(out)
+
+
 def build_manifest_patch(header_text: str, file_diffs: list[tuple[str, str, str]]) -> str:
     chunks: list[str] = []
-    hdr_diff = list(
+    hdr_body = format_unified_lines(
         difflib.unified_diff([], header_text.splitlines(keepends=True), "/dev/null", f"b/{HEADER_REL_DEST.as_posix()}")
     )
-    if hdr_diff:
+    if hdr_body:
         chunks.append(
-            f"diff --git a/{HEADER_REL_DEST.as_posix()} b/{HEADER_REL_DEST.as_posix()}\nnew file mode 100644\n"
-            + "".join(hdr_diff)
+            f"diff --git a/{HEADER_REL_DEST.as_posix()} b/{HEADER_REL_DEST.as_posix()}\nnew file mode 100644\n" + hdr_body
         )
     for rel, old_text, new_text in file_diffs:
         if old_text == new_text:
             continue
-        ud = list(difflib.unified_diff(old_text.splitlines(keepends=True), new_text.splitlines(keepends=True), f"a/{rel}", f"b/{rel}"))
-        if ud:
-            chunks.append(f"diff --git a/{rel} b/{rel}\n" + "".join(ud))
+        ud_body = format_unified_lines(
+            difflib.unified_diff(old_text.splitlines(keepends=True), new_text.splitlines(keepends=True), f"a/{rel}", f"b/{rel}")
+        )
+        if ud_body:
+            chunks.append(f"diff --git a/{rel} b/{rel}\n" + ud_body)
     return "".join(chunks)
 
 
-def parse_patch_paths(patch_text: str) -> set[str]:
-    paths: set[str] = set()
-    for line in patch_text.splitlines():
-        if m := re.match(r"^diff --git a/(\S+) b/(\S+)$", line):
-            paths.update((m.group(1), m.group(2)))
-    return paths
+def parse_unified_patch_hunks(patch_text: str) -> dict[str, list[tuple[int, int, list[str]]]] | None:
+    files: dict[str, list[tuple[int, int, list[str]]]] = {}
+    cur_path: str | None = None
+    cur_hunk: tuple[int, int, list[str]] | None = None
+    for ln in patch_text.splitlines(keepends=True):
+        if m := re.match(r"^diff --git a/(\S+) b/(\S+)\r?\n?$", ln):
+            if m.group(1) != m.group(2):
+                return None
+            cur_path = m.group(2)
+            files.setdefault(cur_path, [])
+            cur_hunk = None
+        elif cur_path is not None and cur_hunk is None and (
+            ln.startswith("new file mode ") or ln.startswith("index ") or ln.startswith("--- ") or ln.startswith("+++ ")
+        ):
+            continue
+        elif cur_path is not None and (hm := HUNK_HDR_RE.match(ln)):
+            new_start = int(hm.group(3))
+            new_count = int(hm.group(4)) if hm.group(4) is not None else 1
+            cur_hunk = (new_start, new_count, [])
+            files[cur_path].append(cur_hunk)
+        elif cur_hunk is not None and ln[:1] in (" ", "+", "-"):
+            cur_hunk[2].append(ln)
+        elif cur_hunk is not None and ln.startswith("\\ No newline at end of file"):
+            if cur_hunk[2]:
+                cur_hunk[2][-1] = cur_hunk[2][-1].rstrip("\r\n")
+        else:
+            return None
+    return files if files else None
+
+
+def reverse_file_hunks(cur_text: str, hunks: list[tuple[int, int, list[str]]]) -> str | None:
+    cur_lines = cur_text.splitlines(keepends=True)
+    out: list[str] = []
+    cursor = 0
+    for new_start, new_count, hlines in hunks:
+        idx = (new_start - 1) if new_count > 0 else new_start
+        if idx < cursor or idx > len(cur_lines):
+            return None
+        out.extend(cur_lines[cursor:idx])
+        pos = idx
+        seen_new = 0
+        for hl in hlines:
+            tag, body = hl[0], hl[1:]
+            if tag == " ":
+                if pos >= len(cur_lines) or cur_lines[pos] != body:
+                    return None
+                out.append(body)
+                pos += 1
+                seen_new += 1
+            elif tag == "+":
+                if pos >= len(cur_lines) or cur_lines[pos] != body:
+                    return None
+                pos += 1
+                seen_new += 1
+            elif tag == "-":
+                out.append(body)
+            else:
+                return None
+        if seen_new != new_count:
+            return None
+        cursor = pos
+    out.extend(cur_lines[cursor:])
+    return "".join(out)
+
+
+def write_text_atomic(path: Path, content: str) -> None:
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def unpatch_candidate_for_check(rel_path: str, cur_text: str) -> str | None:
+    if INCLUDE_DIRECTIVE not in cur_text:
+        return None
+    stripped = cur_text.replace(INCLUDE_DIRECTIVE + "\n", "", 1)
+    if rel_path.endswith("type_checker.h"):
+        stripped = re.sub(r"::lean::flat_hash_map<expr,\s*([^,>]+?),\s*expr_hash>", r"expr_map<\1>", stripped)
+    for prefix in ("std::", ""):
+        cand = re.sub(r"::lean::flat_hash_(map|set)(?=\s*<)", rf"{prefix}unordered_\1", stripped)
+        expected, _, _ = patch_file_content(rel_path, cand, patch_expr_map_alias=rel_path.endswith("type_checker.h"))
+        if expected == cur_text:
+            return cand
+    return None
 
 
 def revert_tree(repo_dir: Path, patch_file: Path, manifest: dict[str, int], expected_header_bytes: bytes) -> int:
     hdr = repo_dir / HEADER_REL_DEST
-    allowed = {HEADER_REL_DEST.as_posix()} | set(manifest)
-
-    if patch_file.is_file():
-        touched = parse_patch_paths(patch_file.read_text(encoding="utf-8"))
-        if not touched or (touched - allowed):
-            print(f"ERROR: refusing to reverse {patch_file}; out-of-tier paths: {sorted(touched - allowed)}", file=sys.stderr)
-            return 3
-        chk = subprocess.run(["git", "-C", str(repo_dir), "apply", "--reverse", "--check", str(patch_file)], capture_output=True, text=True)
-        if chk.returncode != 0:
-            print(f"ERROR: patch does not reverse cleanly:\n{chk.stderr}", file=sys.stderr)
-            return 3
-        subprocess.run(["git", "-C", str(repo_dir), "apply", "--reverse", str(patch_file)], check=True)
-        print(f"Reversed manifest patch: {patch_file}")
-        return 0
+    hdr_rel = HEADER_REL_DEST.as_posix()
+    allowed = {hdr_rel} | set(manifest)
 
     if hdr.exists() and hdr.read_bytes() != expected_header_bytes:
         print(f"ERROR: refusing to unlink differing {HEADER_REL_DEST}", file=sys.stderr)
@@ -335,23 +465,53 @@ def revert_tree(repo_dir: Path, patch_file: Path, manifest: dict[str, int], expe
                 print(f"ERROR: out-of-tier file {rel} still includes {HEADER_REL_DEST}; pass its tier to --revert", file=sys.stderr)
                 return 3
 
+    if patch_file.is_file():
+        patch_text = patch_file.read_text(encoding="utf-8")
+        hunks_by_file = parse_unified_patch_hunks(patch_text)
+        touched = set(hunks_by_file) if hunks_by_file else set()
+        if not touched or (touched - allowed):
+            print(f"ERROR: refusing to reverse {patch_file}; invalid or out-of-tier paths: {sorted(touched - allowed)}", file=sys.stderr)
+            return 3
+        restored_writes: list[tuple[Path, str]] = []
+        for rel in manifest:
+            p = repo_dir / rel
+            if rel in hunks_by_file:
+                if not p.is_file():
+                    print(f"ERROR: missing target file {rel} required to reverse {patch_file}", file=sys.stderr)
+                    return 3
+                restored = reverse_file_hunks(p.read_text(encoding="utf-8"), hunks_by_file[rel])
+                if restored is None or INCLUDE_DIRECTIVE in restored:
+                    print(f"ERROR: patch {patch_file} does not reverse cleanly on {rel}", file=sys.stderr)
+                    return 3
+                restored_writes.append((p, restored))
+            elif p.is_file() and INCLUDE_DIRECTIVE in p.read_text(encoding="utf-8"):
+                print(f"ERROR: {rel} still includes {HEADER_REL_DEST} but is absent from {patch_file}", file=sys.stderr)
+                return 3
+        for path, restored in restored_writes:
+            write_text_atomic(path, restored)
+        if hdr.exists():
+            hdr.unlink()
+        print(f"Reversed manifest patch: {patch_file}")
+        return 0
+
     originals: list[tuple[Path, str]] = []
     for rel in manifest:
         path = repo_dir / rel
         base = git_output(repo_dir, "show", f"HEAD:{rel}")
         if base is None or not path.is_file():
-            continue
+            print(f"ERROR: cannot revert {rel} without patch file {patch_file} or git HEAD baseline", file=sys.stderr)
+            return 3
         expected, _, _ = patch_file_content(rel, base, patch_expr_map_alias=rel.endswith("type_checker.h"))
         cur = path.read_text(encoding="utf-8")
-        if cur not in (base, expected):
+        if cur not in (base, expected) or INCLUDE_DIRECTIVE in base:
             print(f"ERROR: refusing to clobber unrelated local edits in {rel}", file=sys.stderr)
             return 3
         originals.append((path, base))
     for path, base in originals:
-        path.write_text(base, encoding="utf-8")
+        write_text_atomic(path, base)
     if hdr.exists():
         hdr.unlink()
-    print(f"Reverted {len(manifest)} manifest files and removed {HEADER_REL_DEST}")
+    print(f"Reverted {len(originals)} manifest files and removed {HEADER_REL_DEST}")
     return 0
 
 
@@ -424,13 +584,25 @@ def main() -> int:
     manifest_diffs: list[tuple[str, str, str]] = []
     errors: list[str] = []
 
+    saved_hunks: dict[str, list[tuple[int, int, list[str]]]] = {}
+    for cand_patch in (out_patch, repo_dir / "applied_flathash.patch"):
+        if cand_patch.is_file():
+            parsed = parse_unified_patch_hunks(cand_patch.read_text(encoding="utf-8"))
+            if parsed:
+                saved_hunks = parsed
+                break
+
     for rel, expected_count in manifest.items():
         path = repo_dir / rel
         if not path.is_file():
             errors.append(f"missing manifest file: {rel}")
             continue
         cur = path.read_text(encoding="utf-8")
-        base = (git_output(repo_dir, "show", f"HEAD:{rel}") if head is not None else None) or cur
+        base = git_output(repo_dir, "show", f"HEAD:{rel}") if head is not None else None
+        if base is None and rel in saved_hunks:
+            base = reverse_file_hunks(cur, saved_hunks[rel])
+        if base is None:
+            base = unpatch_candidate_for_check(rel, cur) or cur
         expected, reps, members = patch_file_content(rel, base, patch_expr_map_alias=rel.endswith("type_checker.h"))
         if len(reps) != expected_count:
             errors.append(f"{rel}: expected {expected_count} container replacements, got {len(reps)}")
@@ -477,9 +649,9 @@ def main() -> int:
     dest_header.parent.mkdir(parents=True, exist_ok=True)
     if not hdr_synced:
         shutil.copy2(src_header, dest_header)
+    write_text_atomic(out_patch, build_manifest_patch(header_bytes.decode("utf-8"), manifest_diffs))
     for path, content in planned_writes:
-        path.write_text(content, encoding="utf-8")
-    out_patch.write_text(build_manifest_patch(header_bytes.decode("utf-8"), manifest_diffs), encoding="utf-8")
+        write_text_atomic(path, content)
     print(f"SUCCESS (tier={args.tier}): applied {len(all_reps)} replacements ({total_sites} active) -> {out_patch}")
     return 0
 

@@ -13,6 +13,7 @@ Open-addressing SIMD SwissTable flat hash map and set for Lean 4 kernel/runtime 
 #include <initializer_list>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <tuple>
@@ -41,7 +42,7 @@ Open-addressing SIMD SwissTable flat hash map and set for Lean 4 kernel/runtime 
 #  include <emmintrin.h>
 #  define LEAN_FLAT_HASH_SSE2 1
 #  define LEAN_FLAT_HASH_NEON 0
-#elif (defined(__ARM_NEON) || defined(__aarch64__)) && !defined(LEAN_FLAT_HASH_FORCE_SCALAR)
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(LEAN_FLAT_HASH_FORCE_SCALAR)
 #  include <arm_neon.h>
 #  define LEAN_FLAT_HASH_SSE2 0
 #  define LEAN_FLAT_HASH_NEON 1
@@ -397,7 +398,7 @@ private:
     static void destroy_slots(int8_t const * ctrl, Slot * slots, size_type cap) noexcept {
         if constexpr (!std::is_trivially_destructible_v<Slot>) {
             for (size_type i = 0; i < cap; ++i) {
-                if (is_full(ctrl[i])) slots[i].~Slot();
+                if (is_full(ctrl[i])) std::destroy_at(std::addressof(slots[i]));
             }
         } else {
             (void)ctrl; (void)slots; (void)cap;
@@ -469,7 +470,7 @@ private:
             if (is_full(m_ctrl[i])) {
                 uint64_t h = compute_hash<Key, Hash, KeyEqual>(m_hash, KeyExtractor::key(m_slots[i]));
                 size_type dst = find_first_empty_in(next.ctrl, next.cap, h);
-                KeyExtractor::template relocate_construct<kNothrowHash>(&next.slots[dst], m_slots[i]);
+                KeyExtractor::template relocate_construct<kNothrowHash>(std::addressof(next.slots[dst]), m_slots[i]);
                 set_ctrl_in(next.ctrl, next.cap, dst, h2_tag(h));
             }
         }
@@ -514,7 +515,7 @@ private:
     }
 
     void erase_at(size_type idx) noexcept {
-        m_slots[idx].~Slot();
+        std::destroy_at(std::addressof(m_slots[idx]));
         --m_size;
         uint16_t empty_before = Group(m_ctrl + ((idx - kGroupWidth) & m_cap)).match_empty();
         uint16_t empty_after  = Group(m_ctrl + idx).match_empty();
@@ -545,7 +546,7 @@ public:
             if (is_full(other.m_ctrl[i])) {
                 uint64_t h = compute_hash<Key, Hash, KeyEqual>(m_hash, KeyExtractor::key(other.m_slots[i]));
                 size_type dst = find_first_empty_in(next.ctrl, next.cap, h);
-                ::new (static_cast<void *>(&next.slots[dst])) Slot(other.m_slots[i]);
+                ::new (static_cast<void *>(std::addressof(next.slots[dst]))) Slot(other.m_slots[i]);
                 set_ctrl_in(next.ctrl, next.cap, dst, h2_tag(h));
             }
         }
@@ -678,8 +679,9 @@ public:
     LEAN_FH_NOINLINE std::pair<iterator, bool> emplace_grow(uint64_t h, int8_t tag, ConstructFn && construct_fn) {
         RawBuffer next(next_growth_capacity());
         size_type new_idx = find_first_empty_in(next.ctrl, next.cap, h);
-        // Construct new slot while old m_slots is still live so self-aliasing args remain valid.
-        construct_fn(&next.slots[new_idx]);
+        // Construct new slot while old m_slots is still live so lvalue self-aliasing args remain valid
+        // (an explicitly std::move'd alias is consumed before migration; RawBuffer still rolls back cleanly).
+        construct_fn(std::addressof(next.slots[new_idx]));
         set_ctrl_in(next.ctrl, next.cap, new_idx, tag);
         migrate_existing_into(next);
         size_type new_size = m_size + 1;
@@ -727,7 +729,7 @@ public:
         if (LEAN_FH_UNLIKELY(was_empty && m_growth_left == 0)) {
             return emplace_grow(h, tag, std::forward<ConstructFn>(construct_fn));
         }
-        construct_fn(&m_slots[first_avail]);
+        construct_fn(std::addressof(m_slots[first_avail]));
         set_ctrl(first_avail, tag);
         ++m_size;
         if (was_empty) --m_growth_left;

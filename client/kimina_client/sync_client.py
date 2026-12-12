@@ -8,10 +8,10 @@ import time
 from typing import Any
 
 import httpx
-from tenacity import RetryError, before_sleep_log, retry, stop_after_attempt, wait_exponential
+from tenacity import RetryError, before_sleep_log, retry, retry_if_exception, stop_after_attempt, wait_exponential
 from tqdm import tqdm
 
-from .base import BaseKimina
+from .base import BaseKimina, _is_retryable_exc
 from .models import CheckResponse, Infotree, Snippet
 
 logger = logging.getLogger("kimina-client")
@@ -35,11 +35,18 @@ class KiminaClient(BaseKimina):
         self, snips: str | list[str] | Snippet | list[Snippet], timeout: int = 60, debug: bool = False,
         reuse: bool = True, infotree: Infotree | None = None, batch_size: int = 8, max_workers: int = 5, show_progress: bool = True,
     ) -> CheckResponse:
+        if isinstance(max_workers, bool) or max_workers <= 0:
+            raise ValueError("max_workers must be >= 1")
         batches = self._prepare_batches(snips, batch_size)
+        if not batches:
+            return CheckResponse(results=[])
+        ordered: list[CheckResponse | None] = [None] * len(batches)
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futs = [pool.submit(self.api_check, b, timeout, debug, reuse, infotree, True) for b in batches]
-            it = tqdm(as_completed(futs), total=len(futs), desc="Batches") if show_progress else as_completed(futs)
-            return CheckResponse.merge([fut.result() for fut in it])
+            fut_to_idx = {pool.submit(self.api_check, b, timeout, debug, reuse, infotree, True): i for i, b in enumerate(batches)}
+            it = tqdm(as_completed(fut_to_idx), total=len(fut_to_idx), desc="Batches") if show_progress else as_completed(fut_to_idx)
+            for fut in it:
+                ordered[fut_to_idx[fut]] = fut.result()
+        return CheckResponse.merge([r for r in ordered if r is not None])
 
     def api_check(
         self, snippets: list[Snippet], timeout: int = 30, debug: bool = False,
@@ -54,7 +61,7 @@ class KiminaClient(BaseKimina):
             raise
 
     def _query(self, url: str, payload: dict[str, Any] | None = None, method: str = "POST") -> Any:
-        @retry(stop=stop_after_attempt(self.n_retries), wait=wait_exponential(multiplier=1, min=1, max=10), before_sleep=before_sleep_log(logger, logging.ERROR))
+        @retry(retry=retry_if_exception(_is_retryable_exc), stop=stop_after_attempt(self.n_retries), wait=wait_exponential(multiplier=1, min=1, max=10), before_sleep=before_sleep_log(logger, logging.ERROR))
         def _run() -> Any:
             m = method.upper()
             if m == "POST":

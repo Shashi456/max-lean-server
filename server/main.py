@@ -23,7 +23,7 @@ from .header_parser import parse_lakefile_lean_options
 from .lean_env import DEFAULT_MIMALLOC_ENV, ENV_OFF_TOKENS, get_repl_launch_spec, is_repro_profile, parse_cpu_list, read_manifest_mathlib_rev
 from .manager import Manager
 from .routers.check import backward_router, router as check_router
-from .settings import HAS_ORJSON, Settings, __version__, dumps_bytes, fast_json_response, require_key, settings
+from .settings import HAS_ORJSON, Settings, __version__, dumps_bytes, fast_json_response, get_env, load_dotenv_cached, require_key, settings
 
 setattr(GenerateJsonSchema, "sort", lambda self, value, parent_key=None: value)
 health_router = APIRouter()
@@ -211,9 +211,11 @@ def _compute_lifecycle_state(mgr: Any | None) -> tuple[str, str, int, list[str]]
     if getattr(mgr, "_shutting_down", False):
         return "draining", "draining", 503, []
     pool_ready = bool(mgr.pool_ready)
-    if not pool_ready and (mgr._tier1_bg_inflight + mgr._tier1_fg_inflight + mgr._standby_warming + mgr._tier2a_warming) > 0:
+    init_only = bool(mgr.init_repls) and "import Mathlib" not in {k.strip() for k in mgr.init_repls}
+    warming_req = mgr._tier1_bg_inflight + mgr._tier1_fg_inflight + mgr._standby_warming + (mgr._tier2a_warming if (mgr.tier1_min == 0 or init_only) else 0)
+    if not pool_ready and warming_req > 0:
         return "starting", "starting", 503, []
-    if not pool_ready and (mgr.tier1_min == 0 or mgr.prewarm_configured or mgr.metrics.warmup_failures_total > 0 or not mgr._tier1_free_ranks):
+    if not pool_ready and (mgr.tier1_min == 0 or mgr.prewarm_configured or mgr.metrics.warmup_failures_total > 0 or mgr._consecutive_tier1_spawn_failures > 0 or not mgr._tier1_free_ranks):
         return "unhealthy", "unhealthy", 503, ["tier1_unavailable"]
     degraded = [* (["standby_empty"] if (mgr.standby_target > 0 and not mgr._standby_free and mgr.wave2_settled) else []), *(["queue_saturated"] if mgr._queued_snippets >= int(mgr.max_queued_snippets * 0.9) else [])]
     return ("ok", "warming", 200, degraded) if not mgr.wave2_settled else (("ok", "degraded", 200, degraded) if degraded else ("ok", "ready", 200, []))
@@ -330,13 +332,13 @@ async def get_debug_requests(request: Request, limit: int = 50, slow_ms: float |
 def _apply_cpu_affinity(launch_spec: Any | None) -> None:
     if not hasattr(os, "sched_setaffinity"):
         return
-    if spec := os.environ.get("LEAN_SERVER_CPU_LIST", "").strip():
+    if spec := (get_env("LEAN_SERVER_CPU_LIST", "") or "").strip():
         try:
             if cpus := set(parse_cpu_list(spec)):
                 os.sched_setaffinity(0, cpus)
         except (ValueError, OSError) as exc:
             logger.warning("Failed to apply LEAN_SERVER_CPU_LIST={}: {}", spec, exc)
-    topo = getattr(launch_spec, "topology", None) if (launch_spec is not None and os.environ.get("LEAN_SERVER_PIN_ORCHESTRATOR", "1") != "0") else None
+    topo = getattr(launch_spec, "topology", None) if (launch_spec is not None and get_env("LEAN_SERVER_PIN_ORCHESTRATOR", "1") != "0") else None
     if topo is not None and len(getattr(topo, "physical_worker_cpus", ())) >= 4 and isinstance(orch_cpu := getattr(topo, "orchestrator_cpu", None), int):
         try:
             os.sched_setaffinity(0, {orch_cpu})
@@ -354,17 +356,18 @@ def create_app(cfg: Settings, launch_spec_override: Any | None = None) -> FastAP
         except (ValueError, OSError):
             pass
         started_at = time.monotonic()
-        if os.environ.get("LEAN_SERVER_CPU_LIST", "").strip():
+        if (get_env("LEAN_SERVER_CPU_LIST", "") or "").strip():
             _apply_cpu_affinity(None)
         if launch_spec_override is not None:
             launch_spec = launch_spec_override
-        elif os.environ.get("LEAN_SERVER_SKIP_LAUNCH_SPEC") == "1" or not cfg.project_dir.exists() or not cfg.repl_path.exists():
+        elif get_env("LEAN_SERVER_SKIP_LAUNCH_SPEC") == "1" or not cfg.project_dir.exists() or not cfg.repl_path.exists():
             launch_spec = None
         else:
-            mimalloc_env = {**DEFAULT_MIMALLOC_ENV, **{k: v for k, v in os.environ.items() if k.startswith("MIMALLOC_")}}
-            if preload := (os.environ.get("LEAN_WORKER_LD_PRELOAD") or os.environ.get("KIMINA_MIMALLOC_PRELOAD")):
+            dotenv_mimalloc = {k: v for k, v in load_dotenv_cached().items() if k.startswith("MIMALLOC_")}
+            mimalloc_env = {**DEFAULT_MIMALLOC_ENV, **dotenv_mimalloc, **{k: v for k, v in os.environ.items() if k.startswith("MIMALLOC_")}}
+            if preload := (get_env("LEAN_WORKER_LD_PRELOAD") or get_env("KIMINA_MIMALLOC_PRELOAD")):
                 mimalloc_env["LD_PRELOAD"] = preload
-            raw_nt, raw_iw = os.environ.get("LEAN_NUM_THREADS", "1"), os.environ.get("LEAN_IMPORT_WORKERS", "")
+            raw_nt, raw_iw = (get_env("LEAN_NUM_THREADS", "1") or "1"), (get_env("LEAN_IMPORT_WORKERS", "") or "")
             try:
                 launch_spec = get_repl_launch_spec(project_dir=str(cfg.project_dir), repl_bin=str(cfg.repl_path), lean_num_threads=int(raw_nt) if raw_nt.lstrip("-").isdigit() else 1, lean_import_workers=int(raw_iw) if raw_iw.isdigit() else None, mimalloc_env=mimalloc_env)
             except Exception as exc:
@@ -377,17 +380,17 @@ def create_app(cfg: Settings, launch_spec_override: Any | None = None) -> FastAP
         nt_sha = str(getattr(caps, "native_tactics_sha", "") or "") if (bool(getattr(caps, "native_tactics", False)) and not is_repro_profile()) else ""
         workspace_fp = f"{base_ws_fp}|nt={nt_sha}" if nt_sha else base_ws_fp
         cache = VerificationCacheSingleflight(
-            max_entries=int(os.environ.get("LEAN_SERVER_CACHE_MAX_ENTRIES", "65536")),
-            max_bytes=int(os.environ.get("LEAN_SERVER_CACHE_MAX_MB", "256")) * 1024 * 1024,
-            server_max_timeout=float(os.environ.get("LEAN_SERVER_HARD_MAX_TIMEOUT", "300")),
-            cache_enabled=os.environ.get("LEAN_SERVER_CACHE_ENABLED", "1").strip().lower() not in ENV_OFF_TOKENS,
-            singleflight_enabled=os.environ.get("LEAN_SERVER_SINGLEFLIGHT", "1").strip().lower() not in ENV_OFF_TOKENS,
+            max_entries=int(get_env("LEAN_SERVER_CACHE_MAX_ENTRIES", "65536") or "65536"),
+            max_bytes=int(get_env("LEAN_SERVER_CACHE_MAX_MB", "256") or "256") * 1024 * 1024,
+            server_max_timeout=float(get_env("LEAN_SERVER_HARD_MAX_TIMEOUT", "300") or "300"),
+            cache_enabled=(get_env("LEAN_SERVER_CACHE_ENABLED", "1") or "1").strip().lower() not in ENV_OFF_TOKENS,
+            singleflight_enabled=(get_env("LEAN_SERVER_SINGLEFLIGHT", "1") or "1").strip().lower() not in ENV_OFF_TOKENS,
         )
         manager = Manager(max_repls=cfg.max_repls, max_repl_uses=cfg.max_repl_uses, max_repl_mem=cfg.max_repl_mem, init_repls=cfg.init_repls, max_wait=cfg.max_wait, launch_spec=launch_spec)
         health_pins = resolve_static_health_pins(project_dir=cfg.project_dir, repl_path=cfg.repl_path, configured_lean_version=cfg.lean_version, workspace_fingerprint=workspace_fp, launch_spec=launch_spec, server_version=__version__, default_options=manager.default_options, header_alias_mode=manager.header_alias_mode, profile=manager.profile, cache_enabled=cache.cache_enabled, singleflight_enabled=cache.singleflight_enabled)
         telemetry_sink: AsyncJsonlTelemetrySink | None = None
         try:
-            if telem_path := (os.environ.get("LEAN_SERVER_TELEMETRY_LOG", "").strip() or os.environ.get("LEAN_SERVER_TELEMETRY_JSONL_PATH", "").strip()):
+            if telem_path := ((get_env("LEAN_SERVER_TELEMETRY_LOG", "") or "").strip() or (get_env("LEAN_SERVER_TELEMETRY_JSONL_PATH", "") or "").strip()):
                 telemetry_sink = AsyncJsonlTelemetrySink(telem_path)
                 telemetry_sink.start()
             app.state.manager, app.state.cache, app.state.workspace_fingerprint = manager, cache, workspace_fp

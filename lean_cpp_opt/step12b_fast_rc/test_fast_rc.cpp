@@ -41,9 +41,30 @@ static inline size_t lean_array_size(lean_object * o) { return reinterpret_cast<
 static inline lean_object ** lean_array_cptr(lean_object * o) { return reinterpret_cast<lean_array_object *>(o)->m_data; }
 static inline unsigned lean_closure_num_fixed(lean_object * o) { return reinterpret_cast<lean_closure_object *>(o)->m_num_fixed; }
 static inline lean_object ** lean_closure_arg_cptr(lean_object * o) { return reinterpret_cast<lean_closure_object *>(o)->m_objs; }
-static inline int lean_internal_get_rc(lean_object * o) { return o->m_rc; }
-static inline void lean_internal_sub_rc(lean_object * o, int sub) { o->m_rc -= sub; }
-static inline std::atomic<int> * lean_get_rc_mt_addr(lean_object * o) { return reinterpret_cast<std::atomic<int> *>(&o->m_rc); }
+static_assert(sizeof(void *) == 8, "64-bit pointers required for Lean 48-bit intrusive free-list model");
+
+#if defined(__cpp_lib_atomic_ref) && __cpp_lib_atomic_ref >= 201806L
+static_assert(std::atomic_ref<int>::required_alignment <= alignof(lean_object));
+static inline int lean_internal_get_rc(lean_object * o) noexcept {
+    return std::atomic_ref<int>(o->m_rc).load(std::memory_order_relaxed);
+}
+static inline void lean_internal_sub_rc(lean_object * o, int sub) noexcept {
+    std::atomic_ref<int>(o->m_rc).fetch_sub(sub, std::memory_order_relaxed);
+}
+static inline int lean_rc_mt_fetch_add(lean_object * o, int add) noexcept {
+    return std::atomic_ref<int>(o->m_rc).fetch_add(add, std::memory_order_acq_rel);
+}
+#else
+static inline int lean_internal_get_rc(lean_object * o) noexcept {
+    return __atomic_load_n(&o->m_rc, __ATOMIC_RELAXED);
+}
+static inline void lean_internal_sub_rc(lean_object * o, int sub) noexcept {
+    __atomic_sub_fetch(&o->m_rc, sub, __ATOMIC_RELAXED);
+}
+static inline int lean_rc_mt_fetch_add(lean_object * o, int add) noexcept {
+    return __atomic_fetch_add(&o->m_rc, add, __ATOMIC_ACQ_REL);
+}
+#endif
 
 #ifdef LEAN_FAST_RC_TEST_NO_MIMALLOC
 #  undef LEAN_MIMALLOC
@@ -153,7 +174,7 @@ static inline void stock_dec_push(lean_object * c, lean_object *& todo) noexcept
     int rc = lean_internal_get_rc(c);
     if (rc > 1) lean_internal_sub_rc(c, 1);
     else if (rc == 1) { stock_set_next(c, todo); todo = c; }
-    else if (rc < 0 && std::atomic_fetch_add_explicit(lean_get_rc_mt_addr(c), 1, std::memory_order_acq_rel) == -1) {
+    else if (rc < 0 && lean_rc_mt_fetch_add(c, 1) == -1) {
         stock_set_next(c, todo);
         todo = c;
     }
@@ -169,11 +190,11 @@ __attribute__((noinline)) lean_object * stock_del_core_other(lean_object * o, ui
     } else if (tag == LeanString || tag == LeanScalarArray) {
         free_big_tracked(o);
     } else if (tag == LeanRef) {
-        if (o->m_rc == 0) g_mt_exotic_rc_zero.fetch_add(1, std::memory_order_relaxed);
+        if (lean_internal_get_rc(o) == 0) g_mt_exotic_rc_zero.fetch_add(1, std::memory_order_relaxed);
         stock_dec_push(reinterpret_cast<lean_ref_object *>(o)->m_value, todo);
         free_small_tracked(o);
     } else if (tag == LeanExternal) {
-        if (o->m_rc == 0) g_mt_exotic_rc_zero.fetch_add(1, std::memory_order_relaxed);
+        if (lean_internal_get_rc(o) == 0) g_mt_exotic_rc_zero.fetch_add(1, std::memory_order_relaxed);
         auto * ext = reinterpret_cast<lean_external_object *>(o);
         ext->m_class->m_finalize(ext->m_data);
         free_small_tracked(o);
@@ -202,7 +223,7 @@ void stock_del_core(lean_object * o) noexcept {
 
 void stock_dec_ref_cold(lean_object * o) noexcept {
     if (lean_internal_get_rc(o) == 1) stock_del_core(o);
-    else if (std::atomic_fetch_add_explicit(lean_get_rc_mt_addr(o), 1, std::memory_order_acq_rel) == -1) stock_del_core(o);
+    else if (lean_rc_mt_fetch_add(o, 1) == -1) stock_del_core(o);
 }
 
 void fast_dec_ref_cold(lean_object * o) {

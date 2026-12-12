@@ -8,7 +8,9 @@ and pathological collision / tombstone / wraparound boundaries.
 #include "flat_hash_test_common.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -525,7 +527,8 @@ void run_pathological_adversarial_suite(uint64_t scale_ops, uint64_t seed, Stats
                 lean::flat_hash_map<uint64_t, FlatVal, PostFinalizerIdenticalH1Hash> fm(0, h);
                 std::unordered_map<uint64_t, StdVal> sm;
                 fm.reserve(ml);
-                PROVE_CHECK(fm.capacity() == cap, ++ops);
+                ++ops;
+                PROVE_CHECK(fm.capacity() == cap, ops);
                 for (size_t i = 0; i < ml; ++i) {
                     ++ops;
                     PROVE_CHECK(fm.emplace(i, FlatVal(i * 17 + offset)).second, ops);
@@ -559,9 +562,43 @@ int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     uint64_t seed = 0x5EED20261210ULL;
     double scale = 1.0;
+    constexpr uint64_t kMaxBaseOps = 400000ULL;
+    constexpr double kMaxScale = 1e9;
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = std::strtoull(argv[++i], nullptr, 0);
-        else if (std::strcmp(argv[i], "--scale") == 0 && i + 1 < argc) scale = std::max(0.05, std::strtod(argv[++i], nullptr));
+        if (std::strcmp(argv[i], "--seed") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                std::fprintf(stderr, "ERROR: --seed requires a non-empty integer argument\n");
+                return 2;
+            }
+            char const * raw = argv[++i];
+            errno = 0;
+            char * end = nullptr;
+            unsigned long long parsed = std::strtoull(raw, &end, 0);
+            if (errno == ERANGE || end == raw || *end != '\0') {
+                std::fprintf(stderr, "ERROR: invalid --seed argument: %s\n", raw);
+                return 2;
+            }
+            seed = static_cast<uint64_t>(parsed);
+        } else if (std::strcmp(argv[i], "--scale") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                std::fprintf(stderr, "ERROR: --scale requires a positive finite number\n");
+                return 2;
+            }
+            char const * raw = argv[++i];
+            errno = 0;
+            char * end = nullptr;
+            double parsed = std::strtod(raw, &end);
+            if (errno == ERANGE || end == raw || *end != '\0' || !std::isfinite(parsed) ||
+                !(parsed > 0.0) || parsed > kMaxScale ||
+                static_cast<double>(kMaxBaseOps) * parsed > static_cast<double>(std::numeric_limits<uint64_t>::max() / 16ULL)) {
+                std::fprintf(stderr, "ERROR: invalid --scale argument (must be finite in (0, %.0e]): %s\n", kMaxScale, raw);
+                return 2;
+            }
+            scale = parsed;
+        } else {
+            std::fprintf(stderr, "ERROR: unknown argument: %s\n", argv[i]);
+            return 2;
+        }
     }
 
 #if LEAN_FLAT_HASH_SSE2
@@ -575,7 +612,11 @@ int main(int argc, char ** argv) {
     std::printf("Differential Lockstep Prover [%s] seed=0x%016" PRIx64 " scale=%.2f\n", simd_mode, seed, scale);
     auto t0 = std::chrono::steady_clock::now();
     Stats stats{};
-    auto scaled = [scale](uint64_t n) { return std::max<uint64_t>(1000, static_cast<uint64_t>(static_cast<double>(n) * scale)); };
+    auto scaled = [scale](uint64_t n) -> uint64_t {
+        double prod = static_cast<double>(n) * scale;
+        if (!(prod >= 1000.0)) return 1000ULL;
+        return static_cast<uint64_t>(prod);
+    };
 
     verify_unfinalize_bijection();
     run_lockstep_map_set_fuzz<uint64_t>("uint64_t map+set lockstep", scaled(400000), seed ^ 0xA001ULL,

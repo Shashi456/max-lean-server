@@ -13,12 +13,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from kimina_client import CheckRequest, Infotree, Snippet, VerifyRequestBody, VerifyResponse
 from kimina_client.models import CheckResponse
 from loguru import logger
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr, field_validator
 
-from ..cache_singleflight import SEMANTICS_VERSION, RawVerifyOutcome, VerificationCacheSingleflight, build_batch_trace_event, is_deterministic_for_cache, make_cache_key, summarize_lean_payload
-from ..header_parser import ParsedSnippet, RoutingMode, inject_options_into_aligned_body, inject_options_into_whole_file, parse_lean_snippet, strip_lean_comments_and_strings, validate_and_format_lean_options
+from ..cache_singleflight import SEMANTICS_VERSION, RawVerifyOutcome, VerificationCacheSingleflight, build_batch_trace_event, has_command_side_effects, is_deterministic_for_cache, make_cache_key, summarize_lean_payload
+from ..header_parser import ParsedSnippet, RoutingMode, inject_options_into_aligned_body, inject_options_into_whole_file, option_values_equal, parse_lean_snippet, strip_lean_comments_and_strings, validate_and_format_lean_options
 from ..manager import GroupFlightState, Manager, cost_offset_from_prediction, extract_prefix_hashes, normalize_group_id, predict_snippet_cost
-from ..settings import NoAvailableReplError, StaleWorkerFrameError, fast_json_response, is_valid_env_id, require_key, splice_json_object_field, wrap_raw_json_fragment
+from ..settings import NoAvailableReplError, StaleWorkerFrameError, fast_json_response, get_env, is_valid_env_id, require_key, splice_json_object_field, wrap_raw_json_fragment
 
 router = APIRouter()
 backward_router = APIRouter()
@@ -26,7 +26,6 @@ T = TypeVar("T")
 VALID_INFOTREE_MODES = frozenset({"full", "tactics", "original", "substantive", "failure_goals"})
 _DECL_KW_RE = re.compile(r"\b(?:theorem|lemma|example|def|abbrev|instance|structure|inductive|class|opaque)\b")
 _GROUP_CHEAT_RE = re.compile(r"(?:#exit\b|#guard_msgs\b|#eval\b|\baxiom\b|\bsorry\b|\badmit\b|\bsorryAx\b|\bnative_decide\b|\+native\b|\bnative\s*:=|\bbv_decide\b|\bofReduceBool\b|\bofReduceNat\b|\breduceBool\b|\breduceNat\b|\bskipKernelTC\b|\bbyAsSorry\b|\bproofAsSorry\b|\bdebug\.|\bwarn\.sorry\b|\blinter\.sorry\b|(?:\bapply|\bexact|\brw|\bsimp)\?(?![A-Za-z0-9_'])|\bunsafe\b|\bimplemented_by\b|\bextern\b|\bcsimp\b|\btrustCompiler\b|\baddDecl\b|\baddDeclWithoutChecking\b|\bdoCheck\b|\brun_cmd\b|\brun_elab\b|\brun_meta\b|\brun_tac\b|\bby_elab\b)")
-_WORKER_TAINT_RE = re.compile(r"(?:#eval\b|\brun_(?:cmd|elab|meta|tac)\b|\bby_elab\b|\belab(?:_rules)?\b|\bd?simproc_decl\b|\bdeclare_aesop_rule_sets\b|\bregister_(?:simp_attr|label_attr|option)\b|\b(?:builtin_)?initialize\b|\blintersRef\b|\binheritedTraceOptions\b|\bpersistentEnvExtensionsRef\b|\bIO\.asTask\b|\bTask\.spawn\b|«(?:IO|Lean|Elab|System|elab|run_|initialize))")
 _cancelled_item = lambda sid, wid, dt=0.0: {"id": sid, "time": dt, "verdict": "cancelled", "cancelled": True, "cancelled_by": wid, "error": f"Cancelled after sibling '{wid}' verified"}
 _err_item = lambda sid, dt, msg, uid=None: {"id": sid, "time": dt, "error": msg, **({"diagnostics": {"repl_uuid": uid}} if uid else {})}
 
@@ -35,17 +34,35 @@ def _pop_trace_meta(item: dict[str, Any]) -> bytes | None:
     raw_b = item.pop("_raw_response_bytes", None)
     item.pop("_trace_has_err", None)
     item.pop("_trace_sorries", None)
+    item.pop("_header_error", None)
     return raw_b if isinstance(raw_b, bytes) else None
 
 
+def _strip_infotree(v: Any) -> Any:
+    return (v.strip() or None) if isinstance(v, str) else v
+
+
+def _reject_bool_timeout(v: Any) -> Any:
+    if isinstance(v, bool):
+        raise ValueError("timeout must be a number, not a boolean")
+    return v
+
+
 class _OptBatchMixin(BaseModel):
-    bypass_cache: bool = False
-    options: dict[str, bool | int | str] | None = None
-    import_policy: str = "exact"
-    group_id: str | None = None
-    stop_on_first_pass: bool = False
-    stop_after_first_verified: bool | None = None
-    group_join: bool = False
+    bypass_cache: StrictBool = False
+    options: dict[str, StrictBool | StrictInt | StrictStr] | None = None
+    import_policy: StrictStr = "exact"
+    group_id: StrictStr | None = None
+    stop_on_first_pass: StrictBool = False
+    stop_after_first_verified: StrictBool | None = None
+    group_join: StrictBool = False
+
+    @field_validator("group_id")
+    @classmethod
+    def _validate_group_id(cls, v: str | None) -> str | None:
+        if v is not None and not v.strip():
+            raise ValueError("group_id cannot be empty or whitespace-only")
+        return v
 
     @property
     def effective_stop_on_first(self) -> bool:
@@ -54,12 +71,35 @@ class _OptBatchMixin(BaseModel):
 
 class OptCheckRequest(CheckRequest, _OptBatchMixin):
     timeout: float = Field(30.0, gt=0, allow_inf_nan=False)
-    infotree: Infotree | str | None = None
+    debug: StrictBool = False
+    reuse: StrictBool = True
+    infotree: Infotree | StrictStr | None = None
+
+    @field_validator("timeout", mode="before")
+    @classmethod
+    def _check_timeout(cls, v: Any) -> Any:
+        return _reject_bool_timeout(v)
+
+    @field_validator("infotree", mode="before")
+    @classmethod
+    def _check_infotree(cls, v: Any) -> Any:
+        return _strip_infotree(v)
 
 
 class OptVerifyRequestBody(VerifyRequestBody, _OptBatchMixin):
     timeout: float = Field(300.0, gt=0, allow_inf_nan=False)
-    infotree_type: Infotree | str | None = None
+    disable_cache: StrictBool = False
+    infotree_type: Infotree | StrictStr | None = None
+
+    @field_validator("timeout", mode="before")
+    @classmethod
+    def _check_timeout(cls, v: Any) -> Any:
+        return _reject_bool_timeout(v)
+
+    @field_validator("infotree_type", mode="before")
+    @classmethod
+    def _check_infotree_type(cls, v: Any) -> Any:
+        return _strip_infotree(v)
 
 
 class GroupCancelRequest(BaseModel):
@@ -107,8 +147,18 @@ def _normalize_repl_command_response(cmd_resp: Any) -> tuple[dict[str, Any] | No
         return None, "Malformed REPL response: invalid message field"
     if not has_env and not has_msg:
         return None, "Malformed REPL response: missing env"
-    if has_msg and not isinstance(cmd_resp.get("messages"), list):
-        cmd_resp = {**cmd_resp, "messages": [{"severity": "error", "data": str(raw_msg)}]}
+    if has_msg:
+        if has_env:
+            return None, f"Malformed REPL response: scalar error alongside env ({raw_msg})"
+        msgs = cmd_resp.get("messages")
+        has_err_msg = isinstance(msgs, list) and any(
+            isinstance(m, dict) and str(m.get("severity") or "").strip().lower() == "error"
+            for m in msgs
+        )
+        if not has_err_msg:
+            base_msgs = list(msgs) if isinstance(msgs, list) else []
+            base_msgs.append({"severity": "error", "data": str(raw_msg)})
+            cmd_resp = {**cmd_resp, "messages": base_msgs}
     return cmd_resp, None
 
 
@@ -147,7 +197,7 @@ async def _execute_single_uncached(*, snippet: Snippet, parsed: ParsedSnippet, t
         manager.metrics.tier1_closure_hits_total += 1
 
     p_anchor, p_full, pre_ms, leaf_ms = pre_prefix if pre_prefix is not None else (extract_prefix_hashes("import Mathlib", opts_cmd_key, parsed.body) if (is_tier1 and manager.prefix_affinity_active) else (0, 0, 0.0, 0.0))
-    is_tainted = _WORKER_TAINT_RE.search(parsed.body) is not None
+    is_tainted = has_command_side_effects(parsed.body)
     t_acq0, repl, eff_infotree, force_empty_fg = time.perf_counter(), None, infotree, False
     try:
         for attempt in range(2):
@@ -164,21 +214,23 @@ async def _execute_single_uncached(*, snippet: Snippet, parsed: ParsedSnippet, t
             if fail is not None or repl is None:
                 assert fail is not None
                 if fail.error is not None:
-                    return {"id": snippet.id, "time": fail.elapsed, "error": fail.error, "diagnostics": fail.diagnostics or {"repl_uuid": fail.repl_uuid}}
+                    return {"id": snippet.id, "time": fail.elapsed, "error": fail.error, "diagnostics": fail.diagnostics or {"repl_uuid": fail.repl_uuid}, "_header_error": True}
                 if parsed.raw_header.rstrip(" \n\r") != parsed.canonical_header:
-                    return await _run_fresh_whole_file(snippet, parsed, effective_options, timeout, infotree, debug, manager, is_header_fallback=True, repl_uuid=fail.repl_uuid)
+                    fb = await _run_fresh_whole_file(snippet, parsed, effective_options, timeout, infotree, debug, manager, is_header_fallback=True, repl_uuid=fail.repl_uuid)
+                    fb["_header_error"] = True
+                    return fb
                 norm_fail, proto_err = _normalize_repl_command_response(fail.response)
                 if proto_err is not None or norm_fail is None:
                     return _err_item(snippet.id, fail.elapsed, proto_err or "Malformed REPL header response", fail.repl_uuid)
-                return {"id": snippet.id, "time": fail.elapsed, "response": norm_fail, **({"diagnostics": fail.diagnostics} if (debug and fail.diagnostics) else {})}
+                return {"id": snippet.id, "time": fail.elapsed, "response": norm_fail, "_header_error": True, **({"diagnostics": fail.diagnostics} if (debug and fail.diagnostics) else {})}
             try:
+                if is_tainted:
+                    repl.request_retire("taint")
                 cmd_resp, elapsed_time, diag = await repl.send_raw_dict(snippet.id, body_to_send, timeout, infotree=eff_infotree, debug=debug)
                 if force_empty_fg and isinstance(cmd_resp, dict) and "message" not in cmd_resp:
                     cmd_resp["infotree"] = []  # type: ignore[typeddict-item]
                 manager.record_snippet_latency(elapsed_time, is_tier1=is_tier1)
-                if is_tainted:
-                    repl.retire_requested = True
-                elif is_tier1 and p_anchor:
+                if not is_tainted and is_tier1 and p_anchor:
                     manager.record_worker_prefix(repl, p_anchor, p_full)
             except StaleWorkerFrameError as stale_exc:
                 cur_repl, repl = repl, None
@@ -203,7 +255,8 @@ async def _execute_single_uncached(*, snippet: Snippet, parsed: ParsedSnippet, t
                 cur_repl, repl = repl, None
                 norm_resp, proto_err = _normalize_repl_command_response(cmd_resp)
                 if proto_err is not None or norm_resp is None:
-                    cur_repl.protocol_violation = cur_repl.retire_requested = True
+                    cur_repl.protocol_violation = True
+                    cur_repl.request_retire("protocol")
                     manager.metrics.protocol_violations_total += 1
                     await asyncio.shield(manager.destroy_repl(cur_repl, reason="kill"))
                     return _err_item(snippet.id, elapsed_time, proto_err or "Malformed REPL response", str(cur_repl.uuid))
@@ -234,9 +287,9 @@ async def _execute_single_with_cache(*, snippet: Snippet, parsed: ParsedSnippet,
     async def _compute_for_flight() -> RawVerifyOutcome:
         raw_item = await run_uncached(max(timeout, cache.server_max_timeout), True)
         leader_meta.update(time=float(raw_item.get("time", 0.0)), diag=raw_item.get("diagnostics"), shifted=bool(raw_item.get("positions_shifted", False)))
-        if raw_item.get("error") is None and isinstance(resp := raw_item.get("response"), dict) and ("message" not in resp) and (resp.get("cancelled") is not True) and (resp.get("dirty") is not True) and is_valid_env_id(resp.get("env")):
+        if not raw_item.get("_header_error") and raw_item.get("error") is None and isinstance(resp := raw_item.get("response"), dict) and ("message" not in resp) and (resp.get("cancelled") is not True) and (resp.get("dirty") is not True) and is_valid_env_id(resp.get("env")):
             return RawVerifyOutcome(payload=cast(dict[str, Any], resp), is_cacheable=True)
-        return RawVerifyOutcome(payload={"__uncacheable_item__": True, **{k: raw_item.get(k) for k in ("time", "error", "response", "diagnostics")}}, is_cacheable=False)
+        return RawVerifyOutcome(payload={"__uncacheable_item__": True, "_header_error": bool(raw_item.get("_header_error")), **{k: raw_item.get(k) for k in ("time", "error", "response", "diagnostics")}}, is_cacheable=False)
 
     t0 = time.perf_counter()
     try:
@@ -250,6 +303,8 @@ async def _execute_single_with_cache(*, snippet: Snippet, parsed: ParsedSnippet,
         raw_bytes, has_err, sorry_cnt = cached_payload
         out_item: dict[str, Any] = {"id": snippet.id, "time": rep_time, "response": wrap_raw_json_fragment(raw_bytes), "_raw_response_bytes": raw_bytes, "_trace_has_err": has_err, "_trace_sorries": sorry_cnt}
     elif cached_payload.get("__uncacheable_item__") is True:
+        if status == "COALESCE" and cached_payload.get("_header_error"):
+            return await run_uncached(timeout, reuse), "BYPASS"
         unc_out = {"id": snippet.id, "time": float(cached_payload.get("time") or wall_s), **{k: cached_payload[k] for k in ("error", "response") if cached_payload.get(k) is not None}}
         if debug and cached_payload.get("diagnostics"):
             unc_out["diagnostics"] = cached_payload["diagnostics"]
@@ -260,7 +315,7 @@ async def _execute_single_with_cache(*, snippet: Snippet, parsed: ParsedSnippet,
     baked = manager.default_options if parsed.routing_mode == RoutingMode.EMPTY_HEADER else {}
     if is_promoted:
         out_item["header_promoted"] = True
-    if leader_meta.get("shifted") or (parsed.header_line_count == 0 and any(baked.get(k) != v for k, v in (effective_options or {}).items())):
+    if leader_meta.get("shifted") or (parsed.header_line_count == 0 and any(not (k in baked and option_values_equal(baked[k], v)) for k, v in (effective_options or {}).items())):
         out_item["positions_shifted"] = True
     if debug:
         out_item["diagnostics"] = leader_meta.get("diag") or {"repl_uuid": f"cache-{status.lower()}", "cpu_max": 0.0, "cpu_ms": 0.0, "memory_max": 0}
@@ -286,6 +341,8 @@ async def run_checks_dicts(snippets: list[Snippet], timeout: float, debug: bool,
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
+    if group_id is not None and not group_id.strip():
+        raise HTTPException(422, "group_id cannot be empty or whitespace-only")
     norm_group = normalize_group_id(group_id)
     has_group, auto_stop, allow_hist = bool(norm_group), bool(norm_group and stop_on_first_pass), bool(group_join and not bypass_cache)
     group_key = (tenant_scope, norm_group)
@@ -322,7 +379,7 @@ async def run_checks_dicts(snippets: list[Snippet], timeout: float, debug: bool,
         prefixes = [extract_prefix_hashes("import Mathlib", opts_cmd_key, parsed_list[i].body) if (use_prefix_batch and t1_pairs[i][0]) else (0, 0, 0.0, 0.0) for i in range(n_snips)]
         prefix_sems: dict[int, asyncio.Semaphore] = {}
         if use_prefix_batch and n_snips >= 4:
-            cohort_k = max(1, int(os.environ.get("LEAN_SERVER_PREFIX_BATCH_K", "4")))
+            cohort_k = max(1, int(get_env("LEAN_SERVER_PREFIX_BATCH_K", "4") or "4"))
             anchor_counts: dict[int, int] = {}
             for pa, _, _, _ in prefixes:
                 if pa != 0:
@@ -474,7 +531,12 @@ async def check(request: OptCheckRequest, raw_request: Request, _: str | None = 
 @backward_router.post("/one_pass_verify_batch", response_model=VerifyResponse, response_model_exclude_none=True)
 @backward_router.post("/verify", response_model=VerifyResponse, response_model_exclude_none=True)
 async def one_pass_verify_batch(body: OptVerifyRequestBody, raw_request: Request, _: str | None = Depends(require_key)) -> Response:
-    snippets = [Snippet(id=str(c.custom_id), code=str(c.proof if c.proof is not None else (c.code or ""))) for c in body.codes]
+    if not body.codes:
+        raise HTTPException(422, "'codes' must contain at least one item")
+    try:
+        snippets = [Snippet(id=str(c.custom_id), code=c.get_proof_content()) for c in body.codes]
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     check_dicts, headers = await _run_http_batch(raw_request, endpoint=str(raw_request.url.path), snippets=snippets, timeout=float(body.timeout), debug=False, reuse=not body.disable_cache, infotree=body.infotree_type, opts=body)
     results: list[dict[str, Any]] = []
     for item in check_dicts:

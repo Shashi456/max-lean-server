@@ -2,11 +2,13 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use parking_lot::Mutex;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 
@@ -14,22 +16,33 @@ use crate::env_probe::{blake2b_bytes, hex_encode, now_unix_s, Blake2bHasher};
 
 pub const SEMANTICS_VERSION: u32 = 3;
 
-const NON_DET_IO_TOKENS: &[&str] = &[
-    "IO.FS.", "IO.Process.", "IO.monoMsNow", "IO.monoNanosNow", "IO.rand", "IO.getEnv",
-    "IO.getRandomBytes", "IO.asTask", "open IO", "«IO»", "«IO.", "run_cmd", "run_elab",
-    "run_meta", "run_tac", "by_elab", "initialize", "builtin_initialize",
-    "inheritedTraceOptions", "getFileMap", "fileMap", "include_str", "System.FilePath",
-    "lintersRef", "persistentEnvExtensionsRef", "declare_aesop_rule_sets",
-    "simproc_decl", "dsimproc_decl",
-];
-
 const SORRY_WARN_SNIPPETS: &[&str] = &[
     "declaration uses 'sorry'", "uses 'sorry'", "declaration uses `sorry`",
     "using '#exit' to interrupt lean", "using 'exit' to interrupt lean",
 ];
 
-pub fn is_deterministic_for_cache(code: &str) -> bool {
-    !NON_DET_IO_TOKENS.iter().any(|tok| code.contains(tok))
+fn effectful_command_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(concat!(
+            r"(?:#eval\b|",
+            r"\brun_(?:cmd|elab|meta|tac)\b|\bby_elab\b|\belab(?:_rules)?\b|",
+            r"\bd?simproc(?:_decl)?\b|\bdeclare_aesop_rule_sets\b|",
+            r"\bregister_(?:simp_attr|label_attr|option)\b|\bregisterEnvExtension\b|\benv_extension\b|",
+            r"\b(?:builtin_)?initialize\b|\baddLinter\b|",
+            r"\blintersRef\b|\binheritedTraceOptions\b|\bpersistentEnvExtensionsRef\b|",
+            r"\bIO\.(?:FS|Process|monoMsNow|monoNanosNow|rand|getEnv|getRandomBytes|asTask|currentDir|sleep)\b|",
+            r"\bStd\.Time\b|\bTask\.spawn\b|\bopen\s+IO\b|\bSystem\.FilePath\b|",
+            r"\bgetFileMap\b|\bfileMap\b|\binclude_str\b|",
+            r"\bunsafe\b|\bextern\b|\bimplemented_by\b|",
+            r"«(?:IO|Lean|Elab|System|elab|run_|initialize))"
+        ))
+        .expect("valid effectful command regex")
+    })
+}
+
+pub fn is_effectful_or_tainted_command(code: &str) -> bool {
+    effectful_command_re().is_match(code)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -185,6 +198,7 @@ pub fn normalize_group_id(raw: &str) -> String {
 pub struct CachedValue {
     pub raw_response: Arc<Vec<u8>>,
     pub summary: PayloadSummary,
+    pub header_promoted: bool,
     pub positions_shifted: bool,
 }
 
@@ -214,6 +228,12 @@ struct LruNode {
     bytes: usize,
     prev: Option<usize>,
     next: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PutOutcome {
+    SkippedOversized,
+    Stored { evicted: usize },
 }
 
 #[derive(Default)]
@@ -263,10 +283,10 @@ impl LruInner {
         self.nodes[idx].as_ref().map(|n| n.val.clone())
     }
 
-    fn put(&mut self, key: CacheKey, val: CachedValue) -> usize {
+    fn put(&mut self, key: CacheKey, val: CachedValue) -> PutOutcome {
         let bsz = val.raw_response.len() + 64;
         if bsz > self.max_entry_bytes {
-            return 0;
+            return PutOutcome::SkippedOversized;
         }
         if let Some(&idx) = self.map.get(&key) {
             self.detach(idx);
@@ -303,12 +323,14 @@ impl LruInner {
                 evicted += 1;
             }
         }
-        evicted
+        PutOutcome::Stored { evicted }
     }
 }
 
 pub struct InflightFlight {
     pub rx: watch::Receiver<Option<Arc<FlightOutcome>>>,
+    exec_started_tx: watch::Sender<Option<Instant>>,
+    exec_started_rx: watch::Receiver<Option<Instant>>,
     waiters: AtomicUsize,
     task_handle: Mutex<Option<tokio::task::AbortHandle>>,
 }
@@ -316,7 +338,32 @@ pub struct InflightFlight {
 impl InflightFlight {
     fn new() -> (Self, watch::Sender<Option<Arc<FlightOutcome>>>) {
         let (tx, rx) = watch::channel(None);
-        (Self { rx, waiters: AtomicUsize::new(1), task_handle: Mutex::new(None) }, tx)
+        let (exec_started_tx, exec_started_rx) = watch::channel(None);
+        (
+            Self {
+                rx,
+                exec_started_tx,
+                exec_started_rx,
+                waiters: AtomicUsize::new(1),
+                task_handle: Mutex::new(None),
+            },
+            tx,
+        )
+    }
+
+    pub fn mark_exec_started(&self) {
+        let _ = self.exec_started_tx.send_if_modified(|cur| {
+            if cur.is_none() {
+                *cur = Some(Instant::now());
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub fn exec_started_rx(&self) -> watch::Receiver<Option<Instant>> {
+        self.exec_started_rx.clone()
     }
 
     pub fn set_abort_handle(&self, handle: tokio::task::AbortHandle) {
@@ -365,6 +412,9 @@ impl WaiterGuard {
     pub fn rx(&self) -> watch::Receiver<Option<Arc<FlightOutcome>>> {
         self.flight.rx.clone()
     }
+    pub fn exec_started_rx(&self) -> watch::Receiver<Option<Instant>> {
+        self.flight.exec_started_rx()
+    }
 }
 
 impl Drop for WaiterGuard {
@@ -406,9 +456,10 @@ pub struct CacheStats {
     pub bypasses: u64,
     pub bypassed: u64,
     pub stores: u64,
+    pub oversized_skips: u64,
     pub evictions: u64,
-    pub cache_enabled: u8,
-    pub singleflight_enabled: u8,
+    pub cache_enabled: bool,
+    pub singleflight_enabled: bool,
 }
 
 #[derive(Default)]
@@ -418,6 +469,7 @@ struct CacheCounters {
     coalesced: AtomicU64,
     bypasses: AtomicU64,
     stores: AtomicU64,
+    oversized_skips: AtomicU64,
     evictions: AtomicU64,
 }
 
@@ -425,6 +477,8 @@ pub struct VerificationCacheSingleflight {
     lru: Mutex<LruInner>,
     inflight: Arc<DashMap<CacheKey, Arc<InflightFlight>>>,
     c: CacheCounters,
+    cache_enabled: bool,
+    singleflight_enabled: bool,
 }
 
 pub enum CacheLookup {
@@ -434,11 +488,59 @@ pub enum CacheLookup {
 }
 
 impl VerificationCacheSingleflight {
-    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+    pub fn new(max_entries: usize, max_bytes: usize, cache_enabled: bool, singleflight_enabled: bool) -> Self {
         Self {
             lru: Mutex::new(LruInner::new(max_entries, max_bytes, 2 * 1024 * 1024)),
             inflight: Arc::new(DashMap::new()),
             c: CacheCounters::default(),
+            cache_enabled,
+            singleflight_enabled,
+        }
+    }
+
+    pub fn cache_enabled(&self) -> bool { self.cache_enabled }
+    pub fn singleflight_enabled(&self) -> bool { self.singleflight_enabled }
+
+    pub fn get_l1(&self, key: &CacheKey) -> Option<CachedValue> {
+        if !self.cache_enabled {
+            return None;
+        }
+        let hit = self.lru.lock().get(key);
+        if hit.is_some() {
+            self.c.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        hit
+    }
+
+    pub fn note_miss(&self) {
+        self.c.misses.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn store_l1(&self, key: CacheKey, outcome: &FlightOutcome) {
+        if !self.cache_enabled || !outcome.cacheable || outcome.cancelled || outcome.error.is_some() {
+            return;
+        }
+        let Some(raw) = &outcome.raw_response else { return };
+        if validate_and_inspect_lean_payload(raw).map_or(false, |(_, ok, _)| ok) {
+            match self.lru.lock().put(
+                key,
+                CachedValue {
+                    raw_response: Arc::clone(raw),
+                    summary: outcome.summary,
+                    header_promoted: outcome.header_promoted,
+                    positions_shifted: outcome.positions_shifted,
+                },
+            ) {
+                PutOutcome::Stored { evicted } => {
+                    self.c.stores.fetch_add(1, Ordering::Relaxed);
+                    if evicted > 0 {
+                        self.c.evictions.fetch_add(evicted as u64, Ordering::Relaxed);
+                    }
+                }
+                PutOutcome::SkippedOversized => {
+                    self.c.oversized_skips.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 
@@ -447,8 +549,7 @@ impl VerificationCacheSingleflight {
     }
 
     fn register_leader(&self, key: CacheKey, put: impl FnOnce(Arc<InflightFlight>)) -> CacheLookup {
-        if let Some(hit) = self.lru.lock().get(&key) {
-            self.c.hits.fetch_add(1, Ordering::Relaxed);
+        if let Some(hit) = self.get_l1(&key) {
             return CacheLookup::Hit(hit);
         }
         let (flight_raw, tx) = InflightFlight::new();
@@ -466,8 +567,7 @@ impl VerificationCacheSingleflight {
     }
 
     pub fn lookup_or_register(&self, key: CacheKey) -> CacheLookup {
-        if let Some(hit) = self.lru.lock().get(&key) {
-            self.c.hits.fetch_add(1, Ordering::Relaxed);
+        if let Some(hit) = self.get_l1(&key) {
             return CacheLookup::Hit(hit);
         }
         match self.inflight.entry(key) {
@@ -484,24 +584,7 @@ impl VerificationCacheSingleflight {
     }
 
     pub fn finish_flight(&self, key: CacheKey, leader_guard: LeaderFlightGuard, outcome: Arc<FlightOutcome>) {
-        if outcome.cacheable && !outcome.cancelled && outcome.error.is_none() {
-            if let Some(raw) = &outcome.raw_response {
-                if validate_and_inspect_lean_payload(raw).map_or(false, |(_, ok, _)| ok) {
-                    let evicted = self.lru.lock().put(
-                        key,
-                        CachedValue {
-                            raw_response: Arc::clone(raw),
-                            summary: outcome.summary,
-                            positions_shifted: outcome.positions_shifted,
-                        },
-                    );
-                    self.c.stores.fetch_add(1, Ordering::Relaxed);
-                    if evicted > 0 {
-                        self.c.evictions.fetch_add(evicted as u64, Ordering::Relaxed);
-                    }
-                }
-            }
-        }
+        self.store_l1(key, &outcome);
         leader_guard.complete(outcome);
     }
 
@@ -526,9 +609,10 @@ impl VerificationCacheSingleflight {
             bypasses: bypassed,
             bypassed,
             stores: self.c.stores.load(Ordering::Relaxed),
+            oversized_skips: self.c.oversized_skips.load(Ordering::Relaxed),
             evictions: self.c.evictions.load(Ordering::Relaxed),
-            cache_enabled: 1,
-            singleflight_enabled: 1,
+            cache_enabled: self.cache_enabled,
+            singleflight_enabled: self.singleflight_enabled,
         }
     }
 }
@@ -610,8 +694,12 @@ mod tests {
 
     #[test]
     fn test_cache_key_determinism_and_nondet() {
-        assert!(!is_deterministic_for_cache("def f := IO.monoMsNow"));
-        assert!(is_deterministic_for_cache("theorem t : 1 = 1 := rfl"));
+        assert!(is_effectful_or_tainted_command("def f := IO.monoMsNow"));
+        assert!(is_effectful_or_tainted_command("import Std\n#eval Std.Time.Timestamp.now"));
+        assert!(is_effectful_or_tainted_command("example : True := by\n  run_tac pure ()\n  trivial"));
+        assert!(is_effectful_or_tainted_command("run_meta pure ()"));
+        assert!(is_effectful_or_tainted_command("def t := Task.spawn fun () => ()"));
+        assert!(!is_effectful_or_tainted_command("theorem t : 1 = 1 := rfl"));
         let k1 = make_cache_key("ws1", "cached_header:import Mathlib", "\ntheorem t : True := trivial", None, "exact", "", "");
         let k2 = make_cache_key("ws1", "cached_header:import Mathlib", "\ntheorem t : True := trivial", None, "exact", "", "");
         let k3 = make_cache_key("ws1", "cached_header:import Mathlib", "\ntheorem t : True := trivial", Some("full"), "exact", "", "");
@@ -620,14 +708,47 @@ mod tests {
     }
 
     #[test]
-    fn test_lru_eviction() {
+    fn test_lru_eviction_and_oversized_accounting() {
         let mut lru = LruInner::new(2, 1024, 512);
-        let v = |b: &[u8]| CachedValue { raw_response: Arc::new(b.to_vec()), summary: PayloadSummary::default(), positions_shifted: false };
-        let (k1, k2, k3) = ([1u8; 16], [2u8; 16], [3u8; 16]);
-        lru.put(k1, v(b"{\"env\":0}"));
-        lru.put(k2, v(b"{\"env\":1}"));
+        let v = |b: &[u8]| CachedValue {
+            raw_response: Arc::new(b.to_vec()),
+            summary: PayloadSummary::default(),
+            header_promoted: false,
+            positions_shifted: false,
+        };
+        let (k1, k2, k3, k4) = ([1u8; 16], [2u8; 16], [3u8; 16], [4u8; 16]);
+        assert_eq!(lru.put(k1, v(b"{\"env\":0}")), PutOutcome::Stored { evicted: 0 });
+        assert_eq!(lru.put(k2, v(b"{\"env\":1}")), PutOutcome::Stored { evicted: 0 });
         assert!(lru.get(&k1).is_some());
-        assert_eq!(lru.put(k3, v(b"{\"env\":2}")), 1);
+        assert_eq!(lru.put(k3, v(b"{\"env\":2}")), PutOutcome::Stored { evicted: 1 });
         assert!(lru.get(&k2).is_none() && lru.get(&k1).is_some() && lru.get(&k3).is_some());
+        let big = vec![b'x'; 600];
+        assert_eq!(lru.put(k4, v(&big)), PutOutcome::SkippedOversized);
+
+        let cache = VerificationCacheSingleflight::new(16, 4096, true, true);
+        let huge_payload = format!("{{\"env\":0,\"messages\":[{{\"severity\":\"info\",\"data\":\"{}\"}}]}}", "a".repeat(3 * 1024 * 1024));
+        let out = FlightOutcome {
+            raw_response: Some(Arc::new(huge_payload.into_bytes())),
+            summary: PayloadSummary { has_error: false, sorry_count: 0, has_env: true },
+            cacheable: true,
+            ..Default::default()
+        };
+        cache.store_l1(k4, &out);
+        let st = cache.stats();
+        assert_eq!(st.entries, 0);
+        assert_eq!(st.stores, 0);
+        assert_eq!(st.oversized_skips, 1);
+
+        let disabled = VerificationCacheSingleflight::new(16, 4096, false, false);
+        let small = FlightOutcome {
+            raw_response: Some(Arc::new(br#"{"env":0,"messages":[]}"#.to_vec())),
+            summary: PayloadSummary { has_error: false, sorry_count: 0, has_env: true },
+            cacheable: true,
+            ..Default::default()
+        };
+        disabled.store_l1(k1, &small);
+        assert!(disabled.get_l1(&k1).is_none());
+        let dst = disabled.stats();
+        assert_eq!((dst.entries, dst.stores, dst.cache_enabled, dst.singleflight_enabled), (0, 0, false, false));
     }
 }

@@ -15,6 +15,16 @@ T = TypeVar("T", bound=BaseModel)
 logger = logging.getLogger("kimina-client")
 
 
+def _is_retryable_exc(exc: BaseException) -> bool:
+    if isinstance(exc, ValueError):
+        return False
+    resp = getattr(exc, "response", None)
+    status = getattr(resp, "status_code", None)
+    if isinstance(status, int) and 400 <= status < 500 and status not in (408, 429):
+        return False
+    return True
+
+
 def _match_column(columns: list[str], target: str, fallbacks: tuple[str, ...]) -> str:
     for cand in (target, *fallbacks):
         if cand in columns:

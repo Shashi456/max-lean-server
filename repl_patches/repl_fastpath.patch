@@ -2,7 +2,7 @@ diff --git a/REPL/Frontend.lean b/REPL/Frontend.lean
 index 81575ed..248faf0 100644
 --- a/REPL/Frontend.lean
 +++ b/REPL/Frontend.lean
-@@ -9,18 +9,728 @@ open Lean Elab
+@@ -9,18 +9,757 @@ open Lean Elab
  
  namespace Lean.Elab.IO
  
@@ -209,6 +209,8 @@ index 81575ed..248faf0 100644
 +  reusedCmds : Nat := 0
 +  /-- Evicted/cleared docs dropped after `printFlush` to keep RC teardown off the critical path. -/
 +  graveyard  : Array CachedPrefixDoc := #[]
++  /-- Memoized `(baseEnvId, trustedStandardBase)` to avoid rescanning `env.header.moduleNames` per request. -/
++  trustedEnv? : Option (Nat × Bool) := none
 +  deriving Inhabited
 +
 +/-- Thread-local (ST) ref allocated inside `main` (never `initialize` -> avoids `lean_mark_mt`). -/
@@ -263,6 +265,33 @@ index 81575ed..248faf0 100644
 +    unsafeNeedles.any (unescaped.contains ·)
 +  else
 +    false
++
++private def nameRoot : Name → Name
++  | .str .anonymous s => .str .anonymous s
++  | .num .anonymous v => .num .anonymous v
++  | .str p _ => nameRoot p
++  | .num p _ => nameRoot p
++  | .anonymous => .anonymous
++
++private def isTrustedPrefixRoot (root : Name) : Bool :=
++  root == `Init || root == `Std || root == `Lean || root == `Lake ||
++  root == `Mathlib || root == `Batteries || root == `Aesop ||
++  root == `Qq || root == `ProofWidgets || root == `Plausible ||
++  root == `ImportGraph || root == `LeanSearchClient || root == `Cli
++
++private def isTrustedPrefixBaseEnv (env : Environment) : Bool :=
++  env.header.imports.all (fun imp => isTrustedPrefixRoot (nameRoot imp.module)) &&
++  env.header.moduleNames.all (fun m => isTrustedPrefixRoot (nameRoot m))
++
++private def checkTrustedPrefixBase
++    (prefixCacheRef : PrefixCacheRef) (baseEnvId : Nat) (env : Environment) : IO Bool := do
++  let st ← prefixCacheRef.get
++  match st.trustedEnv? with
++  | some (id, ok) => if id == baseEnvId then return ok
++  | none => pure ()
++  let ok := isTrustedPrefixBaseEnv env
++  prefixCacheRef.modify fun cur => { cur with trustedEnv? := some (baseEnvId, ok) }
++  return ok
 +
 +/-- Advance Lean nested block-comment depth across a line slice, stopping at `--` when `depth == 0`. -/
 +private def updateCommentDepth (line : String.Slice) (initDepth : Nat) : Nat :=
@@ -736,7 +765,7 @@ index 81575ed..248faf0 100644
  
  /--
  Process some text input, with or without an existing command state.
-@@ -34,10 +744,21 @@ Returns:
+@@ -34,10 +773,22 @@ Returns:
  3. List of messages
  4. List of info trees
  -/
@@ -755,13 +784,14 @@ index 81575ed..248faf0 100644
 +    (leakEnv : Bool := false) (cancelTk? : Option IO.CancelToken := none)
 +    (prefixCacheRef? : Option PrefixCacheRef := none)
 +    (prefixBaseEnvId? : Option Nat := none) (prefixCacheMax : Nat := 0)
-+    (prefixRssLimitMb : Nat := 1400) (prefixInfotreeMode : String := "none") :
++    (prefixRssLimitMb : Nat := 1400) (prefixInfotreeMode : String := "none")
++    (allowCustomPrefixBase : Bool := false) :
 +    IO (Except Bool (Command.State × Command.State × List Message × List InfoTree)) := unsafe do
 +  ensureSearchPathInitialized
    enableInitializersExecution
    let fileName   := fileName.getD "<input>"
    let inputCtx   := Parser.mkInputContext input fileName
-@@ -45,13 +766,39 @@ def processInput (input : String) (cmdState? : Option Command.State)
+@@ -45,13 +796,50 @@ def processInput (input : String) (cmdState? : Option Command.State)
    match cmdState? with
    | none => do
      -- Split the processing into two phases to prevent self-reference in proofs in tactic mode
@@ -785,9 +815,9 @@ index 81575ed..248faf0 100644
      let parserState : Parser.ModuleParserState := {}
 -    let (cmdStateAfter, messages, trees) ← processCommandsWithInfoTrees inputCtx parserState cmdStateBefore
 -    return (cmdStateBefore, cmdStateAfter, messages, trees)
-+    -- Require clean import-only base (`constants.map₂.isEmpty`) so custom persistent bases
-+    -- installing `FileMap`-observing elaborators never enter prefix reuse (#314).
-+    let usePrefixSync :=
++    -- Require clean import-only base (`constants.map₂.isEmpty`) over trusted standard/Mathlib
++    -- modules (unless explicitly opted in) so custom file-reading elaborators never stale-reuse.
++    let prefixCandidate :=
 +      prefixCacheMax != 0 &&
 +      prefixCacheRef?.isSome &&
 +      prefixBaseEnvId?.isSome &&
@@ -795,6 +825,17 @@ index 81575ed..248faf0 100644
 +      cmdStateBefore.scopes.all (fun sc => !Lean.Elab.async.get sc.opts) &&
 +      hasReusablePrefix input &&
 +      !isUnsafeForPrefixReuse input
++    let usePrefixSync ←
++      if prefixCandidate then
++        if allowCustomPrefixBase then
++          pure true
++        else
++          match prefixCacheRef?, prefixBaseEnvId? with
++          | some cacheRef, some baseEnvId =>
++            checkTrustedPrefixBase cacheRef baseEnvId cmdStateBefore.env
++          | _, _ => pure false
++      else
++        pure false
 +    match usePrefixSync, prefixCacheRef? with
 +    | true, some cacheRef =>
 +      let modeHash := prefixModeHash fileName cmdStateBefore prefixInfotreeMode
@@ -979,7 +1020,7 @@ index 93ec423..dd90c7f 100644
  /--
  Finds all appearances of `sorry` in an `InfoTree`, reporting
  * the `ContextInfo` at that point,
-@@ -248,12 +301,136 @@ Finds all appearances of `sorry` in an `InfoTree`, reporting
+@@ -248,12 +301,205 @@ Finds all appearances of `sorry` in an `InfoTree`, reporting
  * and the start and end positions of the `sorry` in the file.
  -/
  def sorries (t : InfoTree) : List (ContextInfo × SorryType × Position × Position) :=
@@ -1119,6 +1160,75 @@ index 93ec423..dd90c7f 100644
 +        return some hit
 +    return none
 +  (go.run {}).1
++
++private partial def isExampleCommandStx (stx : Syntax) : Bool :=
++  let k := stx.getKind
++  if k == `Lean.Parser.Command.declaration then
++    (stx.getArg 1).getKind == `Lean.Parser.Command.example
++  else if k == `Lean.Parser.Command.example then
++    true
++  else if k == `Lean.Parser.Command.in then
++    isExampleCommandStx (stx.getArg 2)
++  else
++    false
++
++private partial def findDirectSorryAxConstAux
++    (t : InfoTree) (ctx? : Option ContextInfo)
++    (acc : Array (Position × Position)) : Array (Position × Position) :=
++  match t with
++  | .context ctx child =>
++    findDirectSorryAxConstAux child (ctx.mergeIntoOuter? ctx?) acc
++  | .hole _ => acc
++  | .node info children => Id.run do
++    let mut out := acc
++    match info with
++    | .ofTermInfo i =>
++      if !i.stx.isSorryTerm && i.expr.isConstOf ``sorryAx then
++        let range := match ctx? with
++          | some ctx => stxRange ctx.fileMap i.stx
++          | none => ({ line := 0, column := 0 }, { line := 0, column := 0 })
++        out := out.push range
++    | _ => pure ()
++    for child in children do
++      out := findDirectSorryAxConstAux child ctx? out
++    return out
++
++private partial def findSorryAxInExampleTreeAux
++    (t : InfoTree) (ctx? : Option ContextInfo) (includeSynthetic : Bool) :
++    StateM (Std.HashSet Expr × Array (Position × Position)) Unit := do
++  match t with
++  | .context ctx child =>
++    findSorryAxInExampleTreeAux child (ctx.mergeIntoOuter? ctx?) includeSynthetic
++  | .hole _ => pure ()
++  | .node info children =>
++    match info with
++    | .ofCommandInfo ci =>
++      if isExampleCommandStx ci.stx then
++        if !includeSynthetic || t.mayContainReplSorry then
++          let hits := findDirectSorryAxConstAux t ctx? #[]
++          modify fun (vis, acc) => (vis, acc ++ hits)
++        else
++          let hit? ← modifyGet fun (vis, acc) =>
++            let (res, vis') := (findSorryAxInTreeAux t ctx?).run vis
++            (res, (vis', acc))
++          if let some hit := hit? then
++            modify fun (vis, acc) => (vis, acc.push hit)
++      else
++        pure ()
++    | _ =>
++      for child in children do
++        findSorryAxInExampleTreeAux child ctx? includeSynthetic
++
++/--
++Scan only unnamed `example` declaration command subtrees for semantic `sorryAx`,
++excluding interactive inspection commands such as `#check sorryAx`.
++-/
++def findSorryAxInExampleTrees (trees : List InfoTree) (includeSynthetic : Bool := true) :
++    Array (Position × Position) :=
++  let go : StateM (Std.HashSet Expr × Array (Position × Position)) Unit := do
++    for t in trees do
++      findSorryAxInExampleTreeAux t none includeSynthetic
++  (go.run ({}, #[])).2.2
  
  def tactics (t : InfoTree) : List (ContextInfo × Syntax × List MVarId × List MVarId × Position × Position × Array Name) :=
      -- HACK: creating a child ngen
@@ -1327,7 +1437,7 @@ index 1e68e45..a357509 100644
        fun ⟨ctx, g, pos, endPos⟩ => do
          let (goal, proofState) ← match g with
          | .tactic g => do
-@@ -111,32 +127,58 @@ def sorries (trees : List InfoTree) (env? : Option Environment) (rootGoals? : Op
+@@ -111,32 +127,76 @@ def sorries (trees : List InfoTree) (env? : Option Environment) (rootGoals? : Op
          | .term lctx (some t) => do
            let s ← ProofSnapshot.create ctx lctx env? [] rootGoals? [t]
            pure ("\n".intercalate <| (← s.ppGoals).map fun s => s!"{s}", some s)
@@ -1338,22 +1448,40 @@ index 1e68e45..a357509 100644
 +        let proofStateId ← if recordProofs then proofState.mapM recordProofSnapshot else pure none
          return Sorry.of goal pos endPos proofStateId
  
-+private def constantInfoHasSorry (ci : ConstantInfo) : Bool :=
-+  ci.type.hasSorry ||
-+  match ci with
-+  | .defnInfo v => v.value.hasSorry
-+  | .thmInfo v => v.value.hasSorry
-+  | .opaqueInfo v => v.value.hasSorry
-+  | .recInfo v => v.rules.any (fun r => r.rhs.hasSorry)
-+  | _ => false
++private def exprHasTargetSorry (e : Expr) (includeSynthetic : Bool) : Bool :=
++  if includeSynthetic then e.hasSorry else e.hasNonSyntheticSorry
 +
-+/-- Scan newly added constants in `newEnv.constants.map₂` (relative to `baseEnv`) for any `sorryAx`. -/
-+private def envDeltaSorryDecl? (baseEnv newEnv : Environment) : Option Name := Id.run do
++private def constantInfoSorryParts (ci : ConstantInfo) (includeSynthetic : Bool) : Bool × Bool :=
++  let typeHas := exprHasTargetSorry ci.type includeSynthetic
++  let valHas := match ci with
++    | .defnInfo v => exprHasTargetSorry v.value includeSynthetic
++    | .thmInfo v => exprHasTargetSorry v.value includeSynthetic
++    | .opaqueInfo v => exprHasTargetSorry v.value includeSynthetic
++    | .recInfo v => v.rules.any (fun r => exprHasTargetSorry r.rhs includeSynthetic)
++    | _ => false
++  (typeHas, valHas)
++
++private def posInRange (p start stop : Position) : Bool :=
++  !(p.lt start || stop.lt p)
++
++/-- Scan all newly added constants in `newEnv.constants.map₂` (relative to `baseEnv`) for `sorryAx`. -/
++private def envDeltaSorryDecls (baseEnv newEnv : Environment) (includeSynthetic : Bool) :
++    Array (Name × Bool × Option (Position × Position)) := Id.run do
++  let mut out : Array (Name × Bool × Option (Position × Position)) := #[]
 +  for (n, ci) in newEnv.constants.map₂.toList do
 +    if (baseEnv.constants.map₂.find? n).isNone && (baseEnv.find? n).isNone then
-+      if constantInfoHasSorry ci then
-+        return some n
-+  return none
++      let (typeHas, valHas) := constantInfoSorryParts ci includeSynthetic
++      if typeHas || valHas then
++        let range? := (Lean.declRangeExt.find? newEnv n).map fun r => (r.range.pos, r.range.endPos)
++        out := out.push (n, typeHas, range?)
++  let key (e : Name × Bool × Option (Position × Position)) : Nat × Nat × String :=
++    match e.2.2 with
++    | some (p, _) => (p.line, p.column, e.1.toString)
++    | none => (0, 0, e.1.toString)
++  return out.qsort fun a b =>
++    let ka := key a
++    let kb := key b
++    ka.1 < kb.1 || (ka.1 == kb.1 && (ka.2.1 < kb.2.1 || (ka.2.1 == kb.2.1 && ka.2.2 < kb.2.2)))
 +
  def ppTactic (ctx : ContextInfo) (stx : Syntax) : IO Format :=
    ctx.runMetaM {} try
@@ -1399,7 +1527,7 @@ index 1e68e45..a357509 100644
  
  
  private def collectFVarsAux : Expr → NameSet
-@@ -233,8 +275,8 @@ def getProofStatus (proofState : ProofSnapshot) : M m String := do
+@@ -233,8 +293,8 @@ def getProofStatus (proofState : ProofSnapshot) : M m String := do
  /-- Record a `ProofSnapshot` and generate a JSON response for it. -/
  def createProofStepReponse (proofState : ProofSnapshot) (old? : Option ProofSnapshot := none) :
      M m ProofStepResponse := do
@@ -1410,7 +1538,7 @@ index 1e68e45..a357509 100644
    let traces ← proofState.newTraces old?
    let trees := proofState.newInfoTrees old?
    let trees ← match old? with
-@@ -246,6 +288,13 @@ def createProofStepReponse (proofState : ProofSnapshot) (old? : Option ProofSnap
+@@ -246,6 +306,13 @@ def createProofStepReponse (proofState : ProofSnapshot) (old? : Option ProofSnap
    -- For debugging purposes, sometimes we print out the trees here:
    -- trees.forM fun t => do IO.println (← t.format)
    let sorries ← sorries trees none (some proofState.rootGoals)
@@ -1424,7 +1552,7 @@ index 1e68e45..a357509 100644
    let id ← recordProofSnapshot proofState
    return {
      proofState := id
-@@ -258,7 +307,7 @@ def createProofStepReponse (proofState : ProofSnapshot) (old? : Option ProofSnap
+@@ -258,7 +325,7 @@ def createProofStepReponse (proofState : ProofSnapshot) (old? : Option ProofSnap
  /-- Pickle a `CommandSnapshot`, generating a JSON response. -/
  def pickleCommandSnapshot (n : PickleEnvironment) : M m (CommandResponse ⊕ Error) := do
    match (← get).cmdStates[n.env]? with
@@ -1433,7 +1561,7 @@ index 1e68e45..a357509 100644
    | some env =>
      discard <| env.pickle n.pickleTo
      return .inl { env := n.env }
-@@ -273,7 +322,7 @@ def unpickleCommandSnapshot (n : UnpickleEnvironment) : M IO CommandResponse :=
+@@ -273,7 +340,7 @@ def unpickleCommandSnapshot (n : UnpickleEnvironment) : M IO CommandResponse :=
  -- This generates a new identifier, which perhaps is not what we want?
  def pickleProofSnapshot (n : PickleProofState) : M m (ProofStepResponse ⊕ Error) := do
    match (← get).proofStates[n.proofState]? with
@@ -1442,7 +1570,7 @@ index 1e68e45..a357509 100644
    | some proofState =>
      discard <| proofState.pickle n.pickleTo
      return .inl (← createProofStepReponse proofState)
-@@ -286,67 +335,174 @@ def unpickleProofSnapshot (n : UnpickleProofState) : M IO (ProofStepResponse ⊕
+@@ -286,67 +353,189 @@ def unpickleProofSnapshot (n : UnpickleProofState) : M IO (ProofStepResponse ⊕
      | some env => pure (some env, false)
      | none => pure (none, true)
    if notFound then
@@ -1456,7 +1584,8 @@ index 1e68e45..a357509 100644
  -/
 -def runCommand (s : Command) : M IO (CommandResponse ⊕ Error) := do
 +def runCommand (s : Command) (defaultLeakEnv0 : Bool := false)
-+    (prefixCacheMax : Nat := 0) (prefixRssLimitMb : Nat := 1400) : M IO (CommandResponse ⊕ Error) := do
++    (prefixCacheMax : Nat := 0) (prefixRssLimitMb : Nat := 1400)
++    (allowCustomPrefixBase : Bool := false) : M IO (CommandResponse ⊕ Error) := do
 +  if s.env.isNone && s.ephemeral == some true then
 +    return .inr { message := "ephemeral mode requires an explicit base `env`.", rid := s.rid }
    let (cmdSnapshot?, notFound) ← do match s.env with
@@ -1493,6 +1622,7 @@ index 1e68e45..a357509 100644
 +    s.rootGoals != some true
 +  let prefixEnvId? := if allowPrefixCache then s.env else none
 +  let prefixInfotreeMode := s.infotree.getD "none"
++  let allowCustomPrefix := allowCustomPrefixBase || (s.prefixCache == some true)
 +  let activeCancelRef? := (← get).activeCancelRef?
 +  let savedTraceOpts? ← if isEphemeral then some <$> Lean.inheritedTraceOptions.get else pure none
 +  let cancelTk? ← activeCancelRef?.mapM fun ref => do
@@ -1506,7 +1636,8 @@ index 1e68e45..a357509 100644
 +      (prefixBaseEnvId? := prefixEnvId?)
 +      (prefixCacheMax := if allowPrefixCache then prefixCacheMax else 0)
 +      (prefixRssLimitMb := prefixRssLimitMb)
-+      (prefixInfotreeMode := prefixInfotreeMode)).toBaseIO
++      (prefixInfotreeMode := prefixInfotreeMode)
++      (allowCustomPrefixBase := allowCustomPrefix)).toBaseIO
 +    let cancelled ← match activeCancelRef? with
 +      | some ref => ref.modifyGet fun
 +        | .cancelled => (true, .idle)
@@ -1545,25 +1676,35 @@ index 1e68e45..a357509 100644
 +  let recordProofs := !isEphemeral
 +  let failureGoals := s.infotree == some "failure_goals"
 +  let hasError := rawMessages.any (·.severity == .error)
++  let syntaxPositions : Array Position :=
++    if trees.any InfoTree.mayContainReplSorry then
++      (trees.flatMap InfoTree.sorries).toArray.map fun ⟨_, _, pos, _⟩ => pos
++    else
++      #[]
 +  let sorries ← sorries trees initialCmdState.env none (recordProofs := recordProofs)
    let sorries ← match s.rootGoals with
 -  | some true => pure (sorries ++ (← collectRootGoalsAsSorries trees initialCmdState.env))
 +  | some true => pure (sorries ++ (← collectRootGoalsAsSorries trees initialCmdState.env (recordProofs := recordProofs)))
    | _ => pure sorries
-+  let sorries :=
-+    if sorries.isEmpty && !hasError then
-+      let envSorry? := envDeltaSorryDecl? initialCmdState.env cmdState.env
-+      let treeSorry? := InfoTree.findSorryAxInTrees? trees
-+      match envSorry?, treeSorry? with
-+      | none, none => sorries
-+      | some declName, some (pos, endPos) =>
-+        [Sorry.of s!"declaration '{declName}' uses 'sorryAx'" pos endPos none]
-+      | some declName, none =>
-+        [Sorry.of s!"declaration '{declName}' uses 'sorryAx'" { line := 0, column := 0 } { line := 0, column := 0 } none]
-+      | none, some (pos, endPos) =>
-+        [Sorry.of "term uses 'sorryAx'" pos endPos none]
-+    else
-+      sorries
++  let envSorryDecls := envDeltaSorryDecls initialCmdState.env cmdState.env (!hasError)
++  let mut extraSorries : Array Sorry := #[]
++  for (declName, typeHas, range?) in envSorryDecls do
++    let coveredBySyntax :=
++      !typeHas &&
++      match range? with
++      | some (sp, ep) => syntaxPositions.any fun p => posInRange p sp ep
++      | none => false
++    if !coveredBySyntax then
++      let (pos, endPos) := range?.getD ({ line := 0, column := 0 }, { line := 0, column := 0 })
++      let label :=
++        if typeHas then
++          s!"declaration '{declName}' type uses 'sorryAx'"
++        else
++          s!"declaration '{declName}' uses 'sorryAx'"
++      extraSorries := extraSorries.push (Sorry.of label pos endPos none)
++  for (pos, endPos) in InfoTree.findSorryAxInExampleTrees trees (!hasError) do
++    extraSorries := extraSorries.push (Sorry.of "example uses 'sorryAx'" pos endPos none)
++  let sorries := sorries ++ extraSorries.toList
    let tactics ← match s.allTactics with
 -  | some true => tactics trees initialCmdState.env
 +  | some true => tactics trees initialCmdState.env (recordProofs := recordProofs)
@@ -1632,19 +1773,21 @@ index 1e68e45..a357509 100644
  
 -def processFile (s : File) : M IO (CommandResponse ⊕ Error) := do
 +def processFile (s : File) (defaultLeakEnv0 : Bool := false)
-+    (prefixCacheMax : Nat := 0) (prefixRssLimitMb : Nat := 1400) : M IO (CommandResponse ⊕ Error) := do
++    (prefixCacheMax : Nat := 0) (prefixRssLimitMb : Nat := 1400)
++    (allowCustomPrefixBase : Bool := false) : M IO (CommandResponse ⊕ Error) := do
    try
      let cmd ← IO.FS.readFile s.path
 -    runCommand { s with env := s.env, cmd }
 +    runCommand { s with env := s.env, cmd } (defaultLeakEnv0 := defaultLeakEnv0)
 +      (prefixCacheMax := prefixCacheMax) (prefixRssLimitMb := prefixRssLimitMb)
++      (allowCustomPrefixBase := allowCustomPrefixBase)
    catch e =>
 -    pure <| .inr ⟨e.toString⟩
 +    pure <| .inr { message := e.toString, rid := s.rid }
  
  /--
  Run a single tactic, returning the id of the new proof statement, and the new goals.
-@@ -354,19 +510,19 @@ Run a single tactic, returning the id of the new proof statement, and the new go
+@@ -354,19 +543,19 @@ Run a single tactic, returning the id of the new proof statement, and the new go
  -- TODO detect sorries?
  def runProofStep (s : ProofStep) : M IO (ProofStepResponse ⊕ Error) := do
    match (← get).proofStates[s.proofState]? with
@@ -1667,7 +1810,7 @@ index 1e68e45..a357509 100644
  partial def getLines : IO String := do
    let line ← (← IO.getStdin).getLine
    if line.trimAscii.isEmpty then
-@@ -374,6 +530,16 @@ partial def getLines : IO String := do
+@@ -374,6 +563,16 @@ partial def getLines : IO String := do
    else
      return line.trimAsciiEnd.toString ++ (← getLines)
  
@@ -1684,7 +1827,7 @@ index 1e68e45..a357509 100644
  instance [ToJson α] [ToJson β] : ToJson (α ⊕ β) where
    toJson x := match x with
    | .inl a => toJson a
-@@ -388,29 +554,50 @@ inductive Input
+@@ -388,29 +587,50 @@ inductive Input
  | unpickleEnvironment : REPL.UnpickleEnvironment → Input
  | pickleProofSnapshot : REPL.PickleProofState → Input
  | unpickleProofSnapshot : REPL.UnpickleProofState → Input
@@ -1758,7 +1901,7 @@ index 1e68e45..a357509 100644
  
  /-- Avoid buffering the output. -/
  def printFlush [ToString α] (s : α) : IO Unit := do
-@@ -419,25 +606,178 @@ def printFlush [ToString α] (s : α) : IO Unit := do
+@@ -419,25 +639,186 @@ def printFlush [ToString α] (s : α) : IO Unit := do
    out.flush -- Flush the output
  
  /-- Read-eval-print loop for Lean. -/
@@ -1768,7 +1911,8 @@ index 1e68e45..a357509 100644
 +    (activeCancelRef? : Option ActiveCancelRef := none)
 +    (deferredDropRef? : Option DeferredDropRef := none)
 +    (prefixCacheRef? : Option IO.PrefixCacheRef := none)
-+    (prefixCacheMax : Nat := 8) (prefixRssLimitMb : Nat := 1400) : IO Unit :=
++    (prefixCacheMax : Nat := 8) (prefixRssLimitMb : Nat := 1400)
++    (allowCustomPrefixBase : Bool := false) : IO Unit :=
 +  StateT.run' loop { activeCancelRef?, deferredDropRef?, prefixCacheRef? }
  where loop : M IO Unit := do
 -  let query ← getLines
@@ -1796,8 +1940,8 @@ index 1e68e45..a357509 100644
 +    | .ok parsed =>
 +      try
 +        match parsed with
-+        | .command r => pure <| toJson (← runCommand r (defaultLeakEnv0 := defaultLeakEnv0) (prefixCacheMax := prefixCacheMax) (prefixRssLimitMb := prefixRssLimitMb))
-+        | .file r => pure <| toJson (← processFile r (defaultLeakEnv0 := defaultLeakEnv0) (prefixCacheMax := prefixCacheMax) (prefixRssLimitMb := prefixRssLimitMb))
++        | .command r => pure <| toJson (← runCommand r (defaultLeakEnv0 := defaultLeakEnv0) (prefixCacheMax := prefixCacheMax) (prefixRssLimitMb := prefixRssLimitMb) (allowCustomPrefixBase := allowCustomPrefixBase))
++        | .file r => pure <| toJson (← processFile r (defaultLeakEnv0 := defaultLeakEnv0) (prefixCacheMax := prefixCacheMax) (prefixRssLimitMb := prefixRssLimitMb) (allowCustomPrefixBase := allowCustomPrefixBase))
 +        | .proofStep r => pure <| attachRidIfMissing (toJson (← runProofStep r)) reqRid?
 +        | .pickleEnvironment r => pure <| attachRidIfMissing (toJson (← pickleCommandSnapshot r)) reqRid?
 +        | .unpickleEnvironment r => pure <| attachRidIfMissing (toJson (← unpickleCommandSnapshot r)) reqRid?
@@ -1942,12 +2086,19 @@ index 1e68e45..a357509 100644
 +      ("failed_dynlibs", toJson failedDynlibs)
 +    ]) ++ "\n")
 +    return ()
++  let envAllowCustomPrefix :=
++    match ← IO.getEnv "LEAN_REPL_PREFIX_CACHE_ALLOW_CUSTOM" with
++    | some raw =>
++      let s := raw.trimAscii.toString.toLower
++      s == "1" || s == "true" || s == "yes" || s == "on"
++    | none => false
++  let allowCustomPrefixBase := envAllowCustomPrefix || flags.contains "--prefix-cache-allow-custom"
 +  IO.ensureSearchPathInitialized
 +  let activeCancelRef? ← fd?.bindM watchCancelFd
 +  let deferredDropRef : DeferredDropRef ← IO.mkRef none
 +  let prefixCacheRef : IO.PrefixCacheRef ← IO.mkPrefixCacheRef
 +  repl (flags.contains "--ndjson") (flags.contains "--leak-env") activeCancelRef?
-+    (some deferredDropRef) (some prefixCacheRef) prefixCacheMax prefixRssLimitMb
++    (some deferredDropRef) (some prefixCacheRef) prefixCacheMax prefixRssLimitMb allowCustomPrefixBase
 +  if activeCancelRef?.isSome then
 +    (← IO.getStdout).flush
 +    (← IO.getStderr).flush

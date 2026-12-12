@@ -25,7 +25,7 @@ Build options:
   --mode fast-cpp               C++ runtime/kernel overlay mode (default: fast-cpp)
   --tier core|sharecommon|all   flat_hash patch tier (default: core)
   --with-fast-rc                Patch lean_dec_ref_cold with ST LIFO fast path
-  --arch auto|znver5|native|... Target -march value (default: auto -> znver5 else native)
+  --arch auto|znver5|native|... Target -march value (default: auto -> znver5 on Zen 5 host, else native)
   --build-root DIR              Isolated build/staging workspace (default: $BUILD_ROOT)
   --sysroot DIR                 Stock Lean $LEAN_TAG sysroot (default: ~/.elan/.../$LEAN_TAG)
   --lean-src DIR                Local lean4 git checkout to clone from (never mutated)
@@ -95,11 +95,87 @@ find_tool() {
     return 1
 }
 
+PYTHON_BIN=""
+for py_cand in "${PYTHON3:-}" python3 /usr/bin/python3; do
+    if [[ -n "$py_cand" ]] && "$py_cand" -I -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)' >/dev/null 2>&1; then
+        PYTHON_BIN="$py_cand"
+        break
+    fi
+done
+[[ -n "$PYTHON_BIN" ]] || die "working python3 (>= 3.9) not found"
+
+abs_path() {
+    "$PYTHON_BIN" -I -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$1"
+}
+
+write_src_b2b_sidecar() {
+    local src_bin="$1" target_bin="$2" sidecar_out="$3"
+    "$PYTHON_BIN" -I - "$src_bin" "$target_bin" "$sidecar_out" <<'PY'
+import hashlib, os, sys
+
+def b2b16(path: str) -> str:
+    h = hashlib.blake2b(digest_size=16)
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+src_hex, bin_hex = b2b16(sys.argv[1]), b2b16(sys.argv[2])
+out_path = sys.argv[3]
+tmp_path = f"{out_path}.tmp.{os.getpid()}"
+try:
+    with open(tmp_path, "w", encoding="utf-8") as out:
+        out.write(f"{src_hex} {bin_hex}\n")
+    os.replace(tmp_path, out_path)
+finally:
+    if os.path.exists(tmp_path):
+        os.unlink(tmp_path)
+PY
+}
+
 resolve_march() {
     [[ "$ARCH" != "auto" ]] && { echo "-march=$ARCH"; return 0; }
-    if "$1" -march=znver5 -x c++ -fsyntax-only /dev/null 2>/dev/null; then echo "-march=znver5"
-    else echo "-march=native"; fi
+    if [[ -r /proc/cpuinfo ]] && \
+       awk '/^vendor_id/{v=$3} /^cpu family/{f=$4} END{exit !(v=="AuthenticAMD" && f=="26")}' /proc/cpuinfo && \
+       "$1" -march=znver5 -x c++ -fsyntax-only /dev/null 2>/dev/null; then
+        echo "-march=znver5"
+    else
+        echo "-march=native"
+    fi
 }
+
+BUILD_ROOT="$(abs_path "$BUILD_ROOT")"
+SYSROOT="$(abs_path "$SYSROOT")"
+[[ -n "$REPL_DIR" ]] && REPL_DIR="$(abs_path "$REPL_DIR")"
+[[ -n "$MATHLIB_DIR" ]] && MATHLIB_DIR="$(abs_path "$MATHLIB_DIR")"
+[[ -n "$DYNLIB_SO" ]] && DYNLIB_SO="$(abs_path "$DYNLIB_SO")"
+[[ -n "$BODIES_JSON" ]] && BODIES_JSON="$(abs_path "$BODIES_JSON")"
+[[ -n "$OUT_BIN" ]] && OUT_BIN="$(abs_path "$OUT_BIN")"
+[[ -n "$LEAN_SRC_OVERRIDE" ]] && LEAN_SRC_OVERRIDE="$(abs_path "$LEAN_SRC_OVERRIDE")"
+[[ -n "$HOST_LIBCXX_INC" ]] && HOST_LIBCXX_INC="$(abs_path "$HOST_LIBCXX_INC")"
+[[ "$HOST_CC" == */* ]] && HOST_CC="$(abs_path "$HOST_CC")"
+[[ "$HOST_CXX" == */* ]] && HOST_CXX="$(abs_path "$HOST_CXX")"
+
+"$PYTHON_BIN" -I - "$BUILD_ROOT" "$SCRIPT_DIR" "$FAST_RC_DIR" "$SYSROOT" \
+    "${LEAN_SRC_OVERRIDE:-}" "${REPL_DIR:-}" "${MATHLIB_DIR:-}" "${OUT_BIN:-}" <<'PY'
+import os, sys
+
+def norm(p: str) -> str:
+    return os.path.realpath(os.path.abspath(p))
+
+build_root = norm(sys.argv[1])
+if build_root in ("/", ""):
+    raise SystemExit(f"ERROR: unsafe --build-root: {build_root}")
+for label, raw in zip(
+    ("script_dir", "fast_rc_dir", "--sysroot", "--lean-src", "--repl-dir", "--mathlib-dir", "--out-bin"),
+    sys.argv[2:],
+):
+    if not raw:
+        continue
+    target = norm(raw)
+    if target == build_root or target.startswith(build_root + os.sep):
+        raise SystemExit(f"ERROR: {label} ({raw}) overlaps --build-root ({sys.argv[1]})")
+PY
 
 [[ "$MODE" == "fast-cpp" ]] || die "--mode must be fast-cpp (got: $MODE)"
 [[ "$TIER" == "core" || "$TIER" == "sharecommon" || "$TIER" == "all" ]] || die "--tier must be core, sharecommon, or all"
@@ -194,11 +270,11 @@ prepare_lean_source() {
     fi
     [[ "$(git -C "$SRC_DIR" rev-parse HEAD)" == "$EXPECTED_GITHASH" ]] || die "$SRC_DIR HEAD != $EXPECTED_GITHASH"
 
-    python3 "$SCRIPT_DIR/apply_flathash_to_lean.py" "$SRC_DIR" --tier "$TIER" --emit-patch "$BUILD_ROOT/applied_flathash.patch"
-    python3 "$SCRIPT_DIR/apply_flathash_to_lean.py" "$SRC_DIR" --tier "$TIER" --check
+    "$PYTHON_BIN" "$SCRIPT_DIR/apply_flathash_to_lean.py" "$SRC_DIR" --tier "$TIER" --emit-patch "$BUILD_ROOT/applied_flathash.patch"
+    "$PYTHON_BIN" "$SCRIPT_DIR/apply_flathash_to_lean.py" "$SRC_DIR" --tier "$TIER" --check
     if [[ "$WITH_FAST_RC" -eq 1 ]]; then
-        python3 "$FAST_RC_DIR/apply_fast_rc_to_lean.py" "$SRC_DIR" --emit-patch "$BUILD_ROOT/applied_fast_rc.patch"
-        python3 "$FAST_RC_DIR/apply_fast_rc_to_lean.py" "$SRC_DIR" --check
+        "$PYTHON_BIN" "$FAST_RC_DIR/apply_fast_rc_to_lean.py" "$SRC_DIR" --emit-patch "$BUILD_ROOT/applied_fast_rc.patch"
+        "$PYTHON_BIN" "$FAST_RC_DIR/apply_fast_rc_to_lean.py" "$SRC_DIR" --check
     fi
 }
 
@@ -212,10 +288,12 @@ verify_stage1_abi() {
     [[ "$built_ver" == "$stock_ver" ]] || fail "version.h mismatch"
     grep -qE '^USE_GMP:BOOL=ON$' "$s1/CMakeCache.txt" || fail "USE_GMP != ON"
     grep -qE '^USE_MIMALLOC:BOOL=ON$' "$s1/CMakeCache.txt" || fail "USE_MIMALLOC != ON"
-    local gmp_hits
+    local gmp_hits fp_hits
     gmp_hits="$(grep -rlE --include='flags.make' -- '-D[[:space:]]*LEAN_USE_GMP\b' "$s1" 2>/dev/null | wc -l | tr -d ' ')"
     [[ "$gmp_hits" -ge 1 ]] || fail "-DLEAN_USE_GMP missing from stage1 flags.make"
-    log "Stage1 ABI verified (config.h, version.h, USE_GMP=ON in $gmp_hits flags.make, USE_MIMALLOC=ON)"
+    fp_hits="$(grep -rlE --include='flags.make' -- '-ffp-contract=off\b' "$s1" 2>/dev/null | wc -l | tr -d ' ')"
+    [[ "$fp_hits" -ge 1 ]] || fail "-ffp-contract=off missing from stage1 flags.make"
+    log "Stage1 ABI verified (config.h, version.h, USE_GMP=ON in $gmp_hits flags.make, -ffp-contract=off in $fp_hits, USE_MIMALLOC=ON)"
 }
 
 build_overlay_sysroot() {
@@ -240,7 +318,7 @@ relink_repl() {
     cp -a "$REPL_DIR" "$link_work/repl"
     rm -f "$link_work/repl/.lake/build/bin/repl" "$link_work/repl/.lake/build/bin/repl.trace"
 
-    python3 - "$link_work/repl/lakefile.toml" "$link_map" <<'PY'
+    "$PYTHON_BIN" - "$link_work/repl/lakefile.toml" "$link_map" <<'PY'
 import re, sys
 from pathlib import Path
 
@@ -262,7 +340,8 @@ for i, (h, b) in enumerate(sections):
         if m:
             merged = [a for a in re.findall(r'"([^"]*)"', m.group(2)) if not a.startswith("-Wl,-Map=")]
             merged += [f for f in req if f not in merged]
-            txt = txt[: m.start()] + f"moreLinkArgs = [{', '.join(f'\"{a}\"' for a in merged)}]\n" + txt[m.end() :]
+            rendered = ", ".join(f'"{a}"' for a in merged)
+            txt = txt[: m.start()] + f"moreLinkArgs = [{rendered}]\n" + txt[m.end() :]
         else:
             rendered = ", ".join(f'"{a}"' for a in req)
             txt = re.sub(r'^(\s*supportInterpreter\s*=\s*true\s*\n)', rf'\1moreLinkArgs = [{rendered}]\n', txt, count=1, flags=re.M)
@@ -279,16 +358,13 @@ PY
     grep -Fq "$lib_dir/libleancpp.a" "$link_map" || fail "link map missing rebuilt libleancpp.a"
     grep -Fq "$lib_dir/libleanrt.a" "$link_map" || fail "link map missing rebuilt libleanrt.a"
 
-    cp -f "$link_work/repl/.lake/build/bin/repl" "$out_raw_bin"
-    chmod 0755 "$out_raw_bin"
+    cp -f "$link_work/repl/.lake/build/bin/repl" "${out_raw_bin}.tmp.$$"
+    chmod 0755 "${out_raw_bin}.tmp.$$"
+    mv -f "${out_raw_bin}.tmp.$$" "$out_raw_bin"
     if [[ -f "$REPL_DIR/.lake/build/bin/repl" ]]; then
-        python3 -I - "$REPL_DIR/.lake/build/bin/repl" "${out_raw_bin}.src_b2b" <<'PY'
-import hashlib, sys
-h = hashlib.blake2b(digest_size=16)
-with open(sys.argv[1], "rb") as f:
-    while chunk := f.read(1 << 20): h.update(chunk)
-open(sys.argv[2], "w", encoding="utf-8").write(h.hexdigest() + "\n")
-PY
+        write_src_b2b_sidecar "$REPL_DIR/.lake/build/bin/repl" "$out_raw_bin" "${out_raw_bin}.src_b2b"
+    else
+        rm -f "${out_raw_bin}.src_b2b"
     fi
     log "Linked raw repl -> $out_raw_bin ($(du -h "$out_raw_bin" | awk '{print $1}'))"
 }
@@ -296,8 +372,8 @@ PY
 # Shared live REPL driver: mode=verify (caps, dynlib, C++ kernel-throw unwind, FD-3 cancel, recovery)
 # or mode=train (clean-exit BOLT training over --bodies-json or built-in Mathlib proofs).
 run_repl_driver() {
-    python3 -I - "$1" "$2" "$EXPECTED_GITHASH" "$MATHLIB_DIR" "${DYNLIB_SO:-}" "${BODIES_JSON:-}" <<'PY'
-import json, os, select, subprocess, sys, time
+    "$PYTHON_BIN" -I - "$1" "$2" "$EXPECTED_GITHASH" "$MATHLIB_DIR" "${DYNLIB_SO:-}" "${BODIES_JSON:-}" <<'PY'
+import json, os, select, subprocess, sys, threading, time
 
 mode, bin_path, expected_hash, mathlib_dir, so_path, bodies_path = sys.argv[1:7]
 
@@ -340,6 +416,17 @@ proc = subprocess.Popen(cmd, cwd=mathlib_dir, env=env, stdin=subprocess.PIPE, st
                         stderr=subprocess.PIPE, bufsize=0, pass_fds=pass_fds)
 if c_r is not None:
     os.close(c_r)
+err_chunks = []
+
+def _drain_stderr():
+    try:
+        while chunk := proc.stderr.read(65536):
+            err_chunks.append(chunk)
+    except OSError:
+        pass
+
+err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+err_thread.start()
 buf = bytearray()
 
 def send(obj):
@@ -361,6 +448,8 @@ def recv(timeout_s: float):
             raise EOFError("Unexpected EOF from REPL")
         buf.extend(chunk)
 
+ok_done = False
+rc = None
 try:
     send({"cmd": "import Mathlib", "rid": "hdr"})
     r0 = recv(180.0)
@@ -436,15 +525,33 @@ try:
         send({"cmd": "example : False := by trivial", "env": 0, "ephemeral": True, "infotree": "failure_goals", "rid": "fg"})
         rfg = recv(30.0)
         check(isinstance(rfg.get("infotree"), list) and len(rfg["infotree"]) >= 1, rfg)
+    ok_done = True
 finally:
     try: proc.stdin.close()
     except OSError: pass
     if c_w is not None:
         try: os.close(c_w)
         except OSError: pass
+    if not ok_done:
+        try: proc.kill()
+        except OSError: pass
+        try: proc.wait(timeout=10)
+        except subprocess.SubprocessError: pass
+    else:
+        try:
+            rc = proc.wait(timeout=300)
+        except subprocess.TimeoutExpired:
+            try: proc.kill()
+            except OSError: pass
+            proc.wait()
+            raise
+    err_thread.join(timeout=5.0)
+    try: proc.stdout.close()
+    except OSError: pass
+    try: proc.stderr.close()
+    except OSError: pass
 
-rc = proc.wait(timeout=300)
-err = proc.stderr.read().decode("utf-8", "replace")
+err = b"".join(err_chunks).decode("utf-8", "replace")
 check(rc == 0, f"REPL ({mode}) exited rc={rc}: {err[:500]}")
 if mode == "verify":
     check("warning: cancel fd" not in err and "warning: could not load" not in err, err)
@@ -470,6 +577,7 @@ verify_repl_binary() {
     readelf -lW "$bin" >"$audit_dir/phdrs.txt"
     readelf -SW "$bin" >"$audit_dir/shdrs.txt"
     readelf -dW "$bin" >"$audit_dir/dyn.txt" 2>/dev/null || true
+    readelf --version-info "$bin" >"$audit_dir/versions.txt" 2>/dev/null || true
     local exec_loads bad_aligns
     exec_loads="$(awk '$1=="LOAD" && $0 ~ /R E|RWE/ {print $NF}' "$audit_dir/phdrs.txt")"
     bad_aligns="$(awk '$1=="LOAD" && $0 ~ /R E|RWE/ && $NF != "0x200000" {print $NF}' "$audit_dir/phdrs.txt")"
@@ -512,11 +620,17 @@ run_bolt() {
 
 stage_or_install() {
     local bin="$1" suffix="$2" staged="$CAND_DIR/repl.${2}"
-    cp -f "$bin" "$staged" && chmod 0755 "$staged"
+    cp -f "$bin" "${staged}.tmp.$$" && chmod 0755 "${staged}.tmp.$$"
+    mv -f "${staged}.tmp.$$" "$staged"
     local sha
     sha="$(sha256_file "$staged")"
-    printf '%s  %s\n' "$sha" "$(basename "$staged")" >"${staged}.sha256"
-    [[ -f "${bin}.src_b2b" ]] && cp -f "${bin}.src_b2b" "${staged}.src_b2b"
+    printf '%s  %s\n' "$sha" "$(basename "$staged")" >"${staged}.sha256.tmp.$$"
+    mv -f "${staged}.sha256.tmp.$$" "${staged}.sha256"
+    if [[ -n "$REPL_DIR" && -f "$REPL_DIR/.lake/build/bin/repl" ]]; then
+        write_src_b2b_sidecar "$REPL_DIR/.lake/build/bin/repl" "$staged" "${staged}.src_b2b"
+    else
+        rm -f "${staged}.src_b2b"
+    fi
     log "Staged verified binary -> $staged (sha256=$sha)"
 
     if [[ -n "$OUT_BIN" ]]; then
@@ -529,10 +643,16 @@ stage_or_install() {
         run_inst install -m 0644 "${staged}.sha256" "${OUT_BIN}.sha256.tmp.$$"
         if [[ -f "${staged}.src_b2b" ]]; then
             run_inst install -m 0644 "${staged}.src_b2b" "${OUT_BIN}.src_b2b.tmp.$$"
-            run_inst mv -f "${OUT_BIN}.src_b2b.tmp.$$" "${OUT_BIN}.src_b2b"
         fi
-        run_inst mv -f "${OUT_BIN}.sha256.tmp.$$" "${OUT_BIN}.sha256"
+        # Publish the executable atomically BEFORE updating sidecar metadata so readers never
+        # pair a new .src_b2b sidecar with an older binary.
         run_inst mv -f "${OUT_BIN}.tmp.$$" "$OUT_BIN"
+        run_inst mv -f "${OUT_BIN}.sha256.tmp.$$" "${OUT_BIN}.sha256"
+        if [[ -f "${staged}.src_b2b" ]]; then
+            run_inst mv -f "${OUT_BIN}.src_b2b.tmp.$$" "${OUT_BIN}.src_b2b"
+        else
+            run_inst rm -f "${OUT_BIN}.src_b2b"
+        fi
         log "Installed verified binary -> $OUT_BIN (sha256=$sha)"
     fi
 }
@@ -570,7 +690,7 @@ run_fast_cpp_mode() {
     local build_dir="$BUILD_ROOT/fast_cpp_build"
     rm -rf "$build_dir" && mkdir -p "$build_dir"
 
-    # Disable glibc >=2.38 C23 symbol redirects (__isoc23_strtol/fscanf) for glibc 2.27 sysroot ABI parity.
+    # Mask glibc >=2.38 C23 symbol redirects (__isoc23_strtol/fscanf) when compiling against Lean's sysroot archives.
     local no_isoc23_hdr="$build_dir/no_isoc23.h"
     cat >"$no_isoc23_hdr" <<'HDR'
 #pragma once
@@ -628,7 +748,9 @@ HDR
     if [[ "$RUN_BOLT" -eq 1 ]]; then
         local bolt_bin="$BUILD_ROOT/bolt/repl.bolt"
         run_bolt "$raw_bin" "$bolt_bin"
-        [[ -f "${raw_bin}.src_b2b" ]] && cp -f "${raw_bin}.src_b2b" "${bolt_bin}.src_b2b"
+        if [[ -f "$REPL_DIR/.lake/build/bin/repl" ]]; then
+            write_src_b2b_sidecar "$REPL_DIR/.lake/build/bin/repl" "$bolt_bin" "${bolt_bin}.src_b2b"
+        fi
         verify_repl_binary "$bolt_bin" 0
         stage_or_install "$bolt_bin" "bolt"
     else

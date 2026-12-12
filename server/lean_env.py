@@ -14,6 +14,12 @@ import subprocess
 import time
 from typing import Any
 
+try:
+    from .settings import get_env
+except ImportError:
+    def get_env(key: str, default: str | None = None) -> str | None:
+        return os.environ.get(key, default)
+
 DEFAULT_STREAM_READER_LIMIT = 16 * 1024 * 1024
 MAX_STREAM_READER_LIMIT = 64 * 1024 * 1024
 DEFAULT_HUGETEXT_DIR = "/opt/leanhuge"
@@ -24,7 +30,7 @@ DEFAULT_MIMALLOC_ENV: dict[str, str] = {"MIMALLOC_ALLOW_THP": "1", "MIMALLOC_ALL
 
 
 def is_repro_profile(profile: str | None = None) -> bool:
-    return (os.environ.get("LEAN_SERVER_PROFILE", "throughput") if profile is None else profile).strip().lower() in REPRO_PROFILES
+    return ((get_env("LEAN_SERVER_PROFILE", "throughput") or "throughput") if profile is None else profile).strip().lower() in REPRO_PROFILES
 
 
 def close_fd(fd: int | None) -> None:
@@ -96,7 +102,7 @@ class ReplLaunchSpec:
 
 def read_lean_toolchain(project_dir: str) -> str:
     tc = Path(project_dir) / "lean-toolchain"
-    return tc.read_text(encoding="utf-8").strip() if tc.is_file() else os.environ.get("LEAN_SERVER_LEAN_VERSION", "unknown")
+    return tc.read_text(encoding="utf-8").strip() if tc.is_file() else (get_env("LEAN_SERVER_LEAN_VERSION", "unknown") or "unknown")
 
 
 def read_manifest_mathlib_rev(project_dir: str) -> str | None:
@@ -110,6 +116,39 @@ def read_manifest_mathlib_rev(project_dir: str) -> str | None:
     return None
 
 
+def _read_root_mathlib_git_rev(project_dir: str) -> str | None:
+    proj = Path(project_dir)
+    if not ((proj / "Mathlib.lean").is_file() or proj.name.lower().startswith("mathlib")):
+        return None
+    dot = proj / ".git"
+    git_dir: Path | None = None
+    if dot.is_dir():
+        git_dir = dot
+    elif dot.is_file():
+        try:
+            txt = dot.read_text(encoding="utf-8").strip()
+            if txt.startswith("gitdir:") and (res := (proj / txt.split(":", 1)[1].strip()).resolve()).is_dir():
+                git_dir = res
+        except OSError:
+            pass
+    if git_dir is None or not (git_dir / "HEAD").is_file():
+        return None
+    try:
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+        if not head.startswith("ref:"):
+            return head[:40] or None
+        ref_rel = head.split(":", 1)[1].strip()
+        if (git_dir / ref_rel).is_file():
+            return (git_dir / ref_rel).read_text(encoding="utf-8").strip()[:40] or None
+        if (git_dir / "packed-refs").is_file():
+            for line in (git_dir / "packed-refs").read_text(encoding="utf-8", errors="replace").splitlines():
+                if line and not line.startswith(("#", "^")) and len(parts := line.split()) >= 2 and parts[1] == ref_rel:
+                    return parts[0][:40] or None
+    except OSError:
+        pass
+    return None
+
+
 def compute_workspace_fingerprint(project_dir: str, repl_bin: str) -> str:
     h = hashlib.blake2b(digest_size=12)
     h.update(read_lean_toolchain(project_dir).encode("utf-8"))
@@ -117,12 +156,10 @@ def compute_workspace_fingerprint(project_dir: str, repl_bin: str) -> str:
         if (p := Path(project_dir) / rel).is_file():
             h.update(rel.encode("utf-8") + p.read_bytes())
     real_repl = os.path.realpath(repl_bin) if os.path.exists(repl_bin) else repl_bin
-    h.update(real_repl.encode("utf-8"))
-    try:
-        st = os.stat(real_repl)
-        h.update(f"{st.st_size}:{int(st.st_mtime)}".encode("utf-8"))
-    except OSError:
-        pass
+    if (repl_dig := _file_content_digest(real_repl, digest_size=16)) is not None:
+        h.update(b"repl_b2b:" + repl_dig)
+    else:
+        h.update(real_repl.encode("utf-8"))
     if (build_lib := Path(project_dir) / ".lake" / "build" / "lib").is_dir():
         cnt = nbytes = max_mt = 0
         for root, _, files in os.walk(build_lib):
@@ -145,24 +182,29 @@ def _file_content_digest(path: str, digest_size: int = 16) -> bytes | None:
 
 
 def _files_match_or_sidecar(src_path: str, cand_path: str, *, allow_sidecar: bool = True) -> bool:
-    if (d_src := _file_content_digest(src_path)) is None:
+    if (d_src := _file_content_digest(src_path)) is None or (d_cand := _file_content_digest(cand_path)) is None:
         return False
     try:
-        if os.stat(src_path).st_size == os.stat(cand_path).st_size and d_src == _file_content_digest(cand_path):
+        if os.stat(src_path).st_size == os.stat(cand_path).st_size and d_src == d_cand:
             return True
     except OSError:
         pass
+    if not allow_sidecar:
+        return False
     try:
-        return bool(allow_sidecar and (sidecar := Path(f"{cand_path}.src_b2b")).is_file() and sidecar.read_text(encoding="ascii").strip().lower() == d_src.hex())
-    except OSError:
+        if not (sidecar := Path(f"{cand_path}.src_b2b")).is_file():
+            return False
+        parts = sidecar.read_text(encoding="ascii").strip().lower().split()
+        return len(parts) == 2 and parts[0] == d_src.hex() and parts[1] == d_cand.hex()
+    except (OSError, UnicodeDecodeError):
         return False
 
 
 def resolve_hugetext_path(source_path: str, hugetext_dir: str | None = None, *, require_exec: bool = False) -> tuple[str, bool]:
-    if require_exec and hugetext_dir is None and (explicit_bin := os.environ.get("LEAN_SERVER_HUGETEXT_REPL", "").strip()):
+    if require_exec and hugetext_dir is None and (explicit_bin := (get_env("LEAN_SERVER_HUGETEXT_REPL", "") or "").strip()):
         if explicit_bin.lower() not in ENV_OFF_TOKENS and os.path.isfile(explicit_bin) and os.access(explicit_bin, os.R_OK | os.X_OK):
             return os.path.realpath(explicit_bin), True
-    explicit_env = os.environ.get("LEAN_SERVER_HUGETEXT_DIR")
+    explicit_env = get_env("LEAN_SERVER_HUGETEXT_DIR")
     raw_dir = (explicit_env if explicit_env is not None else DEFAULT_HUGETEXT_DIR) if hugetext_dir is None else hugetext_dir
     if raw_dir.strip().lower() in ENV_OFF_TOKENS or not os.path.isfile(source_path) or not os.path.isdir(raw_dir.strip()):
         return source_path, False
@@ -183,13 +225,14 @@ def resolve_hugetext_path(source_path: str, hugetext_dir: str | None = None, *, 
             is_tmpfs = best_fs in ("tmpfs", "hugetlbfs")
         except OSError:
             pass
-    if os.environ.get("LEAN_SERVER_HUGETEXT_AUTO_STAGE", "1").strip().lower() in ENV_OFF_TOKENS or not ((hugetext_dir is not None or explicit_env is not None or is_tmpfs) and os.access(hdir, os.W_OK)):
+    if (get_env("LEAN_SERVER_HUGETEXT_AUTO_STAGE", "1") or "1").strip().lower() in ENV_OFF_TOKENS or not ((hugetext_dir is not None or explicit_env is not None or is_tmpfs) and os.access(hdir, os.W_OK)):
         return source_path, False
 
-    tmp_cand = f"{cand}.{os.getpid()}.tmp"
+    tmp_cand, sidecar = f"{cand}.{os.getpid()}.tmp", Path(f"{cand}.src_b2b")
     try:
         shutil.copyfile(real_src, tmp_cand)
         os.chmod(tmp_cand, (os.stat(real_src).st_mode & 0o777) | (0o111 if require_exec else 0o444))
+        sidecar.unlink(missing_ok=True)
         os.replace(tmp_cand, cand)
         if os.path.isfile(cand) and os.access(cand, mode_flag) and _files_match_or_sidecar(real_src, cand, allow_sidecar=False):
             return cand, True
@@ -297,9 +340,14 @@ def resolve_lake_env_once(project_dir: str, *, allowlist_only: bool = True) -> d
 def resolve_dynlib_paths(raw_spec: str, project_dir: str, *, expected_githash: str | None = None) -> tuple[list[str], bool]:
     if not (entries := [p.strip() for p in raw_spec.split(":") if p.strip()]):
         return [], True
-    mathlib_rev, out, seen, all_valid = read_manifest_mathlib_rev(project_dir), [], set(), True
+    mathlib_rev = read_manifest_mathlib_rev(project_dir) or _read_root_mathlib_git_rev(project_dir)
+    out, seen, all_valid = [], set(), True
     for raw in entries:
-        joined = raw if os.path.isabs(raw) else os.path.join(project_dir, raw)
+        if os.path.isabs(raw):
+            joined = raw
+        else:
+            proj_cand = os.path.join(project_dir, raw)
+            joined = proj_cand if os.path.isfile(proj_cand) else os.path.abspath(raw)
         if not os.path.isfile(joined):
             all_valid = False
             continue
@@ -311,6 +359,11 @@ def resolve_dynlib_paths(raw_spec: str, project_dir: str, *, expected_githash: s
                 if (expected_githash and meta.get("lean_githash") and meta["lean_githash"] != expected_githash) or (mathlib_rev and meta.get("mathlib_rev") and meta["mathlib_rev"] != mathlib_rev):
                     all_valid = False
                     continue
+                if isinstance(exp_sha := meta.get("sha256"), str) and exp_sha.strip():
+                    actual_sha = hashlib.sha256(Path(canon).read_bytes()).hexdigest().lower()
+                    if actual_sha != exp_sha.strip().lower():
+                        all_valid = False
+                        continue
             except (OSError, json.JSONDecodeError):
                 all_valid = False
                 continue
@@ -453,28 +506,27 @@ def build_bwrap_prefix(project_dir: str, repl_bin: str, lean_sysroot: str, lean_
 
 def get_repl_launch_spec(project_dir: str, repl_bin: str, *, lean_num_threads: int | None = 1, lean_import_workers: int | None = None, mimalloc_env: dict[str, str] | None = None, prefer_ndjson: bool = True, probe_capabilities: bool = True, stream_limit: int = DEFAULT_STREAM_READER_LIMIT, base_env: dict[str, str] | None = None) -> ReplLaunchSpec:
     real_project, real_repl = os.path.realpath(project_dir), (os.path.realpath(repl_bin) if os.path.exists(repl_bin) else repl_bin)
-    fp = compute_workspace_fingerprint(real_project, real_repl)
     env = dict(base_env) if base_env is not None else resolve_lake_env_once(real_project)
     if lean_num_threads is not None:
         env["LEAN_NUM_THREADS"] = str(lean_num_threads)
     if lean_import_workers is not None:
         env["LEAN_IMPORT_WORKERS"] = str(lean_import_workers)
     for mk, mv in DEFAULT_MIMALLOC_ENV.items():
-        env.setdefault(mk, os.environ.get(mk, mv))
+        env.setdefault(mk, get_env(mk, mv) or mv)
     if mimalloc_env:
         env.update({k: str(v) for k, v in mimalloc_env.items()})
 
     env.pop("LEAN_REPL_CANCEL_FD", None)
     repro_mode = is_repro_profile()
-    prefix_disabled = repro_mode or os.environ.get("LEAN_SERVER_PREFIX_CACHE", "1").strip().lower() in ENV_OFF_TOKENS
+    prefix_disabled = repro_mode or (get_env("LEAN_SERVER_PREFIX_CACHE", "1") or "1").strip().lower() in ENV_OFF_TOKENS
     for pk in ("LEAN_REPL_PREFIX_CACHE_DOCS", "LEAN_REPL_PREFIX_CACHE_RSS_MB"):
-        if pk in os.environ:
-            env.setdefault(pk, os.environ[pk])
+        if (pv := get_env(pk)) is not None:
+            env.setdefault(pk, pv)
     if repro_mode:
         env["LEAN_SERVER_PROFILE"] = "repro"
     if prefix_disabled:
         env["LEAN_REPL_PREFIX_CACHE_DOCS"] = "0"
-    precompiled_so = os.environ.get("LEAN_SERVER_PRECOMPILED_SO", "").strip() or env.pop("LEAN_SERVER_PRECOMPILED_SO", "").strip()
+    precompiled_so = (get_env("LEAN_SERVER_PRECOMPILED_SO", "") or "").strip() or env.pop("LEAN_SERVER_PRECOMPILED_SO", "").strip()
     env.pop("LEAN_SERVER_PRECOMPILED_SO", None)
 
     exec_repl, repl_huge = (real_repl, False) if repro_mode else resolve_hugetext_path(real_repl, require_exec=True)
@@ -485,6 +537,7 @@ def get_repl_launch_spec(project_dir: str, repl_bin: str, *, lean_num_threads: i
             caps = probe_repl_capabilities(real_repl, env, real_project, dynlib_spec="" if repro_mode else precompiled_so)
     else:
         caps = ReplCapabilities()
+    fp = compute_workspace_fingerprint(real_project, exec_repl)
     use_ndjson = prefer_ndjson and caps.ndjson
     arg_list: list[str] = ["--ndjson"] if use_ndjson else []
     if prefix_disabled and caps.prefix_cache:

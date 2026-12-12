@@ -8,10 +8,10 @@ import time
 from typing import Any
 
 import httpx
-from tenacity import RetryError, before_sleep_log, retry, stop_after_attempt, wait_exponential
+from tenacity import RetryError, before_sleep_log, retry, retry_if_exception, stop_after_attempt, wait_exponential
 from tqdm.asyncio import tqdm_asyncio
 
-from .base import BaseKimina
+from .base import BaseKimina, _is_retryable_exc
 from .models import CheckResponse, Infotree, Snippet
 
 logger = logging.getLogger("kimina-client")
@@ -35,7 +35,12 @@ class AsyncKiminaClient(BaseKimina):
         self, snips: str | list[str] | Snippet | list[Snippet], timeout: int = 60, debug: bool = False,
         reuse: bool = True, infotree: Infotree | None = None, batch_size: int = 8, max_workers: int = 5, show_progress: bool = True,
     ) -> CheckResponse:
-        batches, sem = self._prepare_batches(snips, batch_size), asyncio.Semaphore(max_workers)
+        if isinstance(max_workers, bool) or max_workers <= 0:
+            raise ValueError("max_workers must be >= 1")
+        batches = self._prepare_batches(snips, batch_size)
+        if not batches:
+            return CheckResponse(results=[])
+        sem = asyncio.Semaphore(max_workers)
 
         async def _worker(batch: list[Snippet]) -> CheckResponse:
             async with sem:
@@ -58,7 +63,7 @@ class AsyncKiminaClient(BaseKimina):
             raise
 
     async def _query(self, url: str, payload: dict[str, Any] | None = None, method: str = "POST") -> Any:
-        @retry(stop=stop_after_attempt(self.n_retries), wait=wait_exponential(multiplier=1, min=1, max=10), before_sleep=before_sleep_log(logger, logging.ERROR))
+        @retry(retry=retry_if_exception(_is_retryable_exc), stop=stop_after_attempt(self.n_retries), wait=wait_exponential(multiplier=1, min=1, max=10), before_sleep=before_sleep_log(logger, logging.ERROR))
         async def _run() -> Any:
             m = method.upper()
             if m == "POST":

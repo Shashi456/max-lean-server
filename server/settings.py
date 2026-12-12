@@ -25,6 +25,62 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 HAS_ORJSON: bool = _orjson is not None
 HAS_ORJSON_FRAGMENT: bool = _orjson is not None and hasattr(_orjson, "Fragment")
 _auth_header = APIKeyHeader(name="Authorization", auto_error=False)
+_DOTENV_CACHE: tuple[str, int, int, dict[str, str]] | None = None
+
+
+def parse_dotenv_text(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export ") and "=" in line[7:]:
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        key, raw_val = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        val = raw_val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            q, inner = val[0], val[1:-1]
+            val = inner.replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\") if q == '"' else inner
+        elif val.startswith("#"):
+            val = ""
+        else:
+            for idx in range(1, len(val)):
+                if val[idx] == "#" and val[idx - 1].isspace():
+                    val = val[:idx].rstrip()
+                    break
+        out[key] = val
+    return out
+
+
+def load_dotenv_cached(env_file: str | Path = ".env") -> dict[str, str]:
+    global _DOTENV_CACHE
+    p = Path(env_file)
+    try:
+        st = p.stat()
+        rp = str(p.resolve())
+    except OSError:
+        return {}
+    if _DOTENV_CACHE is not None and _DOTENV_CACHE[0] == rp and _DOTENV_CACHE[1] == st.st_mtime_ns and _DOTENV_CACHE[2] == st.st_size:
+        return _DOTENV_CACHE[3]
+    try:
+        parsed = parse_dotenv_text(p.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return {}
+    _DOTENV_CACHE = (rp, st.st_mtime_ns, st.st_size, parsed)
+    return parsed
+
+
+def get_env(key: str, default: str | None = None) -> str | None:
+    if (val := os.environ.get(key)) is not None:
+        return val
+    if (val := load_dotenv_cached().get(key)) is not None:
+        return val
+    return default
 
 
 def is_valid_env_id(val: Any) -> bool:
@@ -46,7 +102,7 @@ class Settings(BaseSettings):
     port: int = 8000
     log_level: str = "INFO"
     api_key: str | None = None
-    environment: Environment = Environment.dev
+    environment: Environment = Environment.prod
     lean_version: str = "v4.34.0-rc1"
     repl_path: Path = BASE_DIR / "repl/.lake/build/bin/repl"
     project_dir: Path = BASE_DIR / "mathlib4"
@@ -60,6 +116,8 @@ class Settings(BaseSettings):
     @field_validator("max_repl_mem", mode="before")
     @classmethod
     def _parse_max_mem(cls, v: int | str) -> int:
+        if isinstance(v, bool):
+            raise ValueError("max_repl_mem must be an int or '<number>[M|G]'")
         if isinstance(v, int):
             return v * 1024
         if not (m := re.fullmatch(r"(\d+)([MmGg])", str(v))):

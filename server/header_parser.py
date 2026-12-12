@@ -9,6 +9,11 @@ from pathlib import Path
 import re
 from typing import Any, Collection, Mapping
 
+try:
+    import tomllib as _tomllib
+except ImportError:
+    _tomllib = None  # type: ignore[assignment]
+
 _OPTION_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*\Z")
 _SAFE_STR_OPTION_RE = re.compile(r"^[A-Za-z0-9_./:-]{1,128}\Z")
 _INTROSPECT_TOKENS = ("#min_imports", "#redundant_imports", "#find_home", "minImports")
@@ -335,6 +340,10 @@ def _guard_opt_cmd(cmd_str: str, next_text: str) -> str:
     return (cmd_str + _OPT_GUARD_SUFFIX) if (p < 0 or _read_kw(next_text, p, len(next_text), "in") is not None) else cmd_str
 
 
+def option_values_equal(a: Any, b: Any) -> bool:
+    return type(a) is type(b) and a == b
+
+
 def validate_and_format_lean_options(options: Mapping[str, Any] | None) -> tuple[str, tuple[tuple[str, Any], ...]]:
     if not options:
         return "", ()
@@ -345,11 +354,11 @@ def validate_and_format_lean_options(options: Mapping[str, Any] | None) -> tuple
         if key in _BLOCKED_EXACT_OPTIONS or key.startswith(_BLOCKED_OPTION_PREFIXES):
             raise ValueError(f"Blocked unsafe Lean option: {key!r}")
         val = options[key]
-        if isinstance(val, bool):
+        if type(val) is bool:
             lit = "true" if val else "false"
-        elif isinstance(val, int) and 0 <= val <= 10**12:
+        elif type(val) is int and 0 <= val <= 10**12:
             lit = str(val)
-        elif isinstance(val, str) and _SAFE_STR_OPTION_RE.match(val):
+        elif type(val) is str and _SAFE_STR_OPTION_RE.match(val):
             lit = f'"{val}"'
         else:
             raise ValueError(f"Invalid value for Lean option {key!r}: {val!r}")
@@ -359,7 +368,7 @@ def validate_and_format_lean_options(options: Mapping[str, Any] | None) -> tuple
 
 
 def inject_options_into_aligned_body(parsed: ParsedSnippet, options: Mapping[str, Any] | None, *, baked_options: Mapping[str, Any] | None = None) -> tuple[str, bool]:
-    eff = {k: v for k, v in options.items() if baked_options.get(k) != v} if (options and baked_options) else options
+    eff = {k: v for k, v in options.items() if not (k in baked_options and option_values_equal(baked_options[k], v))} if (options and baked_options) else options
     if not (cmd_str := validate_and_format_lean_options(eff)[0]):
         return parsed.line_aligned_body, False
     safe_cmd = _guard_opt_cmd(cmd_str, parsed.line_aligned_body)
@@ -372,8 +381,15 @@ def inject_options_into_whole_file(code: str, parsed: ParsedSnippet, options: Ma
     if parsed.routing_mode == RoutingMode.EMPTY_HEADER:
         return f"{_guard_opt_cmd(cmd_str, code)}\n{code}", True
     if hdr := parsed.raw_header:
-        rest, sep = code[len(hdr) :], ("" if hdr.endswith("\n") else "\n")
-        return f"{hdr}{sep}{_guard_opt_cmd(cmd_str, rest)}\n{rest}", True
+        rest, last_nl = code[len(hdr) :], hdr.rfind("\n")
+        if last_nl != -1:
+            hdr_head, tail = hdr[: last_nl + 1], hdr[last_nl + 1 :]
+            if not tail.strip():
+                rest = tail + rest
+                return f"{hdr_head}{_guard_opt_cmd(cmd_str, rest)}\n{rest}", True
+        col_off = len(hdr) - (last_nl + 1)
+        indented_rest = ((" " * col_off) + rest) if (rest and col_off > 0) else rest
+        return f"{hdr}\n{_guard_opt_cmd(cmd_str, indented_rest)}\n{indented_rest}", True
 
     parts, stripped_parts = code.split("\n"), strip_lean_comments_and_strings(code).split("\n")
     lines = [p + "\n" for p in parts[:-1]] + ([parts[-1]] if parts[-1] else []) if code else []
@@ -388,15 +404,74 @@ def inject_options_into_whole_file(code: str, parsed: ParsedSnippet, options: Ma
     return f"{prefix}{sep}{_guard_opt_cmd(cmd_str, suffix)}\n{suffix}", True
 
 
+def _flatten_toml_options(obj: Mapping[str, Any], prefix: str = "") -> dict[str, Any]:
+    flat: dict[str, Any] = {}
+    for k, v in obj.items():
+        full_k = f"{prefix}.{k}" if prefix else str(k)
+        if isinstance(v, Mapping):
+            flat.update(_flatten_toml_options(v, full_k))
+        elif type(v) in (bool, int, str):
+            flat[full_k] = v
+    return flat
+
+
+def _strip_hash_comments(text: str) -> str:
+    cleaned_lines = []
+    for line in text.splitlines():
+        out_ch, quote, esc = [], "", False
+        for ch in line:
+            if quote:
+                out_ch.append(ch)
+                if esc:
+                    esc = False
+                elif ch == "\\" and quote == '"':
+                    esc = True
+                elif ch == quote:
+                    quote = ""
+            elif ch in ('"', "'"):
+                quote = ch
+                out_ch.append(ch)
+            elif ch == "#":
+                break
+            else:
+                out_ch.append(ch)
+        cleaned_lines.append("".join(out_ch))
+    return "\n".join(cleaned_lines)
+
+
 def parse_lakefile_lean_options(project_dir: str | Path) -> dict[str, Any]:
     proj, out = Path(project_dir), {}
-    for fname in ("lakefile.lean", "lakefile.toml"):
-        if (fpath := proj / fname).is_file():
-            try:
-                txt = fpath.read_text(encoding="utf-8", errors="replace")
-                for opt_name in ("autoImplicit", "relaxedAutoImplicit", "pp.unicode.fun"):
-                    if m := re.search(rf"(?:`{re.escape(opt_name)}\s*,\s*|{re.escape(opt_name)}\s*=\s*)(true|false)\b", txt):
-                        out[opt_name] = m.group(1) == "true"
-            except OSError:
-                continue
+    known_bools = ("autoImplicit", "relaxedAutoImplicit", "pp.unicode.fun")
+    if (lean_p := proj / "lakefile.lean").is_file():
+        try:
+            cleaned = strip_lean_comments_and_strings(lean_p.read_text(encoding="utf-8", errors="replace"))
+            for opt_name in known_bools:
+                pat = rf"(?:`{re.escape(opt_name)}\s*,\s*\(?\s*(?:(?:Lean\.)?(?:DataValue)?\.ofBool\s+)?|{re.escape(opt_name)}\s*=\s*)(true|false)\b"
+                if m := re.search(pat, cleaned):
+                    out[opt_name] = m.group(1) == "true"
+        except OSError:
+            pass
+    if (toml_p := proj / "lakefile.toml").is_file():
+        try:
+            txt = toml_p.read_text(encoding="utf-8", errors="replace")
+            data = _tomllib.loads(txt) if _tomllib is not None else None
+        except Exception:
+            data, txt = None, ""
+        if isinstance(data, dict):
+            if isinstance(lo := data.get("leanOptions"), dict):
+                for k, v in _flatten_toml_options(lo).items():
+                    try:
+                        validate_and_format_lean_options({k: v})
+                        out[k] = v
+                    except ValueError:
+                        continue
+            flat_top = _flatten_toml_options({k: v for k, v in data.items() if k != "leanOptions"})
+            for opt_name in known_bools:
+                if opt_name in flat_top and opt_name not in out and type(flat_top[opt_name]) is bool:
+                    out[opt_name] = flat_top[opt_name]
+        elif txt:
+            cleaned_toml = _strip_hash_comments(txt)
+            for opt_name in known_bools:
+                if m := re.search(rf'(?:"{re.escape(opt_name)}"|{re.escape(opt_name)})\s*=\s*(true|false)\b', cleaned_toml):
+                    out[opt_name] = m.group(1) == "true"
     return out

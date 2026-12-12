@@ -156,7 +156,7 @@ Instruments and profile-optimizes the `repl` binary with `llvm-bolt` (using a bu
 bash scripts/build_bolt_repl.sh          # run with --help for --stage-dir, --bodies, --no-mount
 ```
 
-Both the Python and Rust servers automatically detect BLAKE2b-attested binaries in `LEAN_SERVER_HUGETEXT_DIR` (default `/opt/leanhuge`) and fail soft to `./repl/.lake/build/bin/repl` if unavailable.
+Both the Python and Rust servers automatically detect BLAKE2b-attested binaries in `LEAN_SERVER_HUGETEXT_DIR` (default `/opt/leanhuge`, verifying both source and staged digests via `<src_b2b> <bin_b2b>` sidecars) and fail soft to `./repl/.lake/build/bin/repl` if unavailable.
 
 ### Tier 3: Lean C++ SIMD SwissTable & FastRC Runtime Overlay (Linux x86_64)
 
@@ -210,13 +210,13 @@ If you are scoring untrusted model outputs for reinforcement learning rewards, s
 | Endpoint | Purpose |
 |---|---|
 | `POST /api/check` | Kimina v2 batch verification: `snippets`, `timeout`, `debug`, `reuse`, `infotree`, plus optional `options`, `import_policy` (`"exact"` \| `"promote_mathlib"`), `bypass_cache`, `group_id`, `stop_on_first_pass`, `group_join`. |
-| `POST /verify`, `POST /one_pass_verify_batch` | Kimina v1 compatibility: `codes` (`[{"custom_id", "proof"\|"code"}]`), `timeout`, `infotree_type`, `disable_cache`, plus the same optional controls. |
+| `POST /verify`, `POST /one_pass_verify_batch` | Kimina v1 compatibility: non-empty `codes` (`[{"custom_id", "proof"\|"code"}]`, returning HTTP `422` when empty or missing a string `proof`/`code`), `timeout`, `infotree_type`, `disable_cache`, plus the same optional controls. |
 | `POST /api/groups/{group_id}/cancel` | Client-driven early cancellation of in-flight siblings for `group_id` after verifying a winner on the client side. |
 | `GET /health`, `/health/live`, `/health/ready`, `/api/info` | Lifecycle readiness (`503` while starting/draining), cryptographic version pins (`pins.fingerprint`, `pins.repl.native_tactics_sha`), probed REPL capabilities, and live pool capacity. |
 | `GET /metrics` | Prometheus text exposition (send `Accept: text/plain` or `?format=prometheus`) or JSON telemetry (`?format=json`, default when `Accept` is JSON). |
 | `GET /debug/workers`, `GET /debug/requests` | Live worker states and a 16,384-entry in-memory request trace ring (protected by `LEAN_SERVER_API_KEY` when configured). |
 
-Every `/api/check` and `/verify` response includes `X-Leanpool-Fingerprint`, `X-Lean-Version`, `X-Cache-Status` (`HIT` / `MISS` / `BYPASS` / `MIXED`), and `Server-Timing`. Setting `"debug": true` on `/api/check` adds deterministic `heartbeats` and `cpu_ms` to each item's `diagnostics`.
+Every `/api/check` and `/verify` response includes `X-Leanpool-Fingerprint`, `X-Lean-Version`, `X-Cache-Status` (`HIT` / `COALESCE` / `MISS` / `BYPASS` / `MIXED`), and `Server-Timing`. Setting `"debug": true` on `/api/check` adds deterministic `heartbeats` and `cpu_ms` to each item's `diagnostics`.
 
 ### Common API Examples
 
@@ -386,7 +386,7 @@ Copy [`.env.example`](.env.example) to `.env` to configure either the Python or 
 | `LEAN_SERVER_PROFILE` | `throughput` | `repro` pins workers to physical cores only (`SMT=off`) and disables native tactic `.so`, HugeText, and prefix caching for load-invariant paper timing. |
 | `LEAN_SERVER_MIN_REPLS` / `LEAN_SERVER_IDLE_TTL_S` | `max` / `300` | Bounded elastic `[min, max]` pool scaling with drain-time scale-up guard and idle worker reaper. |
 | `LEAN_SERVER_PRECOMPILED_SO` | `""` | Path to `libmathlib_tactics_<fp>.so` built by `scripts/build_native_mathlib_tactics.py` (auto-disabled in `repro`). |
-| `LEAN_SERVER_HUGETEXT_DIR` | `/opt/leanhuge` | Directory for 2 MiB HugeText BOLT binaries (`repl` / `.so`); fails soft if absent (`0` disables). |
+| `LEAN_SERVER_HUGETEXT_DIR` | `/opt/leanhuge` | Directory for 2 MiB HugeText BOLT binaries (`repl` / `.so`, verified by dual-digest `<src_b2b> <bin_b2b>` sidecars); fails soft if absent (`0` disables). |
 | `LEAN_SERVER_PREFIX_CACHE` / `LEAN_SERVER_PREFIX_BATCH_K` | `1` / `4` | Toggle `CommandParsedSnapshot` incremental prefix reuse and sticky batch cohort width. |
 | `LEAN_SERVER_COOP_CANCEL` / `LEAN_SERVER_CANCEL_GRACE_MS` | `1` / `200` | Best-effort `LEAN_REPL_CANCEL_FD` recovery for pure timeouts/group-cancels (meta/IO and dirty workers hard-kill via PGID `SIGKILL`). |
 | `LEAN_SERVER_DEFAULT_OPTIONS` | `""` | Set `from-lakefile` to enforce project `leanOptions` (e.g. `autoImplicit=false`) with zero line shift. |

@@ -163,8 +163,88 @@ void test_throwing_hasher_rollback() {
         CHECK(threw && fs.capacity() == 15 && fs.size() == 13 && RefObj::live == set_live);
         for (auto const & k : fs) CHECK(!k.moved_from);
         for (uint64_t i = 1; i <= 13; ++i) CHECK(fs.contains(RefObj(i)));
+
+        struct MoveMarksVal {
+            int v;
+            explicit MoveMarksVal(int x = 0) noexcept : v(x) {}
+            MoveMarksVal(MoveMarksVal const &) noexcept = default;
+            MoveMarksVal(MoveMarksVal && o) noexcept : v(o.v) { o.v = -1; }
+            MoveMarksVal & operator=(MoveMarksVal const &) noexcept = default;
+            MoveMarksVal & operator=(MoveMarksVal && o) noexcept {
+                if (this != &o) { v = o.v; o.v = -1; }
+                return *this;
+            }
+        };
+        lean::flat_hash_map<int, MoveMarksVal, ThrowingHash<int>> mv;
+        for (int i = 0; i < 13; ++i) mv.try_emplace(i, i);
+        auto & lval_ref = mv.at(0);
+        ThrowingHash<int>::fail_countdown = 2;
+        threw = false;
+        try { mv.try_emplace(13, lval_ref); } catch (std::runtime_error const &) { threw = true; }
+        ThrowingHash<int>::fail_countdown = 0;
+        CHECK(threw && mv.size() == 13 && mv.capacity() == 15 && mv.at(0).v == 0);
+
+        auto & moved_ref = mv.at(0);
+        ThrowingHash<int>::fail_countdown = 2;
+        threw = false;
+        try { mv.try_emplace(13, std::move(moved_ref)); } catch (std::runtime_error const &) { threw = true; }
+        ThrowingHash<int>::fail_countdown = 0;
+        CHECK(threw && mv.size() == 13 && mv.capacity() == 15 && mv.at(0).v == -1);
     }
     CHECK(RefObj::live == 0);
+}
+
+void test_overloaded_addressof_key() {
+    static int addr_calls = 0;
+    static int live_keys = 0;
+    struct OverloadedAddrKey {
+        int v;
+        explicit OverloadedAddrKey(int x = 0) noexcept : v(x) { ++live_keys; }
+        OverloadedAddrKey(OverloadedAddrKey const & o) noexcept : v(o.v) { ++live_keys; }
+        OverloadedAddrKey(OverloadedAddrKey && o) noexcept : v(o.v) { ++live_keys; }
+        OverloadedAddrKey & operator=(OverloadedAddrKey const &) noexcept = default;
+        OverloadedAddrKey & operator=(OverloadedAddrKey &&) noexcept = default;
+        ~OverloadedAddrKey() noexcept { --live_keys; }
+        bool operator==(OverloadedAddrKey const & o) const noexcept { return v == o.v; }
+        OverloadedAddrKey * operator&() noexcept { ++addr_calls; return nullptr; }
+        OverloadedAddrKey const * operator&() const noexcept { ++addr_calls; return nullptr; }
+    };
+    struct OverloadedAddrHash {
+        size_t operator()(OverloadedAddrKey const & k) const noexcept {
+            return static_cast<size_t>(static_cast<uint32_t>(k.v) * 2654435761u);
+        }
+    };
+
+    addr_calls = 0;
+    live_keys = 0;
+    {
+        lean::flat_hash_set<OverloadedAddrKey, OverloadedAddrHash> s;
+        for (int i = 0; i < 64; ++i) {
+            auto r = s.insert(OverloadedAddrKey(i));
+            CHECK(r.second && r.first->v == i);
+        }
+        CHECK(!s.insert(OverloadedAddrKey(3)).second && s.contains(OverloadedAddrKey(3)));
+        auto s_copy = s;
+        CHECK(s_copy.size() == 64 && s_copy.erase(OverloadedAddrKey(7)) == 1);
+        s_copy.rehash(128);
+        for (auto it = s_copy.begin(); it != s_copy.end();) {
+            if ((it->v & 1) == 0) it = s_copy.erase(it);
+            else ++it;
+        }
+        s_copy.clear();
+
+        lean::flat_hash_map<OverloadedAddrKey, OverloadedAddrKey, OverloadedAddrHash> m;
+        for (int i = 0; i < 64; ++i) {
+            auto r = m.try_emplace(OverloadedAddrKey(i), i * 10);
+            CHECK(r.second && r.first->second.v == i * 10);
+        }
+        m[OverloadedAddrKey(65)] = OverloadedAddrKey(650);
+        auto m_copy = m;
+        CHECK(m_copy.at(OverloadedAddrKey(65)).v == 650 && m_copy.erase(OverloadedAddrKey(0)) == 1);
+        m_copy.rehash(256);
+        m_copy.clear();
+    }
+    CHECK(addr_calls == 0 && live_keys == 0);
 }
 
 void test_lean_sites_and_raii() {
@@ -430,6 +510,7 @@ int main(int argc, char ** argv) {
     test_self_aliasing_growth();
     test_capacity_overflow_and_exact_reserve();
     test_throwing_hasher_rollback();
+    test_overloaded_addressof_key();
     test_lean_sites_and_raii();
     test_exception_safety();
     test_adversarial_hashes_and_tombstones();

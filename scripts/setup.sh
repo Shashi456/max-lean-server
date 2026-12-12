@@ -20,12 +20,23 @@ lean --version
 
 install_repo() {
   local name="$1" url="$2" branch="$3"
-  [ -d "$name" ] || git clone --branch "$branch" --single-branch --depth 1 "$url" "$name"
+  if [ ! -d "$name" ]; then
+    git clone --branch "$branch" --single-branch --depth 1 "$url" "$name"
+  else
+    git -C "$name" fetch --depth 1 origin "$branch"
+    git -C "$name" checkout -B "$branch" FETCH_HEAD
+  fi
   (
     cd "$name"
-    git checkout "$branch"
     if [ "$name" = "repl" ] && [ "${APPLY_REPL_PATCH:-1}" = "1" ]; then
-      python3 "$REPO_DIR/repl_patches/apply_repl_patch.py" "$PWD" || echo "WARN: patch skipped; building stock repl" >&2
+      if ! python3 "$REPO_DIR/repl_patches/apply_repl_patch.py" "$PWD"; then
+        if [ "${ALLOW_STOCK_REPL:-0}" = "1" ]; then
+          echo "WARN: patch skipped (ALLOW_STOCK_REPL=1); building stock repl" >&2
+        else
+          echo "ERROR: REPL patch failed (set ALLOW_STOCK_REPL=1 to allow stock fallback)" >&2
+          exit 1
+        fi
+      fi
     fi
     if [ "$name" = "mathlib4" ]; then lake exe cache get || true; fi
     lake build

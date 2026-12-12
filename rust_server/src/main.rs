@@ -67,6 +67,13 @@ fn main() {
 }
 
 async fn async_main(settings: Settings, topology: env_probe::CpuTopology) {
+    let default_options = match settings.resolve_default_options() {
+        Ok(opts) => opts,
+        Err(e) => {
+            warn!(error = %e, "Invalid LEAN_SERVER_DEFAULT_OPTIONS; refusing to start");
+            std::process::exit(1);
+        }
+    };
     let launch_spec = Arc::new(ReplLaunchSpec::build(&settings, &topology));
     if !settings.allow_legacy_repl
         && !(launch_spec.caps.ndjson && launch_spec.caps.rid_echo && launch_spec.caps.ephemeral)
@@ -80,7 +87,7 @@ async fn async_main(settings: Settings, topology: env_probe::CpuTopology) {
         );
         std::process::exit(1);
     }
-    let (pins, default_options, cache_workspace_fp) = resolve_static_health_pins(&settings, &launch_spec);
+    let (pins, cache_workspace_fp) = resolve_static_health_pins(&settings, &launch_spec, &default_options);
 
     info!(
         fingerprint = %pins.fingerprint,
@@ -109,6 +116,8 @@ async fn async_main(settings: Settings, topology: env_probe::CpuTopology) {
     let cache = Arc::new(VerificationCacheSingleflight::new(
         settings.cache_max_entries,
         settings.cache_max_bytes,
+        settings.cache_enabled,
+        settings.singleflight_enabled,
     ));
     let traces = Arc::new(RequestTraceRing::new(16_384, &settings.telemetry_jsonl_path));
     let api_key = settings.api_key.clone();

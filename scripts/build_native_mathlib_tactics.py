@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import statistics
 import subprocess
@@ -118,23 +119,29 @@ def build_shared_library(project_dir: Path, repl_bin: Path, roots: list[str], ou
         r = subprocess.run([str(leanc), "-c", "-fPIC", *opt_flags, str(c_file), "-o", str(o_file)], env=env, capture_output=True)
         effective_flags = list(opt_flags) if r.returncode == 0 and o_file.is_file() else ["-O3"]
 
-    obj_root = output_dir / "obj"
+    cfg_key = hashlib.blake2b(json.dumps([str(project_dir), str(sysroot), effective_flags]).encode("utf-8"), digest_size=6).hexdigest()
+    obj_root = output_dir / "obj" / cfg_key
     obj_root.mkdir(parents=True, exist_ok=True)
     t_c0 = time.monotonic()
 
     def compile_one(item: tuple[str, Path]) -> Path:
         sym, cf = item
         out_o = obj_root / f"{sym}.o"
-        if not (out_o.is_file() and out_o.stat().st_mtime >= cf.stat().st_mtime):
+        src_sig = hashlib.blake2b(cf.read_bytes(), digest_size=16).hexdigest()
+        sig_p = Path(f"{out_o}.src_b2b")
+        if not (out_o.is_file() and sig_p.is_file() and sig_p.read_text(encoding="ascii").strip() == src_sig):
             res = subprocess.run([str(leanc), "-c", "-fPIC", "-DLEAN_EXPORTING", *effective_flags, str(cf), "-o", str(out_o)], cwd=project_dir, env=env, capture_output=True, text=True)
             if res.returncode != 0:
                 raise RuntimeError(f"leanc failed on {sym}: {res.stderr[:400]}")
+            sig_p.write_text(src_sig + "\n", encoding="ascii")
         return out_o
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         objs = list(pool.map(compile_one, closure))
     compile_s, fp = time.monotonic() - t_c0, compute_workspace_fingerprint(str(project_dir), str(repl_bin))
-    so_path, rsp_path, t_l0 = output_dir / f"libmathlib_tactics_{fp}.so", output_dir / f".link_{fp}.rsp", time.monotonic()
+    roots_sig = hashlib.blake2b(json.dumps([sorted(roots), effective_flags]).encode("utf-8"), digest_size=4).hexdigest()
+    so_name = f"libmathlib_tactics_{fp}.so" if (tuple(roots) == DEFAULT_TACTIC_ROOTS and effective_flags == list(opt_flags)) else f"libmathlib_tactics_{fp}_{roots_sig}.so"
+    so_path, rsp_path, t_l0 = output_dir / so_name, output_dir / f".link_{fp}_{roots_sig}.rsp", time.monotonic()
     try:
         rsp_path.write_text("\n".join(str(o) for o in objs) + "\n", encoding="utf-8")
         subprocess.run([str(leanc), "-shared", "-o", str(so_path), f"@{rsp_path}", f"-Wl,-rpath,{sysroot / 'lib/lean'}"], cwd=project_dir, env=env, check=True)
@@ -168,39 +175,48 @@ def run_ab_benchmark(project_dir: Path, repl_bin: Path, so_path: Path, *, iters_
     pin = ["taskset", "-c", str(cpu_core)] if cpu_core is not None and sys.platform.startswith("linux") else []
 
     def run_mode(label: str, extra_args: list[str]) -> dict[str, Any]:
-        p = subprocess.Popen([*pin, str(repl_bin), "--ndjson", "--leak-env", *extra_args], cwd=project_dir, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
-        assert p.stdin and p.stdout
-        try:
-            def call(obj: dict[str, Any]) -> tuple[dict[str, Any], float]:
-                t0 = time.perf_counter()
-                p.stdin.write(json.dumps(obj) + "\n")
-                p.stdin.flush()
-                assert (ln := p.stdout.readline()), f"{label} EOF: {p.stderr.read() if p.stderr else ''}"
-                return json.loads(ln), (time.perf_counter() - t0) * 1000.0
-
-            r0, import_ms = call({"cmd": "import Mathlib", "rid": f"{label}-hdr"})
-            assert r0.get("env") == 0 and not r0.get("messages"), r0
-            per_tactic: dict[str, list[float]] = {n: [] for n, _ in AB_WORKLOAD}
-            for it in range(-1, iters_per_tactic):
-                for name, tmpl in AB_WORKLOAD:
-                    r, ms = call({"cmd": tmpl.format(i=999 if it < 0 else it, k=2 if it < 0 else it + 3), "env": 0, "ephemeral": True, "rid": f"{label}-{name}-{it}"})
-                    assert r.get("env") == 0 and not r.get("messages"), (label, name, it, r)
-                    if it >= 0:
-                        per_tactic[name].append(ms)
-            all_ms, smaps = [x for xs in per_tactic.values() for x in xs], read_proc_smaps_kb(p.pid)
-            return {"label": label, "import_ms": round(import_ms, 1), "overall_mean_ms": round(statistics.mean(all_ms), 2), "overall_p50_ms": round(statistics.median(all_ms), 2), "private_dirty_mib": round(smaps.get("Private_Dirty", 0) / 1024.0, 1), "pss_mib": round(smaps.get("Pss", 0) / 1024.0, 1), "per_tactic_p50_ms": {k: round(statistics.median(v), 2) for k, v in per_tactic.items()}}
-        finally:
-            for s in (p.stdin, p.stdout, p.stderr):
-                if s is not None:
-                    try:
-                        s.close()
-                    except OSError:
-                        pass
+        with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as err_f:
+            p = subprocess.Popen([*pin, str(repl_bin), "--ndjson", "--leak-env", *extra_args], cwd=project_dir, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_f, text=True, bufsize=1)
+            if p.stdin is None or p.stdout is None:
+                raise RuntimeError(f"{label}: failed to open REPL pipes")
             try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait(timeout=2)
+                def call(obj: dict[str, Any], timeout_s: float = 180.0) -> tuple[dict[str, Any], float]:
+                    t0 = time.perf_counter()
+                    p.stdin.write(json.dumps(obj) + "\n")
+                    p.stdin.flush()
+                    if not select.select([p.stdout.fileno()], [], [], timeout_s)[0]:
+                        raise RuntimeError(f"{label} timeout waiting for rid={obj.get('rid')}")
+                    ln = p.stdout.readline()
+                    if not ln:
+                        err_f.seek(0)
+                        raise RuntimeError(f"{label} EOF: {err_f.read()[:500]}")
+                    return json.loads(ln), (time.perf_counter() - t0) * 1000.0
+
+                r0, import_ms = call({"cmd": "import Mathlib", "rid": f"{label}-hdr"})
+                if r0.get("env") != 0 or r0.get("messages"):
+                    raise RuntimeError(f"{label} header failed: {r0}")
+                per_tactic: dict[str, list[float]] = {n: [] for n, _ in AB_WORKLOAD}
+                for it in range(-1, iters_per_tactic):
+                    for name, tmpl in AB_WORKLOAD:
+                        r, ms = call({"cmd": tmpl.format(i=999 if it < 0 else it, k=2 if it < 0 else it + 3), "env": 0, "ephemeral": True, "rid": f"{label}-{name}-{it}"})
+                        if r.get("env") != 0 or r.get("messages"):
+                            raise RuntimeError(f"{label} {name} iter={it} failed: {r}")
+                        if it >= 0:
+                            per_tactic[name].append(ms)
+                all_ms, smaps = [x for xs in per_tactic.values() for x in xs], read_proc_smaps_kb(p.pid)
+                return {"label": label, "import_ms": round(import_ms, 1), "overall_mean_ms": round(statistics.mean(all_ms), 2), "overall_p50_ms": round(statistics.median(all_ms), 2), "private_dirty_mib": round(smaps.get("Private_Dirty", 0) / 1024.0, 1), "pss_mib": round(smaps.get("Pss", 0) / 1024.0, 1), "per_tactic_p50_ms": {k: round(statistics.median(v), 2) for k, v in per_tactic.items()}}
+            finally:
+                for s in (p.stdin, p.stdout):
+                    if s is not None:
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait(timeout=2)
 
     interp, native = run_mode("interpreted", []), run_mode("native_so", ["--load-dynlib", str(so_path)])
     return {"interpreted": interp, "native_so": native, "overall_mean_speedup": round(interp["overall_mean_ms"] / max(0.01, native["overall_mean_ms"]), 3), "overall_p50_speedup": round(interp["overall_p50_ms"] / max(0.01, native["overall_p50_ms"]), 3), "per_tactic_speedup": {k: round(interp["per_tactic_p50_ms"][k] / max(0.01, native["per_tactic_p50_ms"][k]), 3) for k in interp["per_tactic_p50_ms"]}}

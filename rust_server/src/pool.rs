@@ -9,7 +9,7 @@ use serde::Serialize;
 use tokio::sync::{oneshot, watch, Semaphore};
 use tracing::warn;
 
-use crate::cache::summarize_lean_payload;
+use crate::cache::{summarize_lean_payload, InflightFlight};
 use crate::env_probe::{set_process_tree_affinity, CpuTopology, ReplLaunchSpec, Settings};
 use crate::lexer::{
     resolve_mathlib_closure_from_disk, validate_and_format_lean_options, OptionValue,
@@ -70,10 +70,15 @@ struct OneshotGuard<T, F: FnOnce(T)> {
     on_orphan: Option<F>,
 }
 impl<T, F: FnOnce(T)> OneshotGuard<T, F> {
-    async fn recv_timeout(rx: oneshot::Receiver<T>, dur: Duration, on_orphan: F) -> Option<T> {
-        let mut guard = Self { rx: Some(rx), on_orphan: Some(on_orphan) };
-        match tokio::time::timeout(dur, guard.rx.as_mut().unwrap()).await {
-            Ok(Ok(val)) => { guard.rx = None; Some(val) }
+    fn new(rx: oneshot::Receiver<T>, on_orphan: F) -> Self {
+        Self { rx: Some(rx), on_orphan: Some(on_orphan) }
+    }
+    async fn recv_timeout(mut self, dur: Duration) -> Option<T> {
+        if dur.is_zero() {
+            return None;
+        }
+        match tokio::time::timeout(dur, self.rx.as_mut().unwrap()).await {
+            Ok(Ok(val)) => { self.rx = None; Some(val) }
             _ => None,
         }
     }
@@ -267,7 +272,6 @@ impl Drop for GroupTicket {
 #[derive(Default)]
 struct PoolInner {
     shutting_down: bool,
-    pool_ready: bool,
     wave2_settled: bool,
 
     tier1_free: Vec<Box<ReplWorker>>,
@@ -529,15 +533,29 @@ impl PoolManager {
         } else {
             total_avail.min(32)
         };
-        let tier1_max = if settings.tier1_max > 0 { settings.tier1_max }
-        else if settings.max_repls > 0 { settings.max_repls.max(init_mathlib) }
-        else { default_t1_max.max(init_mathlib) }.max(1);
-        let tier1_min = if settings.tier1_min > 0 { settings.tier1_min.min(tier1_max) }
-        else if init_mathlib > 0 { init_mathlib.min(tier1_max) }
-        else { tier1_max };
-        let standby_target = if settings.standby_count >= 0 { settings.standby_count as usize }
-        else if settings.disable_prewarm { 0 }
-        else { (tier1_min / 16).clamp(1, 4) };
+        let tier1_max = settings
+            .tier1_max
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| {
+                if settings.max_repls > 0 {
+                    settings.max_repls.max(init_mathlib)
+                } else {
+                    default_t1_max.max(init_mathlib)
+                }
+            })
+            .max(1);
+        let tier1_min = match settings.tier1_min {
+            Some(explicit) => explicit.min(tier1_max),
+            None if init_mathlib > 0 => init_mathlib.min(tier1_max),
+            None => tier1_max,
+        };
+        let standby_target = if settings.standby_count >= 0 {
+            settings.standby_count as usize
+        } else if settings.disable_prewarm || tier1_min == 0 {
+            0
+        } else {
+            (tier1_min / 16).clamp(1, 4)
+        };
         let (tier2a_max, tier2b_max) = ((tier1_max / 8).clamp(2, 8), (tier1_max / 4).clamp(4, 16));
         let prewarm_conc = if settings.prewarm_concurrency > 0 { settings.prewarm_concurrency } else { phys_n.clamp(2, 48) };
         let disk_closure = resolve_mathlib_closure_from_disk(
@@ -547,8 +565,7 @@ impl PoolManager {
         );
 
         let inner = PoolInner {
-            pool_ready: settings.disable_prewarm,
-            wave2_settled: settings.disable_prewarm,
+            wave2_settled: settings.disable_prewarm || tier1_min == 0,
             tier1_free: Vec::with_capacity(tier1_max),
             busy_ranks: HashSet::with_capacity(tier1_max),
             busy_heavy_ranks: HashSet::with_capacity(tier1_max),
@@ -575,8 +592,8 @@ impl PoolManager {
             state: Mutex::new(inner),
             groups: Mutex::new(GroupFlightState::default()),
             group_token_seq: AtomicU64::new(1),
-            disk_public_closure: disk_closure.clone(),
-            mathlib_closure: RwLock::new(Arc::new(disk_closure)),
+            disk_public_closure: disk_closure,
+            mathlib_closure: RwLock::new(Arc::new(HashSet::new())),
             closure_probed: AtomicBool::new(false),
             warm_sem: Arc::new(Semaphore::new(prewarm_conc)),
             oneshot_sem: Arc::new(Semaphore::new(8)),
@@ -612,7 +629,9 @@ impl PoolManager {
         tokio::spawn(async move { m.bg_warm_tier2a().await; });
     }
     fn spawn_close(mut w: Box<ReplWorker>) {
-        tokio::spawn(async move { w.close().await; });
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move { w.close().await; });
+        }
     }
     fn spawn_close_batch(workers: Vec<Box<ReplWorker>>) {
         for w in workers { Self::spawn_close(w); }
@@ -621,7 +640,16 @@ impl PoolManager {
     pub fn mathlib_closure_snapshot(&self) -> Arc<HashSet<String>> { Arc::clone(&self.mathlib_closure.read()) }
     pub fn mathlib_closure_len(&self) -> usize { self.mathlib_closure.read().len() }
     pub fn uptime_s(&self) -> f64 { (self.boot_instant.elapsed().as_secs_f64() * 1000.0).round() / 1000.0 }
-    pub fn is_pool_ready(&self) -> bool { self.state.lock().pool_ready }
+    pub fn is_pool_ready(&self) -> bool {
+        let g = self.state.lock();
+        if g.shutting_down {
+            return false;
+        }
+        if !self.prewarm_configured || self.tier1_min == 0 {
+            return true;
+        }
+        (g.tier1_free.len() + g.tier1_busy_count + g.standby_free.len() + g.standby_busy_count) > 0
+    }
     pub fn is_shutting_down(&self) -> bool { self.state.lock().shutting_down }
     pub fn is_wave2_settled(&self) -> bool { self.state.lock().wave2_settled }
     pub fn note_tier1_closure_hit(&self) { self.state.lock().counters.tier1_closure_hits_total += 1; }
@@ -642,6 +670,10 @@ impl PoolManager {
     pub fn degraded_reasons(&self) -> Vec<String> {
         let g = self.state.lock();
         let mut reasons = Vec::new();
+        let live_t1 = g.tier1_free.len() + g.tier1_busy_count + g.standby_free.len() + g.standby_busy_count;
+        if self.prewarm_configured && self.tier1_min > 0 && live_t1 == 0 && g.wave2_settled {
+            reasons.push("tier1_unavailable".to_string());
+        }
         if self.standby_target > 0 && g.standby_free.is_empty() && g.wave2_settled {
             reasons.push("standby_empty".to_string());
         }
@@ -728,10 +760,14 @@ impl PoolManager {
     }
 
     pub async fn start_prewarm(self: &Arc<Self>) {
-        if self.settings.disable_prewarm {
-            let mut g = self.state.lock();
-            g.pool_ready = true;
-            g.wave2_settled = true;
+        let mgr_reaper = Arc::clone(self);
+        tokio::spawn(async move { mgr_reaper.reaper_loop().await; });
+
+        if self.settings.disable_prewarm || self.tier1_min == 0 {
+            self.state.lock().wave2_settled = true;
+            if !self.settings.disable_prewarm {
+                self.ensure_standby_replenished();
+            }
             return;
         }
         let wave1_target = if self.settings.wave1_ready > 0 {
@@ -764,7 +800,6 @@ impl PoolManager {
 
         let wave2_ranks = {
             let mut g = self.state.lock();
-            if g.tier1_free.len() + g.tier1_busy_count > 0 { g.pool_ready = true; }
             let rem = self.tier1_min.saturating_sub(g.planned_tier1());
             pop_ranks(&mut g, rem)
         };
@@ -776,8 +811,6 @@ impl PoolManager {
             mgr_w2.ensure_standby_replenished();
             mgr_w2.state.lock().wave2_settled = true;
         });
-        let mgr_reaper = Arc::clone(self);
-        tokio::spawn(async move { mgr_reaper.reaper_loop().await; });
     }
 
     fn tier2a_init_command(&self) -> String {
@@ -837,14 +870,13 @@ impl PoolManager {
 
         if (tier == "mathlib" || tier == "standby") && self.launch_spec.caps.ephemeral {
             if !self.closure_probed.swap(true, Ordering::AcqRel) {
-                match worker.send_command(CLOSURE_PROBE_CMD, 15.0, None, false, true).await {
+                match worker.send_internal_probe(CLOSURE_PROBE_CMD, 15.0).await {
                     Ok((raw, _, _)) => {
                         if let Some(set) = parse_closure_probe(&raw, &self.disk_public_closure) {
                             *self.mathlib_closure.write() = Arc::new(set);
                         } else {
                             self.closure_probed.store(false, Ordering::Release);
                         }
-                        worker.user_queries = worker.user_queries.saturating_sub(1);
                     }
                     Err(e) => {
                         self.closure_probed.store(false, Ordering::Release);
@@ -854,12 +886,11 @@ impl PoolManager {
                 }
             }
             if !self.settings.is_repro_profile() {
-                match worker.send_command(HYDRATION_PROBE_CMD, 20.0, None, false, true).await {
+                match worker.send_internal_probe(HYDRATION_PROBE_CMD, 20.0).await {
                     Ok((h_raw, _, _)) => {
                         if summarize_lean_payload(&h_raw).has_error {
                             warn!(uuid = %worker.uuid, "env:0 hydration probe reported Lean error");
                         }
-                        worker.user_queries = worker.user_queries.saturating_sub(1);
                     }
                     Err(e) => {
                         warn!(uuid = %worker.uuid, error = %e, "env:0 hydration probe failed; closing worker");
@@ -886,7 +917,6 @@ impl PoolManager {
                 match res {
                     Ok(w) => {
                         g.consecutive_spawn_failures = 0;
-                        g.pool_ready = true;
                         if g.shutting_down { drop_w = Some(w); } else { g.hand_off_or_park_tier1(w); }
                     }
                     Err(_) => {
@@ -933,6 +963,7 @@ impl PoolManager {
 
     fn ensure_standby_replenished(self: &Arc<Self>) {
         if self.standby_target == 0 { return; }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
         let need = {
             let mut g = self.state.lock();
             if g.shutting_down { return; }
@@ -942,7 +973,83 @@ impl PoolManager {
         };
         for _ in 0..need {
             let mgr = Arc::clone(self);
-            tokio::spawn(async move { mgr.bg_warm_standby().await; });
+            handle.spawn(async move { mgr.bg_warm_standby().await; });
+        }
+    }
+
+    fn release_tier1_rank_and_reconcile(self: &Arc<Self>, rank: usize, from_fg: bool, is_failure: bool) {
+        let (mut bg_rank, mut replenish_sb, mut dead) = (None, false, Vec::new());
+        {
+            let mut g = self.state.lock();
+            if from_fg {
+                g.tier1_fg_inflight = g.tier1_fg_inflight.saturating_sub(1);
+            }
+            if is_failure {
+                g.consecutive_spawn_failures += 1;
+            }
+            g.busy_ranks.remove(&rank);
+            g.busy_heavy_ranks.remove(&rank);
+            let need_for_waiters = !g.shutting_down && !g.tier1_waiters.is_empty();
+            let need_for_floor = !g.shutting_down && self.prewarm_configured && g.planned_tier1() < self.tier1_min;
+            if need_for_waiters || need_for_floor {
+                if let Some(mut sb) = g.pop_live_standby(&mut dead) {
+                    self.promote_standby(&mut sb, rank);
+                    g.counters.standby_swaps_total += 1;
+                    g.hand_off_or_park_tier1(sb);
+                    replenish_sb = true;
+                } else if is_failure && g.consecutive_spawn_failures >= 3 && g.planned_tier1() == 0 {
+                    g.tier1_free_ranks.push(Reverse(rank));
+                    g.tier1_waiters.clear();
+                    g.tier1_fast_waiters = 0;
+                } else if g.planned_tier1() < self.tier1_max {
+                    g.tier1_bg_inflight += 1;
+                    bg_rank = Some(rank);
+                } else {
+                    g.tier1_free_ranks.push(Reverse(rank));
+                }
+            } else {
+                g.tier1_free_ranks.push(Reverse(rank));
+            }
+        }
+        Self::spawn_close_batch(dead);
+        if let Some(r) = bg_rank {
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                let m = Arc::clone(self);
+                h.spawn(async move { m.bg_warm_tier1_rank(r).await; });
+            } else {
+                let mut g = self.state.lock();
+                g.tier1_bg_inflight = g.tier1_bg_inflight.saturating_sub(1);
+                g.tier1_free_ranks.push(Reverse(r));
+            }
+        }
+        if replenish_sb {
+            self.ensure_standby_replenished();
+        }
+    }
+
+    fn release_tier2a_warming_and_reconcile(self: &Arc<Self>, is_failure: bool) {
+        let mut bg_t2a = false;
+        {
+            let mut g = self.state.lock();
+            g.tier2a_warming = g.tier2a_warming.saturating_sub(1);
+            let total = g.tier2a_free.len() + g.tier2a_busy_count + g.tier2a_warming;
+            if !g.shutting_down && !g.tier2a_waiters.is_empty() && total < self.tier2a_max {
+                if is_failure && total == 0 {
+                    g.tier2a_waiters.clear();
+                } else {
+                    g.tier2a_warming += 1;
+                    bg_t2a = true;
+                }
+            }
+        }
+        if bg_t2a {
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                let m = Arc::clone(self);
+                h.spawn(async move { m.bg_warm_tier2a().await; });
+            } else {
+                let mut g = self.state.lock();
+                g.tier2a_warming = g.tier2a_warming.saturating_sub(1);
+            }
         }
     }
 
@@ -968,7 +1075,7 @@ impl PoolManager {
     ) -> Result<Box<ReplWorker>, PrepFailure> {
         let q_wait = self.settings.max_wait_s.max(timeout_s);
         let deadline = Instant::now() + Duration::from_secs_f64(q_wait);
-        let (mut dead, mut fg_rank, mut bg_rank, mut waiter_rx) = (Vec::new(), None, None, None);
+        let (mut dead, mut fg_rank, mut bg_rank, mut waiter_guard) = (Vec::new(), None, None, None);
 
         {
             let mut g = self.state.lock();
@@ -1039,7 +1146,12 @@ impl PoolManager {
                 let seq = g.heap_seq;
                 if is_fast_lane { g.tier1_fast_waiters += 1; }
                 g.tier1_waiters.push(Tier1Waiter { priority_key_us: now_us.saturating_add(off_us), seq, is_fast_lane, tx });
-                waiter_rx = Some(rx);
+                let m = Arc::clone(self);
+                waiter_guard = Some(OneshotGuard::new(rx, move |orphan: Box<ReplWorker>| {
+                    let mut g = m.state.lock();
+                    g.tier1_busy_count = g.tier1_busy_count.saturating_sub(1);
+                    g.hand_off_or_park_tier1(orphan);
+                }));
             }
         }
 
@@ -1050,9 +1162,7 @@ impl PoolManager {
             let mut guard = ScopeGuard::new({
                 let m = Arc::clone(self);
                 move || {
-                    let mut g = m.state.lock();
-                    g.tier1_fg_inflight = g.tier1_fg_inflight.saturating_sub(1);
-                    g.tier1_free_ranks.push(Reverse(rank));
+                    m.release_tier1_rank_and_reconcile(rank, true, false);
                 }
             });
             let rem_s = deadline.saturating_duration_since(Instant::now()).as_secs_f64().max(5.0);
@@ -1061,39 +1171,35 @@ impl PoolManager {
                 rem_s, Some(rank), self.rank_to_cpu(rank), false,
             ).await;
             guard.disarm();
-            let mut g = self.state.lock();
-            g.tier1_fg_inflight = g.tier1_fg_inflight.saturating_sub(1);
             return match res {
                 Ok(mut w) => {
-                    g.consecutive_spawn_failures = 0;
-                    g.mark_tier1_busy(&mut w, is_fast_lane);
-                    drop(g);
+                    {
+                        let mut g = self.state.lock();
+                        g.tier1_fg_inflight = g.tier1_fg_inflight.saturating_sub(1);
+                        g.consecutive_spawn_failures = 0;
+                        g.mark_tier1_busy(&mut w, is_fast_lane);
+                    }
                     self.ensure_standby_replenished();
                     Ok(w)
                 }
                 Err(fail) => {
-                    g.consecutive_spawn_failures += 1;
-                    g.tier1_free_ranks.push(Reverse(rank));
+                    self.release_tier1_rank_and_reconcile(rank, true, true);
                     Err(fail)
                 }
             };
         }
 
-        let rx = waiter_rx.ok_or_else(|| PrepFailure::err("Internal waiter registration failure", 0.0))?;
-        let m = Arc::clone(self);
-        OneshotGuard::recv_timeout(rx, deadline.saturating_duration_since(Instant::now()), move |orphan| {
-            let mut g = m.state.lock();
-            g.tier1_busy_count = g.tier1_busy_count.saturating_sub(1);
-            g.hand_off_or_park_tier1(orphan);
-        })
-        .await
-        .ok_or_else(|| PrepFailure::err(format!("Timed out after {q_wait:.1}s waiting for a Mathlib REPL"), q_wait))
+        let guard = waiter_guard.ok_or_else(|| PrepFailure::err("Internal waiter registration failure", 0.0))?;
+        guard
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .await
+            .ok_or_else(|| PrepFailure::err(format!("Timed out after {q_wait:.1}s waiting for a Mathlib REPL"), q_wait))
     }
 
     pub async fn acquire_init_repl(self: &Arc<Self>, timeout_s: f64) -> Result<Box<ReplWorker>, PrepFailure> {
         let q_wait = self.settings.max_wait_s.max(timeout_s);
         let deadline = Instant::now() + Duration::from_secs_f64(q_wait);
-        let (mut dead, mut spawn_fg, mut waiter_rx) = (Vec::new(), false, None);
+        let (mut dead, mut spawn_fg, mut waiter_guard) = (Vec::new(), false, None);
 
         {
             let mut g = self.state.lock();
@@ -1115,7 +1221,12 @@ impl PoolManager {
             } else {
                 let (tx, rx) = oneshot::channel();
                 g.tier2a_waiters.push_back(tx);
-                waiter_rx = Some(rx);
+                let m = Arc::clone(self);
+                waiter_guard = Some(OneshotGuard::new(rx, move |orphan: Box<ReplWorker>| {
+                    let mut g = m.state.lock();
+                    g.tier2a_busy_count = g.tier2a_busy_count.saturating_sub(1);
+                    g.hand_off_or_park_tier2a(orphan);
+                }));
             }
         }
         Self::spawn_close_batch(dead);
@@ -1123,30 +1234,32 @@ impl PoolManager {
         if spawn_fg {
             let mut guard = ScopeGuard::new({
                 let m = Arc::clone(self);
-                move || { let mut g = m.state.lock(); g.tier2a_warming = g.tier2a_warming.saturating_sub(1); }
+                move || { m.release_tier2a_warming_and_reconcile(false); }
             });
             let rem_s = deadline.saturating_duration_since(Instant::now()).as_secs_f64().max(5.0);
             let res = self.create_and_prep_worker("", &self.tier2a_init_command(), "init", rem_s, None, None, false).await;
             guard.disarm();
-            let mut g = self.state.lock();
-            g.tier2a_warming = g.tier2a_warming.saturating_sub(1);
-            return res.map(|mut w| {
-                w.busy_since = Some(Instant::now());
-                g.tier2a_busy_count += 1;
-                g.set_meta(&w, "busy");
-                w
-            });
+            return match res {
+                Ok(mut w) => {
+                    let mut g = self.state.lock();
+                    g.tier2a_warming = g.tier2a_warming.saturating_sub(1);
+                    w.busy_since = Some(Instant::now());
+                    g.tier2a_busy_count += 1;
+                    g.set_meta(&w, "busy");
+                    Ok(w)
+                }
+                Err(fail) => {
+                    self.release_tier2a_warming_and_reconcile(true);
+                    Err(fail)
+                }
+            };
         }
 
-        let rx = waiter_rx.ok_or_else(|| PrepFailure::err("Internal Init waiter failure", 0.0))?;
-        let m = Arc::clone(self);
-        OneshotGuard::recv_timeout(rx, deadline.saturating_duration_since(Instant::now()), move |orphan| {
-            let mut g = m.state.lock();
-            g.tier2a_busy_count = g.tier2a_busy_count.saturating_sub(1);
-            g.hand_off_or_park_tier2a(orphan);
-        })
-        .await
-        .ok_or_else(|| PrepFailure::err(format!("Timed out after {timeout_s}s waiting for Init REPL"), q_wait))
+        let guard = waiter_guard.ok_or_else(|| PrepFailure::err("Internal Init waiter failure", 0.0))?;
+        guard
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .await
+            .ok_or_else(|| PrepFailure::err(format!("Timed out after {timeout_s}s waiting for Init REPL"), q_wait))
     }
 
     pub async fn acquire_fallback_repl(self: &Arc<Self>, canonical_header: &str, timeout_s: f64) -> Result<Box<ReplWorker>, PrepFailure> {
@@ -1159,7 +1272,7 @@ impl PoolManager {
         };
 
         loop {
-            let (mut dead, mut inflight_rx, mut wait_slot_rx, mut evicted, mut can_spawn) =
+            let (mut dead, mut inflight_rx, mut wait_slot_guard, mut evicted, mut can_spawn) =
                 (Vec::new(), None, None, None, false);
             {
                 let mut g = self.state.lock();
@@ -1181,7 +1294,7 @@ impl PoolManager {
                 } else {
                     let (tx, rx) = oneshot::channel();
                     g.tier2b_waiters.push_back(Tier2bWaiter { header: canonical_header.to_string(), tx });
-                    wait_slot_rx = Some(rx);
+                    wait_slot_guard = Some(OneshotGuard::new(rx, orphan_t2b(Arc::clone(self))));
                 }
             }
             Self::spawn_close_batch(dead);
@@ -1194,8 +1307,7 @@ impl PoolManager {
                 }
                 let _ = tokio::time::timeout(rem, rx.wait_for(Option::is_some)).await;
                 if let Some(Err(fail)) = rx.borrow().clone() { return Err(fail); }
-                let (tx, fast_rx) = oneshot::channel();
-                {
+                let fast_guard = {
                     let mut g = self.state.lock();
                     let mut dead2 = Vec::new();
                     if let Some(hit) = g.pop_tier2b_matching(canonical_header, &mut dead2) {
@@ -1203,21 +1315,20 @@ impl PoolManager {
                         Self::spawn_close_batch(dead2);
                         return Ok(hit);
                     }
+                    let (tx, fast_rx) = oneshot::channel();
                     g.tier2b_waiters.push_back(Tier2bWaiter { header: canonical_header.to_string(), tx });
-                }
+                    OneshotGuard::new(fast_rx, orphan_t2b(Arc::clone(self)))
+                };
                 let wait = Duration::from_millis(40).min(deadline.saturating_duration_since(Instant::now()));
-                if let Some(Some(handed)) = OneshotGuard::recv_timeout(fast_rx, wait, orphan_t2b(Arc::clone(self))).await {
+                if let Some(Some(handed)) = fast_guard.recv_timeout(wait).await {
                     return Ok(handed);
                 }
                 continue;
             }
 
-            if let Some(rx) = wait_slot_rx {
+            if let Some(guard) = wait_slot_guard {
                 let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    return Err(PrepFailure::err(format!("Timed out after {timeout_s}s waiting for fallback REPL"), q_wait));
-                }
-                match OneshotGuard::recv_timeout(rx, rem, orphan_t2b(Arc::clone(self))).await {
+                match guard.recv_timeout(rem).await {
                     Some(Some(handed)) => return Ok(handed),
                     Some(None) => continue,
                     None => return Err(PrepFailure::err(format!("Timed out after {timeout_s}s waiting for fallback REPL"), q_wait)),
@@ -1258,7 +1369,13 @@ impl PoolManager {
         }
     }
 
-    pub async fn run_whole_file_fresh(self: &Arc<Self>, code: &str, timeout_s: f64, infotree: Option<&str>) -> Result<(Vec<u8>, f64), ReplError> {
+    pub async fn run_whole_file_fresh(
+        self: &Arc<Self>,
+        code: &str,
+        timeout_s: f64,
+        infotree: Option<&str>,
+        flight: Option<&InflightFlight>,
+    ) -> Result<(Vec<u8>, f64), ReplError> {
         let q_wait = self.settings.max_wait_s.max(timeout_s);
         let deadline = Instant::now() + Duration::from_secs_f64(q_wait);
         let _oneshot = tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), self.oneshot_sem.acquire())
@@ -1276,6 +1393,9 @@ impl PoolManager {
         );
         worker.start().await?;
         self.state.lock().counters.direct_spawns_total += 1;
+        if let Some(f) = flight {
+            f.mark_exec_started();
+        }
         let res = worker.send_command(code, timeout_s, infotree, true, true).await;
         worker.close().await;
         res.map(|(raw, dt, _)| (raw, dt))
@@ -1291,7 +1411,7 @@ impl PoolManager {
         if shutting_down || !worker.is_running() || worker.is_exhausted() || has_unread {
             {
                 let mut g = self.state.lock();
-                if worker.retire_requested { g.counters.rss_recycles_total += 1; }
+                if worker.retired_for_rss { g.counters.rss_recycles_total += 1; }
                 else if worker.max_repl_uses >= 0 && worker.user_queries >= worker.max_repl_uses {
                     g.counters.max_uses_recycles_total += 1;
                 }
@@ -1440,26 +1560,25 @@ impl PoolManager {
     }
 
     async fn reaper_loop(self: Arc<Self>) {
+        let sleep_dur = Duration::from_secs_f64((self.settings.idle_ttl_s / 2.0).clamp(0.5, 5.0));
         loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(sleep_dur).await;
             let (pressured, mut to_close) = (is_memory_pressured(), Vec::new());
             {
                 let mut g = self.state.lock();
                 if g.shutting_down { break; }
-                let idle_ttl = Duration::from_secs_f64(self.settings.idle_ttl_s.max(30.0));
+                let idle_ttl = Duration::from_secs_f64(self.settings.idle_ttl_s.max(1.0));
                 let excess = (g.tier1_free.len() + g.tier1_busy_count).saturating_sub(self.tier1_min);
-                let (mut reaped, mut i) = (0, 0);
-                while i < g.tier1_free.len() && reaped < excess {
-                    if pressured || g.tier1_free[i].last_used.elapsed() >= idle_ttl {
-                        let w = g.tier1_free.swap_remove(i);
-                        g.worker_meta.remove(&w.uuid);
-                        if let Some(r) = w.core_rank { g.tier1_free_ranks.push(Reverse(r)); }
-                        g.counters.idle_reaps_total += 1;
-                        to_close.push(w);
-                        reaped += 1;
-                    } else {
-                        i += 1;
-                    }
+                for _ in 0..excess {
+                    let victim = (0..g.tier1_free.len())
+                        .filter(|&idx| pressured || g.tier1_free[idx].last_used.elapsed() >= idle_ttl)
+                        .max_by_key(|&idx| g.tier1_free[idx].core_rank.unwrap_or(0));
+                    let Some(idx) = victim else { break };
+                    let w = g.tier1_free.swap_remove(idx);
+                    g.worker_meta.remove(&w.uuid);
+                    if let Some(r) = w.core_rank { g.tier1_free_ranks.push(Reverse(r)); }
+                    g.counters.idle_reaps_total += 1;
+                    to_close.push(w);
                 }
                 if pressured && !g.tier2b_idle.is_empty() {
                     let old = g.tier2b_idle.remove(0);
@@ -1591,4 +1710,96 @@ fn is_memory_pressured() -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicUsize;
+    use crate::env_probe::ReplCapabilities;
+
+    fn test_pool(tier1_min: Option<usize>, tier1_max: Option<usize>, disable_prewarm: bool) -> Arc<PoolManager> {
+        let mut settings = Settings::load();
+        settings.tier1_min = tier1_min;
+        settings.tier1_max = tier1_max;
+        settings.standby_count = -1;
+        settings.disable_prewarm = disable_prewarm;
+        settings.project_dir = PathBuf::from("/nonexistent_test_proj");
+        let spec = Arc::new(ReplLaunchSpec {
+            repl_path: PathBuf::from("/bin/false"),
+            canonical_repl_path: PathBuf::from("/bin/false"),
+            project_dir: PathBuf::from("/nonexistent_test_proj"),
+            env: HashMap::new(),
+            dynlib_paths: Vec::new(),
+            bwrap_prefix: Vec::new(),
+            caps: ReplCapabilities::default(),
+            protocol: "ndjson",
+            worker_cpus: vec![0, 1, 2],
+            use_taskset: false,
+            use_prefix_cache: false,
+        });
+        let topo = CpuTopology { physical_cpus: vec![0, 1, 2], smt_cpus: Vec::new(), orchestrator_cpus: Vec::new() };
+        PoolManager::new(settings, spec, topo, BTreeMap::new())
+    }
+
+    #[tokio::test]
+    async fn test_oneshot_guard_reclaims_concurrent_handoff_on_zero_deadline() {
+        let (tx, rx) = oneshot::channel::<usize>();
+        let orphans = Arc::new(AtomicUsize::new(0));
+        let guard = OneshotGuard::new(rx, {
+            let o = Arc::clone(&orphans);
+            move |v| { o.fetch_add(v, Ordering::SeqCst); }
+        });
+        tx.send(42).unwrap();
+        assert!(guard.recv_timeout(Duration::ZERO).await.is_none());
+        assert_eq!(orphans.load(Ordering::SeqCst), 42);
+    }
+
+    #[test]
+    fn test_tier1_min_zero_and_live_readiness() {
+        let p_zero = test_pool(Some(0), Some(3), false);
+        assert_eq!((p_zero.tier1_min, p_zero.tier1_max, p_zero.standby_target), (0, 3, 0));
+        assert!(p_zero.is_pool_ready());
+
+        let p_absent = test_pool(None, Some(3), false);
+        assert_eq!((p_absent.tier1_min, p_absent.tier1_max), (3, 3));
+        assert!(!p_absent.is_pool_ready());
+        p_absent.state.lock().wave2_settled = true;
+        assert!(p_absent.degraded_reasons().contains(&"tier1_unavailable".to_string()));
+        p_absent.state.lock().tier1_busy_count = 1;
+        assert!(p_absent.is_pool_ready());
+        assert!(!p_absent.degraded_reasons().contains(&"tier1_unavailable".to_string()));
+        p_absent.state.lock().tier1_busy_count = 0;
+        assert!(!p_absent.is_pool_ready());
+    }
+
+    #[tokio::test]
+    async fn test_fg_cancel_reconciles_waiters_and_bypass_suppresses_group_history() {
+        let p = test_pool(Some(1), Some(1), true);
+        let (tx, _rx) = oneshot::channel();
+        let rank = {
+            let mut g = p.state.lock();
+            let Reverse(r) = g.tier1_free_ranks.pop().unwrap();
+            g.tier1_fg_inflight += 1;
+            g.tier1_waiters.push(Tier1Waiter { priority_key_us: 0, seq: 1, is_fast_lane: false, tx });
+            r
+        };
+        p.release_tier1_rank_and_reconcile(rank, true, false);
+        {
+            let g = p.state.lock();
+            assert_eq!(g.tier1_fg_inflight, 0);
+            assert!(g.tier1_free_ranks.is_empty() || g.tier1_waiters.is_empty());
+            assert!(g.tier1_bg_inflight >= 1 || g.tier1_waiters.is_empty());
+        }
+        p.cleanup().await;
+
+        p.cancel_group("local", "G1", "winner1", None, false);
+        let joined = p.register_group_member("local", "G1", true);
+        assert_eq!(joined.prior_winner.as_deref(), Some("winner1"));
+        drop(joined);
+        let bypassed = p.register_group_member("local", "G1", false);
+        assert!(bypassed.prior_winner.is_none());
+        assert!(bypassed.rx.borrow().is_none());
+    }
 }

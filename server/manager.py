@@ -22,7 +22,7 @@ from loguru import logger
 from .header_parser import parse_lakefile_lean_options, resolve_mathlib_closure_from_disk, strip_lean_comments_and_strings, validate_and_format_lean_options
 from .lean_env import ENV_OFF_TOKENS, is_repro_profile
 from .repl import DEFAULT_ANON_RSS_MAX_MB, Repl
-from .settings import NoAvailableReplError, ReplError, is_valid_env_id, settings
+from .settings import NoAvailableReplError, ReplError, get_env, is_valid_env_id, settings
 
 _HIST_BOUNDS_SEC: tuple[float, ...] = (0.002, 0.005, 0.010, 0.025, 0.050, 0.100, 0.250, 0.500, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0)
 CANONICAL_MATHLIB_HEADER = "import Mathlib"
@@ -42,8 +42,8 @@ _COST_WEIGHTS: dict[str, float] = {"run_elab": 400.0, "polyrith": 120.0, "nlinar
 _TOP_CMD_RE = re.compile(r"^(?:@\[[^\]]*\]\s*)*(?:private\s+|protected\s+|noncomputable\s+|scoped\s+|local\s+)*(?:theorem|lemma|example|def|abbrev|opaque|instance|structure|inductive|class|axiom|open|variable|universe|namespace|section|end|set_option|notation|infix[lr]?|prefix|postfix|macro|syntax|elab|#check|#eval)\b", re.MULTILINE)
 _LEAF_DECL_RE = re.compile(r"^(?:@\[[^\]]*\]\s*)*(?:private\s+|protected\s+|noncomputable\s+)*(?:theorem|lemma|example)\b")
 _METRIC_KEYS = ("total_snippets", "tier1_closure_hits_total", "header_promotions_total", "in_batch_dedup_hits", "timeouts_total", "cancelled_total", "kills_total", "soft_cancels_succeeded_total", "soft_cancels_escalated_total", "group_cancels_triggered_total", "group_siblings_cancelled_total", "scale_ups_total", "scale_downs_total", "scale_up_failures_total", "memory_pressure_blocks_total", "warmup_failures_total", "rss_recycles_total", "max_uses_recycles_total", "standby_swaps_total", "fast_lane_bursts_total", "direct_spawns_total", "backpressure_rejects_total", "protocol_violations_total")
-_env_int = lambda k, d: int(os.environ.get(k, str(d)))
-_env_float = lambda k, d: float(os.environ.get(k, str(d)))
+_env_int = lambda k, d: int(v) if ((v := get_env(k)) is not None and v.strip()) else d
+_env_float = lambda k, d: float(v) if ((v := get_env(k)) is not None and v.strip()) else d
 
 
 def _hash64(*parts: str) -> int:
@@ -98,7 +98,7 @@ async def _acquire_sem(sem: asyncio.Semaphore, timeout_s: float, label: str) -> 
 
 
 def _host_mem_pressured() -> bool:
-    if os.environ.get("LEAN_SERVER_FORCE_MEM_PRESSURE") == "1":
+    if get_env("LEAN_SERVER_FORCE_MEM_PRESSURE") == "1":
         return True
     if os.name != "posix":
         return False
@@ -167,14 +167,17 @@ class Manager:
             def_exec = def_imp = max(2, max_repls + def_sb)
 
         self.tier1_max = _env_int("LEAN_SERVER_TIER1_MAX", def_t1)
-        raw_min = os.environ.get("LEAN_SERVER_MIN_REPLS") if os.environ.get("LEAN_SERVER_MIN_REPLS") is not None else os.environ.get("LEAN_SERVER_TIER1_MIN")
+        raw_min = get_env("LEAN_SERVER_MIN_REPLS")
+        if raw_min is None or not raw_min.strip():
+            raw_min = get_env("LEAN_SERVER_TIER1_MIN")
         self.tier1_min = max(0, min(self.tier1_max, int(raw_min))) if (raw_min is not None and raw_min.strip()) else self.tier1_max
         self.idle_ttl_s, self.scale_down_cooldown_s = max(0.0, _env_float("LEAN_SERVER_IDLE_TTL_S", 300)), max(0.0, _env_float("LEAN_SERVER_SCALE_COOLDOWN_S", 45))
         self.saturation_window_s = max(0.05, _env_float("LEAN_SERVER_SATURATION_WINDOW_S", 2.0))
         self.runtime_import_concurrency = max(1, _env_int("LEAN_SERVER_RUNTIME_IMPORT_CONCURRENCY", min(8, max(2, n_phys // 6)) if max_repls >= 32 else def_imp))
         self.cancel_grace_s, self.group_winner_ttl_s = max(0.01, _env_float("LEAN_SERVER_CANCEL_GRACE_MS", 200) / 1000.0), max(0.5, _env_float("LEAN_SERVER_GROUP_TTL_S", 15))
         self.tier2a_max, self.tier2b_max = _env_int("LEAN_SERVER_TIER2A_MAX", def_t2a), _env_int("LEAN_SERVER_TIER2B_MAX", def_t2b)
-        self.standby_target = 0 if (raw_min is not None and self.tier1_min == 0 and "LEAN_SERVER_STANDBY_COUNT" not in os.environ) else _env_int("LEAN_SERVER_STANDBY_COUNT", def_sb)
+        raw_sb = get_env("LEAN_SERVER_STANDBY_COUNT")
+        self.standby_target = 0 if (raw_min is not None and raw_min.strip() and self.tier1_min == 0 and (raw_sb is None or not raw_sb.strip())) else _env_int("LEAN_SERVER_STANDBY_COUNT", def_sb)
         self.fast_lane_reserve = _env_int("LEAN_SERVER_FAST_LANE_RESERVE", def_fast)
         self.max_active_exec, self.import_concurrency = _env_int("LEAN_SERVER_EXEC_SLOTS", def_exec), _env_int("LEAN_SERVER_IMPORT_CONCURRENCY", def_imp)
         self.anon_rss_max_kb = _env_int("LEAN_SERVER_ANON_RSS_MAX_MB", DEFAULT_ANON_RSS_MAX_MB) * 1024
@@ -187,7 +190,7 @@ class Manager:
                 self._sibling_rank[sib] = r
         self._busy_ranks, self._busy_heavy_ranks = set(), set()
         caps = getattr(launch_spec, "capabilities", None) if launch_spec is not None else None
-        raw_pa = os.environ.get("LEAN_SERVER_PREFIX_AFFINITY", "auto").strip().lower()
+        raw_pa = (get_env("LEAN_SERVER_PREFIX_AFFINITY", "auto") or "auto").strip().lower()
         self.prefix_affinity_active = (raw_pa in ("1", "true", "on")) or (raw_pa == "auto" and bool(getattr(caps, "prefix_cache", False)))
 
         self._queued_snippets = self._queued_bytes = self._heap_seq = self._group_batch_seq = 0
@@ -209,30 +212,38 @@ class Manager:
         self._ewma_exec_s, self._ewma_import_s = max(0.002, _env_float("LEAN_SERVER_INIT_EWMA_EXEC_S", 0.05)), max(0.01, _env_float("LEAN_SERVER_INIT_EWMA_IMPORT_S", 2.50))
         self._active_groups: dict[tuple[str, str], GroupFlightState] = {}
         self._recent_group_winners: OrderedDict[tuple[str, str], tuple[str, float, str | None]] = OrderedDict()
-        self.header_alias_mode = os.environ.get("LEAN_SERVER_HEADER_ALIAS", "mathlib-first-closure").strip().lower()
+        self.header_alias_mode = (get_env("LEAN_SERVER_HEADER_ALIAS", "mathlib-first-closure") or "mathlib-first-closure").strip().lower()
         self.header_alias_enabled = self.header_alias_mode not in (*ENV_OFF_TOKENS, "exact")
 
         proj_path = getattr(launch_spec, "project_dir", None) or getattr(settings, "project_dir", None)
-        raw_def_opts, resolved_opts = os.environ.get("LEAN_SERVER_DEFAULT_OPTIONS", "").strip(), {}
-        if raw_def_opts.lower() == "from-lakefile" and proj_path:
-            resolved_opts = parse_lakefile_lean_options(proj_path)
-        elif raw_def_opts.startswith("{"):
-            try:
-                if isinstance(parsed_opts := json.loads(raw_def_opts), dict):
-                    validate_and_format_lean_options(parsed_opts)
-                    resolved_opts = parsed_opts
-            except Exception as exc:
-                logger.warning("Ignoring invalid LEAN_SERVER_DEFAULT_OPTIONS: {}", exc)
+        raw_def_opts, resolved_opts = (get_env("LEAN_SERVER_DEFAULT_OPTIONS", "") or "").strip(), {}
+        if raw_def_opts:
+            if raw_def_opts.lower() == "from-lakefile":
+                if proj_path:
+                    resolved_opts = parse_lakefile_lean_options(proj_path)
+                    validate_and_format_lean_options(resolved_opts)
+            else:
+                try:
+                    parsed_opts = json.loads(raw_def_opts)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Invalid LEAN_SERVER_DEFAULT_OPTIONS JSON: {exc}") from exc
+                if not isinstance(parsed_opts, dict):
+                    raise ValueError("LEAN_SERVER_DEFAULT_OPTIONS must be 'from-lakefile' or a JSON object")
+                validate_and_format_lean_options(parsed_opts)
+                resolved_opts = parsed_opts
         self.default_options = resolved_opts
 
-        explicit_closure: set[str] = set(mathlib_closure_override or ())
-        if extra_mods := os.environ.get("LEAN_SERVER_TIER1_CLOSURE_MODULES", "").strip():
-            explicit_closure.update(m.strip() for m in extra_mods.split(",") if m.strip())
+        env_filter = frozenset(m.strip() for m in (get_env("LEAN_SERVER_TIER1_CLOSURE_MODULES", "") or "").split(",") if m.strip())
         spec_env = getattr(launch_spec, "env", None) or {}
-        disk_closure = resolve_mathlib_closure_from_disk(proj_path, lean_path=spec_env.get("LEAN_PATH"), lean_sysroot=spec_env.get("LEAN_SYSROOT")) if (not explicit_closure and proj_path) else frozenset()
-        self._explicit_closure_modules, self._disk_public_closure = frozenset(explicit_closure), disk_closure
-        self.mathlib_closure_modules = frozenset(explicit_closure | disk_closure)
-        self._mathlib_closure_probed_live = bool(mathlib_closure_override)
+        disk_closure = resolve_mathlib_closure_from_disk(proj_path, lean_path=spec_env.get("LEAN_PATH"), lean_sysroot=spec_env.get("LEAN_SYSROOT")) if proj_path else frozenset()
+        self._closure_filter, self._disk_public_closure = env_filter, disk_closure
+        if mathlib_closure_override is not None:
+            base_ov = frozenset(mathlib_closure_override)
+            self.mathlib_closure_modules = frozenset((base_ov & env_filter) | {"Mathlib"}) if env_filter else base_ov
+            self._mathlib_closure_probed_live = True
+        else:
+            self.mathlib_closure_modules = frozenset()
+            self._mathlib_closure_probed_live = False
 
     def try_admit_batch(self, n_snippets: int, total_bytes: int) -> None:
         if self._queued_snippets + n_snippets > self.max_queued_snippets or self._queued_bytes + total_bytes > self.max_queued_bytes:
@@ -284,7 +295,8 @@ class Manager:
 
     def _note_recycle_reason(self, repl: Repl) -> None:
         if repl.retire_requested:
-            self.metrics.rss_recycles_total += 1
+            if repl.retire_reason == "rss":
+                self.metrics.rss_recycles_total += 1
         elif repl.max_repl_uses >= 0 and repl.user_queries >= repl.max_repl_uses:
             self.metrics.max_uses_recycles_total += 1
 
@@ -349,11 +361,14 @@ class Manager:
     def pool_ready(self) -> bool:
         if self._shutting_down:
             return False
+        has_tier1 = (self._live_tier1_count() + len(self._standby_free)) > 0
         if self.tier1_min == 0:
             now_p = monotonic()
             latched = self._consecutive_tier1_spawn_failures >= 2 and (now_p - self._last_spawn_failure_ts) < 60.0
-            return not ((self._live_tier1_count() + len(self._standby_free)) == 0 and (latched or self._scale_up_backoff_until > now_p))
-        return (self._live_tier1_count() + len(self._standby_free)) > 0 or (len(self._tier2a_free) + len(self._tier2a_busy)) > 0
+            return has_tier1 or not (latched or self._scale_up_backoff_until > now_p)
+        if self.init_repls and CANONICAL_MATHLIB_HEADER not in {k.strip() for k in self.init_repls}:
+            return has_tier1 or (len(self._tier2a_free) + len(self._tier2a_busy)) > 0
+        return has_tier1
 
     @property
     def wave2_settled(self) -> bool:
@@ -473,7 +488,7 @@ class Manager:
         return task
 
     def _rank_to_cpu(self, rank: int) -> int | None:
-        return None if (self.launch_spec is None or not self.cpu_pool_order or os.environ.get("LEAN_SERVER_PIN_WORKERS", "1") == "0") else self.cpu_pool_order[rank % len(self.cpu_pool_order)]
+        return None if (self.launch_spec is None or not self.cpu_pool_order or get_env("LEAN_SERVER_PIN_WORKERS", "1") == "0") else self.cpu_pool_order[rank % len(self.cpu_pool_order)]
 
     def _tier2a_init_command(self) -> str:
         cmd_str, _ = validate_and_format_lean_options(self.default_options)
@@ -497,7 +512,7 @@ class Manager:
             self._ensure_standby_replenished()
             return
 
-        if os.environ.get("LEAN_SERVER_PREWARM_WAVE1", "1" if (self.max_repls >= 16 or self.tier1_min < self.tier1_max) else "0") == "1":
+        if get_env("LEAN_SERVER_PREWARM_WAVE1", "1" if (self.max_repls >= 16 or self.tier1_min < self.tier1_max) else "0") == "1":
             self.prewarm_configured = True
             if self.tier1_min >= 1 and self._tier1_free_ranks:
                 self._enqueue_bg_warm_tier1_rank(heapq.heappop(self._tier1_free_ranks), trigger_wave2=(self.tier1_min > 1), startup_phase=True)
@@ -508,7 +523,7 @@ class Manager:
         elif self.standby_target > 0:
             self._ensure_standby_replenished()
 
-        for raw_h in os.environ.get("LEAN_SERVER_WARM_HEADERS", "").split(";"):
+        for raw_h in (get_env("LEAN_SERVER_WARM_HEADERS", "") or "").split(";"):
             if (h := raw_h.strip()) and h != CANONICAL_MATHLIB_HEADER and (len(self._tier2b_idle_lru) + len(self._tier2b_busy) + self._tier2b_warming) < self.tier2b_max:
                 self._tier2b_warming += 1
                 self._spawn_bg(self._warm_and_park_2b(h))
@@ -576,15 +591,16 @@ class Manager:
 
             if header == CANONICAL_MATHLIB_HEADER and tier in ("mathlib", "standby"):
                 try:
-                    if not self._mathlib_closure_probed_live and os.environ.get("LEAN_SERVER_PROBE_CLOSURE", "1") != "0":
+                    if not self._mathlib_closure_probed_live and get_env("LEAN_SERVER_PROBE_CLOSURE", "1") != "0":
                         c_resp = await self._run_warmup_probe(repl, "closure", _MATHLIB_CLOSURE_PROBE, min(15.0, max(2.0, timeout)))
                         for msg in (c_resp.get("messages") or [] if isinstance(c_resp, dict) else ()):
                             if isinstance(msg, dict) and "KIMINA_CLOSURE:" in (data := str(msg.get("data") or "")):
                                 if mods := {m.strip() for m in data.split("KIMINA_CLOSURE:", 1)[1].split("\n", 1)[0].split(",") if m.strip()}:
-                                    filtered = (mods & self._disk_public_closure) if self._disk_public_closure else mods
-                                    self.mathlib_closure_modules, self._mathlib_closure_probed_live = frozenset(filtered | {"Mathlib", "Init"} | self._explicit_closure_modules), True
+                                    verified = (mods & self._disk_public_closure) if self._disk_public_closure else mods
+                                    verified = (verified & self._closure_filter) if self._closure_filter else (verified | {"Mathlib", "Init"})
+                                    self.mathlib_closure_modules, self._mathlib_closure_probed_live = frozenset(verified | {"Mathlib"}), True
                                     break
-                    if repl.supports_ephemeral and os.environ.get("LEAN_SERVER_WARMUP_ENV0", "1") != "0" and os.environ.get("LEAN_SERVER_HYDRATE_MATHLIB", "1") != "0":
+                    if repl.supports_ephemeral and get_env("LEAN_SERVER_WARMUP_ENV0", "1") != "0" and get_env("LEAN_SERVER_HYDRATE_MATHLIB", "1") != "0":
                         h_resp = await self._run_warmup_probe(repl, "hydrate", _ENV0_HYDRATION_PROBE, min(30.0, timeout))
                         if _is_prep_error(h_resp):
                             logger.warning("Warmup env:0 hydration probe reported Lean error on {}: {}", uid[:8], h_resp)
@@ -636,12 +652,48 @@ class Manager:
         self._tier1_bg_inflight += 1
         return self._spawn_bg(self._bg_warm_tier1_rank(rank, trigger_wave2=trigger_wave2, startup_phase=startup_phase, is_elastic_scale_up=is_elastic_scale_up))
 
+    def _dispatch_tier1_waiters_after_spawn_release(self, *, failed: bool = False) -> None:
+        if self._shutting_down:
+            return
+        self._prune_done_tier1_waiters()
+        if not self._tier1_waiter_heap:
+            return
+        planned_t1 = self._planned_tier1_count()
+        if failed and planned_t1 == 0 and self._consecutive_tier1_spawn_failures >= 3:
+            self._scale_up_backoff_until = max(self._scale_up_backoff_until, monotonic() + 5.0)
+            err = NoAvailableReplError("Tier-1 Mathlib REPL failed to start after 3 consecutive attempts")
+            while self._tier1_waiter_heap:
+                _, _, was_fast, w_fut = heapq.heappop(self._tier1_waiter_heap)
+                if was_fast:
+                    self._tier1_fast_waiters_count = max(0, self._tier1_fast_waiters_count - 1)
+                if not w_fut.done():
+                    w_fut.set_exception(err)
+            return
+        need_spawn = planned_t1 == 0 or (not failed and planned_t1 < self.tier1_min and len(self._tier1_waiter_heap) > self._tier1_bg_inflight + self._tier1_fg_inflight)
+        if not need_spawn or not self._tier1_free_ranks:
+            return
+        if failed:
+            delay_s = min(1.0, 0.15 * max(1, self._consecutive_tier1_spawn_failures))
+
+            async def _retry() -> None:
+                await asyncio.sleep(delay_s)
+                if not self._shutting_down:
+                    self._prune_done_tier1_waiters()
+                    if self._tier1_waiter_heap and self._planned_tier1_count() == 0 and self._tier1_free_ranks:
+                        self._fill_tier1_rank(heapq.heappop(self._tier1_free_ranks))
+
+            self._spawn_bg(_retry())
+        else:
+            self._fill_tier1_rank(heapq.heappop(self._tier1_free_ranks))
+
     async def _bg_warm_tier1_rank(self, rank: int, *, trigger_wave2: bool = False, startup_phase: bool = False, is_elastic_scale_up: bool = False) -> None:
+        cancelled_exc = False
         try:
             repl, fail = await self._create_and_prep_worker(header=CANONICAL_MATHLIB_HEADER, init_code=CANONICAL_MATHLIB_HEADER, tier="mathlib", timeout=120.0, core_rank=rank, cpu_core=self._rank_to_cpu(rank), startup_phase=startup_phase)
         except Exception:
             repl, fail = None, None
         except BaseException:
+            cancelled_exc = True
             heapq.heappush(self._tier1_free_ranks, rank)
             raise
         finally:
@@ -651,6 +703,8 @@ class Manager:
                     gc.set_threshold(50_000, 20, 100)
                 except Exception:
                     pass
+            if cancelled_exc:
+                self._dispatch_tier1_waiters_after_spawn_release(failed=False)
 
         if self._shutting_down:
             if repl is not None:
@@ -664,41 +718,21 @@ class Manager:
                 self.metrics.scale_up_failures_total += 1
                 self._scale_up_backoff_s = min(30.0, self._scale_up_backoff_s * 2.0) if self._scale_up_backoff_s > 0 else 5.0
                 self._scale_up_backoff_until = monotonic() + self._scale_up_backoff_s
-            self._prune_done_tier1_waiters()
-            if self._tier1_waiter_heap and self._planned_tier1_count() == 0:
-                if self._consecutive_tier1_spawn_failures >= 3:
-                    self._scale_up_backoff_until = max(self._scale_up_backoff_until, monotonic() + 5.0)
-                    err = NoAvailableReplError("Tier-1 Mathlib REPL failed to start after 3 consecutive attempts")
-                    while self._tier1_waiter_heap:
-                        _, _, was_fast, w_fut = heapq.heappop(self._tier1_waiter_heap)
-                        if was_fast:
-                            self._tier1_fast_waiters_count = max(0, self._tier1_fast_waiters_count - 1)
-                        if not w_fut.done():
-                            w_fut.set_exception(err)
-                else:
-                    delay_s = min(1.0, 0.15 * self._consecutive_tier1_spawn_failures)
-
-                    async def _retry() -> None:
-                        await asyncio.sleep(delay_s)
-                        if not self._shutting_down:
-                            self._prune_done_tier1_waiters()
-                            if self._tier1_waiter_heap and self._planned_tier1_count() == 0 and self._tier1_free_ranks:
-                                self._fill_tier1_rank(heapq.heappop(self._tier1_free_ranks))
-
-                    self._spawn_bg(_retry())
+            self._dispatch_tier1_waiters_after_spawn_release(failed=True)
             return
 
         self._consecutive_tier1_spawn_failures = 0
         if is_elastic_scale_up:
             self._scale_up_backoff_s = self._scale_up_backoff_until = 0.0
+        self._hand_off_or_park_tier1(repl)
         if trigger_wave2 and not self._wave2_started and not self._shutting_down:
             self._wave2_started = True
             for _ in range(max(0, min(_env_int("LEAN_SERVER_PREWARM_TARGET", self.tier1_min), self.tier1_max) - self._planned_tier1_count())):
                 if not self._tier1_free_ranks:
                     break
                 self._enqueue_bg_warm_tier1_rank(heapq.heappop(self._tier1_free_ranks), startup_phase=True)
+        if startup_phase and not self._shutting_down:
             self._ensure_standby_replenished()
-        self._hand_off_or_park_tier1(repl)
 
     def _retire_dead_free_worker(self, repl: Repl) -> None:
         if repl.core_rank is not None:
@@ -809,15 +843,25 @@ class Manager:
                 if (sb := self._pop_live_standby()) is not None:
                     return self._promote_standby(sb, rank, as_busy=True, is_heavy=is_heavy), None
                 self._tier1_fg_inflight += 1
+                spawn_released, spawn_failed = False, False
                 try:
                     repl, fail = await self._create_and_prep_worker(header=CANONICAL_MATHLIB_HEADER, init_code=CANONICAL_MATHLIB_HEADER, tier="mathlib", timeout=max(0.05, deadline - monotonic()), debug=debug, core_rank=rank, cpu_core=self._rank_to_cpu(rank))
+                    if repl is None or fail is not None:
+                        self._note_t1_spawn_fail(rank)
+                        spawn_released = spawn_failed = True
                 except BaseException as exc:
-                    self._note_t1_spawn_fail(rank) if (isinstance(exc, Exception) and not isinstance(exc, NoAvailableReplError)) else heapq.heappush(self._tier1_free_ranks, rank)
+                    spawn_released = True
+                    if isinstance(exc, Exception) and not isinstance(exc, NoAvailableReplError):
+                        self._note_t1_spawn_fail(rank)
+                        spawn_failed = True
+                    else:
+                        heapq.heappush(self._tier1_free_ranks, rank)
                     raise
                 finally:
                     self._tier1_fg_inflight = max(0, self._tier1_fg_inflight - 1)
+                    if spawn_released:
+                        self._dispatch_tier1_waiters_after_spawn_release(failed=spawn_failed)
                 if repl is None or fail is not None:
-                    self._note_t1_spawn_fail(rank)
                     return None, fail
                 self._consecutive_tier1_spawn_failures = 0
                 self._ensure_standby_replenished()
@@ -1022,7 +1066,7 @@ class Manager:
         stdout_reader = getattr(repl, "_stdout", None)
         has_unread = bool(stdout_reader is not None and len(getattr(stdout_reader, "_buffer", b"")) > 0)
         if has_unread:
-            repl.retire_requested = True
+            repl.request_retire("protocol")
             self.metrics.protocol_violations_total += 1
         if self._shutting_down or not repl.is_running or repl.exhausted or has_unread:
             self._note_recycle_reason(repl)

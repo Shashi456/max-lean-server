@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::cache::SEMANTICS_VERSION;
-use crate::lexer::{parse_lakefile_lean_options, OptionValue};
+use crate::lexer::{parse_lakefile_lean_options, validate_and_format_lean_options, OptionValue};
 
 const DEFAULT_HUGETEXT_DIR: &str = "/opt/leanhuge";
 
@@ -192,6 +192,82 @@ fn non_empty_or(s: String, fallback: &str) -> String {
     if s.is_empty() { fallback.to_string() } else { s }
 }
 
+fn parse_dotenv_value(raw: &str) -> String {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut out = String::with_capacity(rest.len());
+        let mut esc = false;
+        for ch in rest.chars() {
+            if esc {
+                out.push(ch);
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                break;
+            } else {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    if let Some(rest) = s.strip_prefix('\'') {
+        return rest.split('\'').next().unwrap_or("").to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            end = i;
+            break;
+        }
+    }
+    s[..end].trim().to_string()
+}
+
+fn parse_dotenv_str(txt: &str) -> (HashMap<String, String>, HashMap<String, String>) {
+    let (mut dotenv, mut extra) = (HashMap::new(), HashMap::new());
+    for raw_line in txt.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("export") {
+            if rest.starts_with(char::is_whitespace) {
+                line = rest.trim_start();
+            }
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let raw_key = k.trim().to_string();
+        if raw_key.is_empty() {
+            continue;
+        }
+        let val = parse_dotenv_value(v);
+        let upper = raw_key.to_ascii_uppercase();
+        dotenv.insert(upper.clone(), val.clone());
+        if upper.starts_with("MIMALLOC_")
+            || matches!(
+                upper.as_str(),
+                "LEAN_WORKER_LD_PRELOAD" | "KIMINA_MIMALLOC_PRELOAD" | "LEAN_NUM_THREADS" | "LEAN_IMPORT_WORKERS"
+            )
+        {
+            extra.insert(raw_key, val);
+        }
+    }
+    (dotenv, extra)
+}
+
+fn parse_header_alias_mode(raw: &str) -> (String, bool) {
+    let mode = raw.trim().to_ascii_lowercase();
+    if matches!(mode.as_str(), "" | "0" | "off" | "false" | "no" | "none" | "exact") {
+        ("exact".to_string(), false)
+    } else if matches!(mode.as_str(), "1" | "true" | "yes" | "on" | "mathlib-first-closure") {
+        ("mathlib-first-closure".to_string(), true)
+    } else {
+        (mode, true)
+    }
+}
+
 struct EnvSrc {
     dotenv: HashMap<String, String>,
     extra: HashMap<String, String>,
@@ -199,24 +275,9 @@ struct EnvSrc {
 
 impl EnvSrc {
     fn load() -> Self {
-        let (mut dotenv, mut extra) = (HashMap::new(), HashMap::new());
-        if let Ok(txt) = fs::read_to_string(".env") {
-            for line in txt.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
-                if let Some((k, v)) = line.split_once('=') {
-                    let (raw_key, val) = (k.trim().to_string(), v.trim().trim_matches('"').trim_matches('\'').to_string());
-                    let upper = raw_key.to_ascii_uppercase();
-                    dotenv.entry(upper.clone()).or_insert_with(|| val.clone());
-                    if upper.starts_with("MIMALLOC_")
-                        || matches!(
-                            upper.as_str(),
-                            "LEAN_WORKER_LD_PRELOAD" | "KIMINA_MIMALLOC_PRELOAD" | "LEAN_NUM_THREADS" | "LEAN_IMPORT_WORKERS"
-                        )
-                    {
-                        extra.entry(raw_key).or_insert(val);
-                    }
-                }
-            }
-        }
+        let (dotenv, extra) = fs::read_to_string(".env")
+            .map(|txt| parse_dotenv_str(&txt))
+            .unwrap_or_default();
         Self { dotenv, extra }
     }
 
@@ -231,8 +292,11 @@ impl EnvSrc {
     fn bool(&self, s: &str, d: bool) -> bool {
         self.get(s).map_or(d, |v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
     }
+    fn opt_usize(&self, suffixes: &[&str]) -> Option<usize> {
+        self.any(suffixes).and_then(|v| v.trim().parse().ok())
+    }
     fn usize(&self, suffixes: &[&str], d: usize) -> usize {
-        self.any(suffixes).and_then(|v| v.trim().parse().ok()).unwrap_or(d)
+        self.opt_usize(suffixes).unwrap_or(d)
     }
     fn i64(&self, s: &str, d: i64) -> i64 {
         self.get(s).and_then(|v| v.trim().parse().ok()).unwrap_or(d)
@@ -262,13 +326,16 @@ pub struct Settings {
     pub allow_smt: bool,
     pub cpu_list: String,
     pub orchestrator_cpus: String,
-    pub tier1_min: usize,
-    pub tier1_max: usize,
+    pub tier1_min: Option<usize>,
+    pub tier1_max: Option<usize>,
     pub standby_count: i64,
     pub idle_ttl_s: f64,
     pub anon_rss_max_mb: usize,
     pub max_queued_snippets: usize,
     pub max_queued_bytes: usize,
+    pub cache_enabled: bool,
+    pub singleflight_enabled: bool,
+    pub hard_max_timeout_s: f64,
     pub cache_max_entries: usize,
     pub cache_max_bytes: usize,
     pub native_tactics: bool,
@@ -312,8 +379,11 @@ impl Settings {
         } else {
             abs_path(ht_repl_raw.trim()).to_string_lossy().into_owned()
         };
-        let header_alias_mode = env.str("HEADER_ALIAS", "mathlib-first-closure").trim().to_ascii_lowercase();
-        let header_alias_enabled = !matches!(header_alias_mode.as_str(), "0" | "off" | "false" | "exact");
+        let (header_alias_mode, header_alias_enabled) =
+            parse_header_alias_mode(&env.str("HEADER_ALIAS", "mathlib-first-closure"));
+        let cache_enabled = env.bool("CACHE_ENABLED", true);
+        let singleflight_enabled = env.bool("SINGLEFLIGHT", env.bool("SINGLEFLIGHT_ENABLED", true));
+        let hard_max_timeout_s = env.f64("HARD_MAX_TIMEOUT", 300.0).clamp(1.0, 86_400.0);
         let sandbox_mode = env
             .get("SANDBOX_MODE")
             .filter(|v| !v.trim().is_empty())
@@ -339,13 +409,16 @@ impl Settings {
             allow_smt: env.bool("ALLOW_SMT", !is_repro),
             cpu_list: env.str("CPU_LIST", ""),
             orchestrator_cpus: env.str("ORCHESTRATOR_CPUS", ""),
-            tier1_min: env.usize(&["TIER1_MIN", "MIN_REPLS"], 0),
-            tier1_max: env.usize(&["TIER1_MAX"], 0),
+            tier1_min: env.opt_usize(&["MIN_REPLS", "TIER1_MIN"]),
+            tier1_max: env.opt_usize(&["TIER1_MAX"]),
             standby_count: env.i64("STANDBY_COUNT", -1),
             idle_ttl_s: env.f64("IDLE_TTL_S", 600.0),
             anon_rss_max_mb: env.usize(&["ANON_RSS_MAX_MB"], 2400),
             max_queued_snippets: env.usize(&["MAX_QUEUED_SNIPPETS", "MAX_QUEUE_DEPTH"], 4096),
             max_queued_bytes: env.usize(&["MAX_QUEUED_BYTES", "MAX_QUEUE_BYTES"], 64 * 1024 * 1024),
+            cache_enabled,
+            singleflight_enabled,
+            hard_max_timeout_s,
             cache_max_entries: env.usize(&["CACHE_MAX_ENTRIES"], 65536),
             cache_max_bytes,
             native_tactics: env.bool("NATIVE_TACTICS", true),
@@ -370,21 +443,27 @@ impl Settings {
         }
     }
 
-    pub fn resolve_default_options(&self) -> BTreeMap<String, OptionValue> {
+    pub fn resolve_default_options(&self) -> Result<BTreeMap<String, OptionValue>, String> {
         let raw = self.default_options_raw.trim();
-        if raw.is_empty() { return BTreeMap::new(); }
-        if raw.eq_ignore_ascii_case("from-lakefile") {
-            return parse_lakefile_lean_options(&self.project_dir);
+        if raw.is_empty() {
+            return Ok(BTreeMap::new());
         }
-        serde_json::from_str::<serde_json::Value>(raw)
-            .ok()
-            .and_then(|v| match v {
-                serde_json::Value::Object(m) => Some(
-                    m.into_iter().filter_map(|(k, val)| OptionValue::from_json(&val).ok().map(|ov| (k, ov))).collect(),
-                ),
-                _ => None,
-            })
-            .unwrap_or_default()
+        let opts = if raw.eq_ignore_ascii_case("from-lakefile") {
+            parse_lakefile_lean_options(&self.project_dir)
+        } else {
+            let val: serde_json::Value = serde_json::from_str(raw)
+                .map_err(|e| format!("Invalid LEAN_SERVER_DEFAULT_OPTIONS JSON: {e}"))?;
+            let serde_json::Value::Object(map) = val else {
+                return Err("LEAN_SERVER_DEFAULT_OPTIONS must be 'from-lakefile' or a JSON object".to_string());
+            };
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                out.insert(k, OptionValue::from_json(&v)?);
+            }
+            out
+        };
+        validate_and_format_lean_options(&opts)?;
+        Ok(opts)
     }
 }
 
@@ -657,6 +736,17 @@ fn is_executable_file(p: &Path) -> bool {
     { true }
 }
 
+fn write_hugetext_sidecar(sidecar: &Path, src_b2b: &str, bin_b2b: &str) {
+    let tmp = PathBuf::from(format!("{}.{}.tmp", sidecar.display(), std::process::id()));
+    if fs::write(&tmp, format!("{src_b2b} {bin_b2b}\n")).is_ok() {
+        if fs::rename(&tmp, sidecar).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
 fn resolve_hugetext_path(source: &Path, hugetext_dir: &str, explicit_override: &str, require_exec: bool) -> (PathBuf, bool) {
     let ok_file = |p: &Path| p.is_file() && (!require_exec || is_executable_file(p));
     let ov = explicit_override.trim();
@@ -674,12 +764,23 @@ fn resolve_hugetext_path(source: &Path, hugetext_dir: &str, explicit_override: &
         return (source.to_path_buf(), false);
     };
     let dst = dir.join(fname);
+    let sidecar = PathBuf::from(format!("{}.src_b2b", dst.display()));
+    let sb_opt = file_blake2b_hex(source, 16);
     if ok_file(&dst) {
-        if let Some(sb) = file_blake2b_hex(source, 16) {
-            let sidecar_ok = fs::read_to_string(format!("{}.src_b2b", dst.display())).ok().map_or(false, |t| t.trim() == sb);
+        if let Some(ref sb) = sb_opt {
+            let db_opt = file_blake2b_hex(&dst, 16);
+            let sidecar_ok = fs::read_to_string(&sidecar).ok().map_or(false, |t| {
+                let mut toks = t.split_whitespace();
+                match (toks.next(), toks.next(), toks.next()) {
+                    (Some(s_tok), Some(b_tok), None) => {
+                        s_tok == sb.as_str() && db_opt.as_deref() == Some(b_tok)
+                    }
+                    _ => false,
+                }
+            });
             if sidecar_ok
                 || (fs::metadata(&dst).ok().map_or(false, |m| m.len() == src_meta.len())
-                    && file_blake2b_hex(&dst, 16).as_deref() == Some(sb.as_str()))
+                    && db_opt.as_deref() == Some(sb.as_str()))
             {
                 return (dst, true);
             }
@@ -692,7 +793,13 @@ fn resolve_hugetext_path(source: &Path, hugetext_dir: &str, explicit_override: &
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(if require_exec { 0o755 } else { 0o644 }));
         }
-        if fs::rename(&tmp, &dst).is_ok() { return (dst, true); }
+        let _ = fs::remove_file(&sidecar);
+        if fs::rename(&tmp, &dst).is_ok() {
+            if let Some(ref sb) = sb_opt {
+                write_hugetext_sidecar(&sidecar, sb, sb);
+            }
+            return (dst, true);
+        }
         let _ = fs::remove_file(&tmp);
     }
     (source.to_path_buf(), false)
@@ -832,8 +939,8 @@ fn probe_repl_capabilities(
         lpt_batch_scheduling: true,
         group_cancel: true,
         per_request_options: true,
-        cache_enabled: true,
-        singleflight_enabled: true,
+        cache_enabled: settings.cache_enabled,
+        singleflight_enabled: settings.singleflight_enabled,
         elastic_pool: true,
         import_policy: vec!["exact", "promote_mathlib"],
         infotree: vec!["full", "tactics", "original", "substantive", "failure_goals"],
@@ -1000,6 +1107,7 @@ impl ReplLaunchSpec {
         let bwrap_prefix = build_bwrap_prefix(settings, &settings.project_dir, &exec_repl, &final_dynlibs, &env);
         let use_taskset = cfg!(target_os = "linux") && cmd_ok("taskset", "--version");
         let use_prefix_cache = settings.prefix_cache && caps.prefix_cache && !repro;
+        caps.prefix_cache = use_prefix_cache;
         if repro || !use_prefix_cache {
             env.insert("LEAN_REPL_PREFIX_CACHE_DOCS".to_string(), "0".to_string());
         }
@@ -1097,7 +1205,8 @@ fn options_to_json(opts: &BTreeMap<String, OptionValue>) -> serde_json::Value {
 pub fn resolve_static_health_pins(
     settings: &Settings,
     launch_spec: &ReplLaunchSpec,
-) -> (HealthPins, BTreeMap<String, OptionValue>, String) {
+    default_options: &BTreeMap<String, OptionValue>,
+) -> (HealthPins, String) {
     let raw_tc = fs::read_to_string(settings.project_dir.join("lean-toolchain"))
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
@@ -1129,8 +1238,7 @@ pub fn resolve_static_health_pins(
     let effective_cache_ws_fp = if native_tactics_sha.is_empty() { base_ws_fp.clone() } else { format!("{base_ws_fp}|nt={native_tactics_sha}") };
 
     let lake_opts_json = options_to_json(&parse_lakefile_lean_options(&settings.project_dir));
-    let default_options = settings.resolve_default_options();
-    let default_opts_json = options_to_json(&default_options);
+    let default_opts_json = options_to_json(default_options);
 
     let caps = &launch_spec.caps;
     let cap_tags: Vec<&str> = [
@@ -1180,7 +1288,7 @@ pub fn resolve_static_health_pins(
         workspace_fingerprint: base_ws_fp, profile: norm_profile, protocol: launch_spec.protocol.to_string(),
         lake_lean_options: lake_opts_json, pins_obj: serde_json::Value::Object(pins_full),
     };
-    (pins, default_options, effective_cache_ws_fp)
+    (pins, effective_cache_ws_fp)
 }
 
 pub fn random_hex(n_bytes: usize) -> String {
@@ -1217,5 +1325,83 @@ mod tests {
         ]);
         assert_eq!(format_python_sorted_json(&serde_json::Value::Object(m)), "{\"a\": \"x\", \"b\": null}");
         assert_eq!(parse_cpu_list("0-2,5,4-5"), vec![0, 1, 2, 4, 5]);
+    }
+
+    #[test]
+    fn test_dotenv_inline_comments_and_last_wins() {
+        let txt = "\
+# comment
+LEAN_SERVER_PROFILE=throughput
+export LEAN_SERVER_PROFILE=repro          # physical cores only
+LEAN_SERVER_CACHE_ENABLED=0 # disable cache
+LEAN_SERVER_SINGLEFLIGHT=0
+LEAN_SERVER_API_KEY=\"secret#123\" # keep hash inside quotes
+";
+        let (dotenv, _) = parse_dotenv_str(txt);
+        assert_eq!(dotenv.get("LEAN_SERVER_PROFILE").map(String::as_str), Some("repro"));
+        assert_eq!(dotenv.get("LEAN_SERVER_CACHE_ENABLED").map(String::as_str), Some("0"));
+        assert_eq!(dotenv.get("LEAN_SERVER_SINGLEFLIGHT").map(String::as_str), Some("0"));
+        assert_eq!(dotenv.get("LEAN_SERVER_API_KEY").map(String::as_str), Some("secret#123"));
+    }
+
+    #[test]
+    fn test_header_alias_modes() {
+        for off in ["exact", "off", "no", "false", "0", "none", ""] {
+            assert_eq!(parse_header_alias_mode(off), ("exact".to_string(), false));
+        }
+        assert_eq!(parse_header_alias_mode("mathlib-first-closure"), ("mathlib-first-closure".to_string(), true));
+    }
+
+    #[test]
+    fn test_hugetext_sidecar_rollback_safety() {
+        let dir = std::env::temp_dir().join(format!("max_lean_ht_test_{}_{}", std::process::id(), random_hex(4)));
+        let stage = dir.join("stage");
+        fs::create_dir_all(&stage).unwrap();
+        let src = dir.join("repl");
+        let staged = stage.join("repl");
+        let sidecar = stage.join("repl.src_b2b");
+
+        fs::write(&src, b"A").unwrap();
+        fs::write(&staged, b"A-opt").unwrap();
+        let h_a = file_blake2b_hex(&src, 16).unwrap();
+        let h_a_opt = file_blake2b_hex(&staged, 16).unwrap();
+        fs::write(&sidecar, format!("{h_a} {h_a_opt}\n")).unwrap();
+
+        let (p1, ok1) = resolve_hugetext_path(&src, stage.to_str().unwrap(), "", false);
+        assert!(ok1 && fs::read(&p1).unwrap() == b"A-opt");
+
+        fs::write(&src, b"B").unwrap();
+        let (p2, ok2) = resolve_hugetext_path(&src, stage.to_str().unwrap(), "", false);
+        assert!(ok2 && fs::read(&p2).unwrap() == b"B");
+
+        // Rollback A -> B -> A must NEVER execute B.
+        fs::write(&src, b"A").unwrap();
+        let (p3, ok3) = resolve_hugetext_path(&src, stage.to_str().unwrap(), "", false);
+        assert!(ok3 && fs::read(&p3).unwrap() == b"A");
+
+        // Even a stale 2-token sidecar pointing to A-opt while staged holds B must be rejected.
+        fs::write(&staged, b"B").unwrap();
+        fs::write(&sidecar, format!("{h_a} {h_a_opt}\n")).unwrap();
+        let (p4, ok4) = resolve_hugetext_path(&src, stage.to_str().unwrap(), "", false);
+        assert!(ok4 && fs::read(&p4).unwrap() == b"A");
+
+        // Legacy 1-token sidecar must also be rejected when staged bytes differ.
+        fs::write(&staged, b"B").unwrap();
+        fs::write(&sidecar, format!("{h_a}\n")).unwrap();
+        let (p5, ok5) = resolve_hugetext_path(&src, stage.to_str().unwrap(), "", false);
+        assert!(ok5 && fs::read(&p5).unwrap() == b"A");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_invalid_default_options_rejected() {
+        let mut s = Settings::load();
+        s.default_options_raw = r#"{"bad-name": 1}"#.to_string();
+        assert!(s.resolve_default_options().is_err());
+        s.default_options_raw = r#"{"warn.sorry": false}"#.to_string();
+        assert!(s.resolve_default_options().is_err());
+        s.default_options_raw = r#"{"autoImplicit": false}"#.to_string();
+        assert_eq!(s.resolve_default_options().unwrap().get("autoImplicit"), Some(&OptionValue::Bool(false)));
     }
 }

@@ -51,7 +51,7 @@ def bootstrap_paths_and_shims() -> None:
     _ensure("tabulate", {"tabulate": lambda *a, **kw: ""})
     _ensure("tenacity", {
         "RetryError": Exception, "retry": lambda *a, **kw: (lambda fn: fn),
-        "before_sleep_log": noop, "retry_if_exception_type": noop,
+        "before_sleep_log": noop, "retry_if_exception": noop, "retry_if_exception_type": noop,
         "stop_after_attempt": noop, "wait_exponential": noop,
     })
     _tqdm_fn = lambda x, *a, **kw: x

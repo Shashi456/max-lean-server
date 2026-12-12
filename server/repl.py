@@ -18,8 +18,9 @@ from uuid import UUID, uuid4
 from kimina_client import CommandResponse, Diagnostics, Error, Infotree
 from loguru import logger
 
+from .cache_singleflight import has_command_side_effects
 from .lean_env import ALLOWED_BASE_ENV_KEYS, build_bwrap_prefix, close_fd, is_repro_profile, set_process_tree_affinity
-from .settings import LeanError, ReplError, StaleWorkerFrameError, dumps_bytes, dumps_newline_frame, loads_bytes, settings
+from .settings import LeanError, ReplError, StaleWorkerFrameError, dumps_bytes, dumps_newline_frame, get_env, loads_bytes, settings
 
 DEFAULT_STREAM_LIMIT = 16 * 1024 * 1024
 DEFAULT_ANON_RSS_MAX_MB = 2048
@@ -28,7 +29,6 @@ _F_SETPIPE_SZ = 1031
 _CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 _PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
 _TASKSET_BIN = shutil.which("taskset") if os.name == "posix" and hasattr(os, "sched_setaffinity") else None
-_SOFT_CANCEL_UNSAFE_RE = re.compile(r"(?:#eval\b|\brun_elab\b|\brun_cmd\b|\bIO\.Process\b|\bIO\.FS\b|\bunsafe\b|\bextern\b|\binitialize\b|\bbuiltin_initialize\b)")
 _utf8_truncate = lambda text, max_b: (text, False) if len(enc := text.encode("utf-8")) <= max_b else (("" if max_b <= 3 else enc[: max_b - 3].decode("utf-8", errors="ignore") + "..."), True)
 
 
@@ -44,7 +44,7 @@ def _sample_proc_ticks_and_rss(pid: int) -> tuple[int, int]:
 
 
 def project_failure_goals_from_infotree(resp: dict[str, Any], max_bytes: int | None = None) -> list[dict[str, Any]]:
-    budget = int(os.environ.get("LEAN_SERVER_FAILURE_GOALS_MAX_BYTES", str(DEFAULT_FAILURE_GOALS_MAX_BYTES))) if max_bytes is None else max_bytes
+    budget = int(get_env("LEAN_SERVER_FAILURE_GOALS_MAX_BYTES", str(DEFAULT_FAILURE_GOALS_MAX_BYTES)) or str(DEFAULT_FAILURE_GOALS_MAX_BYTES)) if max_bytes is None else max_bytes
     err_pts: list[tuple[int, int]] = []
     for msg in resp.get("messages") or []:
         if isinstance(msg, dict) and msg.get("severity") == "error" and isinstance(pos := msg.get("pos"), dict):
@@ -81,11 +81,11 @@ def project_failure_goals_from_infotree(resp: dict[str, Any], max_bytes: int | N
         if used_bytes + entry_sz > budget:
             if err_idx > 0 and selected:
                 break
-            rem = max(256, budget - used_bytes)
-            pp_txt, pp_trunc = _utf8_truncate(best_node["pp"], max(64, rem // 4))
+            rem = max(0, budget - used_bytes)
+            pp_txt, pp_trunc = _utf8_truncate(best_node["pp"], min(rem // 4, max(0, rem - 160)))
             kept = best_node["goalsBefore"][:8]
             list_trunc = len(best_node["goalsBefore"]) > len(kept)
-            per_goal = max(32, (rem - len(pp_txt.encode("utf-8")) - 220) // max(1, len(kept)))
+            per_goal = max(4, (rem - len(pp_txt.encode("utf-8")) - 180) // max(1, len(kept)))
             while True:
                 capped = [_utf8_truncate(g, per_goal) for g in kept]
                 full_entry["node"]["stx"]["pp"], full_entry["node"]["goalsBefore"] = pp_txt, [c[0] for c in capped]
@@ -93,14 +93,19 @@ def project_failure_goals_from_infotree(resp: dict[str, Any], max_bytes: int | N
                     full_entry["node"]["truncated"] = True
                 if used_bytes + (entry_sz := len(dumps_bytes(full_entry)) + 1) <= budget:
                     break
-                if per_goal <= 16:
-                    if len(kept) <= 1:
-                        break
+                if per_goal > 4:
+                    per_goal = max(4, int(per_goal * 0.65))
+                elif len(kept) > 1:
                     kept, list_trunc = kept[: max(1, len(kept) // 2)], True
+                elif pp_txt:
+                    pp_txt, pp_trunc = "", True
+                elif kept:
+                    kept, list_trunc = [], True
                 else:
-                    per_goal = max(16, int(per_goal * 0.7))
-        selected.append(full_entry)
-        used_bytes += entry_sz
+                    break
+        if len(dumps_bytes([*selected, full_entry])) <= budget:
+            selected.append(full_entry)
+            used_bytes += entry_sz
     return selected
 
 
@@ -114,20 +119,26 @@ class Repl:
         self.pid = self._cancel_w_fd = self._inflight_rid = None
         self._stdin = self._stdout = self._stderr = self._inflight_read_task = self._stderr_task = None
         self._closed = self.retire_requested = self.protocol_violation = self.base_initialized = self._inflight_ephemeral_user = self._inflight_soft_safe = False
+        self.retire_reason: str | None = None
         self._stderr_chunks: deque[bytes] = deque(maxlen=32)
 
         self.protocol = str(getattr(launch_spec, "protocol", "pretty_double_newline")) if launch_spec else "pretty_double_newline"
         caps = getattr(launch_spec, "capabilities", None) if launch_spec else None
         self.supports_ephemeral, self.supports_leak_env = bool(getattr(caps, "ephemeral", False)), bool(getattr(caps, "leak_env", False))
         self.supports_rid_echo, self.supports_failure_goals = bool(getattr(caps, "rid_echo", False) or getattr(caps, "rid", False)), bool(getattr(caps, "failure_goals", False))
-        self.supports_cancel_fd = bool(getattr(caps, "cancel_fd", False) and os.environ.get("LEAN_SERVER_COOP_CANCEL", "1") != "0")
+        self.supports_cancel_fd = bool(getattr(caps, "cancel_fd", False) and get_env("LEAN_SERVER_COOP_CANCEL", "1") != "0")
         self._rid_salt, self._rid_seq, self._recent_rids = os.urandom(6).hex(), 0, deque(maxlen=8)
         self.stream_limit = int(getattr(launch_spec, "stream_limit", DEFAULT_STREAM_LIMIT)) if launch_spec else DEFAULT_STREAM_LIMIT
         topo = getattr(launch_spec, "topology", None) if launch_spec else None
         self._is_repro_profile = is_repro_profile()
         raw_pool = tuple(getattr(topo, "physical_worker_cpus", ()) or getattr(topo, "cpu_pool_order", ()) or ()) if self._is_repro_profile else tuple(getattr(topo, "cpu_pool_order", ()) or ())
-        self.worker_cpus = raw_pool or (tuple(range(os.cpu_count() or 1)) if os.environ.get("LEAN_SERVER_PIN_WORKERS", "1") == "0" else ())
+        self.worker_cpus = raw_pool or (tuple(range(os.cpu_count() or 1)) if get_env("LEAN_SERVER_PIN_WORKERS", "1") == "0" else ())
         self._worker_cpus_csv = ",".join(str(c) for c in self.worker_cpus)
+
+    def request_retire(self, reason: str) -> None:
+        self.retire_requested = True
+        if self.retire_reason is None:
+            self.retire_reason = reason
 
     def rebind_cpu(self, core_rank: int | None, cpu_core: int | None) -> None:
         self.core_rank, self.cpu_core = core_rank, cpu_core
@@ -155,7 +166,7 @@ class Repl:
                 if len(parts := Path(f"/proc/{self.pid}/statm").read_bytes().split()) > 2 and (anon_kb := (max(0, int(parts[1]) - int(parts[2])) * _PAGE_SIZE) // 1024) > 0:
                     self.last_anon_rss_kb = anon_kb
                     if self.anon_rss_max_kb > 0 and anon_kb > self.anon_rss_max_kb:
-                        self.retire_requested = True
+                        self.request_retire("rss")
             except (OSError, ValueError):
                 pass
 
@@ -221,20 +232,20 @@ class Repl:
             sa = list(self.launch_spec.args)
             raw_args = [a for i, a in enumerate(sa) if not (a == "--load-dynlib" or a.startswith("--load-dynlib=") or (i > 0 and sa[i - 1] == "--load-dynlib"))] if self._is_repro_profile else sa
             cmd = [self.launch_spec.repl_bin, *raw_args]
-            if self.tier in ("mathlib", "standby") and self.supports_leak_env and "--leak-env" not in cmd and os.environ.get("LEAN_SERVER_LEAK_ENV", "1") != "0":
+            if self.tier in ("mathlib", "standby") and self.supports_leak_env and "--leak-env" not in cmd and get_env("LEAN_SERVER_LEAK_ENV", "1") != "0":
                 cmd.append("--leak-env")
             cwd, child_env = self.launch_spec.project_dir, dict(self.launch_spec.env)
             if self._is_repro_profile:
                 child_env.pop("LEAN_SERVER_PRECOMPILED_SO", None)
-            if os.environ.get("LEAN_SERVER_USE_BWRAP", "0") == "1" or os.environ.get("LEAN_SERVER_SANDBOX_MODE", "").strip().lower() == "bwrap":
+            if get_env("LEAN_SERVER_USE_BWRAP", "0") == "1" or (get_env("LEAN_SERVER_SANDBOX_MODE", "") or "").strip().lower() == "bwrap":
                 dynlib_ro = [*(raw_args[i + 1] for i, a in enumerate(raw_args[:-1]) if a == "--load-dynlib"), *(a.split("=", 1)[1] for a in raw_args if a.startswith("--load-dynlib=") and a.split("=", 1)[1])]
-                extra_ro = (*dynlib_ro, *(p for p in os.environ.get("LEAN_SERVER_SANDBOX_EXTRA_RO", "").split(":") if p))
+                extra_ro = (*dynlib_ro, *(p for p in (get_env("LEAN_SERVER_SANDBOX_EXTRA_RO", "") or "").split(":") if p))
                 if bwrap := build_bwrap_prefix(project_dir=self.launch_spec.project_dir, repl_bin=self.launch_spec.repl_bin, lean_sysroot=getattr(self.launch_spec, "lean_sysroot", ""), lean_path=child_env.get("LEAN_PATH", ""), ld_library_path=child_env.get("LD_LIBRARY_PATH", ""), extra_ro_paths=extra_ro, unshare_pid=False):
                     cmd = [*bwrap, *cmd]
         else:
             child_env = {k: v for k, v in os.environ.items() if k in ALLOWED_BASE_ENV_KEYS or k.startswith("MIMALLOC_")}
             child_env.setdefault("LEAN_NUM_THREADS", "1")
-            direct = os.environ.get("LEAN_SERVER_DIRECT_REPL") == "1" or not ((settings.project_dir / "lakefile.lean").exists() or (settings.project_dir / "lakefile.toml").exists())
+            direct = get_env("LEAN_SERVER_DIRECT_REPL") == "1" or not ((settings.project_dir / "lakefile.lean").exists() or (settings.project_dir / "lakefile.toml").exists())
             cmd = [str(settings.repl_path)] if direct else ["lake", "env", str(settings.repl_path)]
             cwd = (str(settings.project_dir) if settings.project_dir.exists() else None) if direct else str(settings.project_dir)
 
@@ -295,7 +306,7 @@ class Repl:
 
     async def send_raw_dict(self, snippet_id: str, code: str, timeout: float, *, is_header: bool = False, infotree: Infotree | str | None = None, debug: bool = False, force_no_env: bool = False) -> tuple[CommandResponse | Error, float, Diagnostics | None]:
         it_val = infotree.value if isinstance(infotree, Infotree) else (str(infotree) if infotree else None)
-        if it_val == "failure_goals" and not self.supports_failure_goals and not is_header and os.environ.get("LEAN_SERVER_STOCK_FG_TWO_STEP") == "1":
+        if it_val == "failure_goals" and not self.supports_failure_goals and not is_header and get_env("LEAN_SERVER_STOCK_FG_TWO_STEP") == "1":
             t0 = asyncio.get_running_loop().time()
             resp, elapsed, diag = await asyncio.wait_for(self._send_core(code=code, is_header=False, infotree=None, debug=debug, force_no_env=force_no_env), timeout=timeout)
             if isinstance(resp, dict) and "message" not in resp:
@@ -336,16 +347,18 @@ class Repl:
         try:
             resp: CommandResponse | Error = loads_bytes(raw)
         except Exception as exc:
-            self.protocol_violation = self.retire_requested = True
+            self.protocol_violation = True
+            self.request_retire("protocol")
             logger.error("[{}] JSON decode error on frame ({} bytes)", self.uuid.hex[:8], len(raw))
             raise ReplError("JSON decode error") from exc
         if expected_rid is not None:
             got_rid = resp.get("rid") if isinstance(resp, dict) else None
             if got_rid != expected_rid:
-                self.retire_requested = True
                 if isinstance(got_rid, str) and got_rid in self._recent_rids:
+                    self.request_retire("stale")
                     raise StaleWorkerFrameError("Stale frame from prior cancelled request on worker")
                 self.protocol_violation = True
+                self.request_retire("protocol")
                 logger.error("[{}] REPL frame protocol violation: expected rid={}, got={}", self.uuid.hex[:8], expected_rid, got_rid)
                 raise ReplError("REPL frame protocol violation: rid mismatch (forged or desynced stdout frame)")
             resp.pop("rid", None)
@@ -387,12 +400,12 @@ class Repl:
         read_task.add_done_callback(lambda t: None if t.cancelled() else t.exception() and None)
         self._inflight_read_task, self._inflight_rid = read_task, expected_rid
         self._inflight_ephemeral_user = not is_header and not force_no_env and self.supports_ephemeral
-        self._inflight_soft_safe = _SOFT_CANCEL_UNSAFE_RE.search(code) is None
+        self._inflight_soft_safe = not has_command_side_effects(code)
 
         resp, elapsed = await asyncio.shield(read_task)
         self._clear_inflight()
         if isinstance(resp, dict) and (resp.get("cancelled") is True or resp.get("dirty") is True):
-            self.retire_requested = True
+            self.request_retire("stale")
             raise StaleWorkerFrameError("Unexpected cancelled or dirty frame on active request")
         if requested_fg and isinstance(resp, dict) and "message" not in resp:
             if not self.supports_failure_goals:

@@ -10,6 +10,10 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [ -f "$REPO_DIR/.env" ]; then set -a; . "$REPO_DIR/.env"; set +a; fi
 export PATH="${ELAN_HOME:-$HOME/.elan}/bin:$PATH"
 PROJ_DIR="${LEAN_SERVER_PROJECT_DIR:-$REPO_DIR/mathlib4}"
+case "$PROJ_DIR" in
+  /*) ;;
+  *) PROJ_DIR="$REPO_DIR/$PROJ_DIR" ;;
+esac
 SUDO=""
 [ "$(id -u)" -eq 0 ] || SUDO="sudo"
 
