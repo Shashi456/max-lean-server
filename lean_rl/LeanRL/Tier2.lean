@@ -6,7 +6,7 @@ namespace LeanRL.Tier2
 
 open Lean
 
-private def maxBaseCacheEntries : Nat := 65536
+private def maxBaseCacheEntries : Nat := 524288
 
 private structure BaseReachSummary where
   axioms : Array Name := #[]

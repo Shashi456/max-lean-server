@@ -140,7 +140,8 @@ def project_failure_goals_from_infotree(resp: dict[str, Any], max_bytes: int | N
 class Repl:
     def __init__(
         self, *, header: str = "", max_repl_uses: int = -1, launch_spec: Any | None = None, tier: str = "fallback",
-        core_rank: int | None = None, cpu_core: int | None = None, anon_rss_max_kb: int = DEFAULT_ANON_RSS_MAX_MB * 1024, uuid: UUID | None = None,
+        core_rank: int | None = None, cpu_core: int | None = None, anon_rss_max_kb: int = DEFAULT_ANON_RSS_MAX_MB * 1024,
+        uuid: UUID | None = None, worker_cpus: tuple[int, ...] | None = None,
     ) -> None:
         self.uuid, self.header, self.tier = uuid or uuid4(), header, tier
         self.core_rank, self.cpu_core = core_rank, cpu_core
@@ -166,7 +167,8 @@ class Repl:
         topo = getattr(launch_spec, "topology", None) if launch_spec else None
         self._is_repro_profile = is_repro_profile()
         raw_pool = tuple(getattr(topo, "physical_worker_cpus", ()) or getattr(topo, "cpu_pool_order", ()) or ()) if self._is_repro_profile else tuple(getattr(topo, "cpu_pool_order", ()) or ())
-        self.worker_cpus = raw_pool or (tuple(range(os.cpu_count() or 1)) if os.environ.get("LEAN_SERVER_PIN_WORKERS", "1") == "0" else ())
+        fallback_pool = tuple(worker_cpus) if worker_cpus else (tuple(range(os.cpu_count() or 1)) if os.environ.get("LEAN_SERVER_PIN_WORKERS", "1") == "0" else ())
+        self.worker_cpus = raw_pool or fallback_pool
         self._worker_cpus_csv = ",".join(str(c) for c in self.worker_cpus)
 
     def rebind_cpu(self, core_rank: int | None, cpu_core: int | None) -> None:
@@ -246,6 +248,7 @@ class Repl:
         loop = asyncio.get_running_loop()
         self._closed = False
         self._stderr_chunks.clear()
+        want_bwrap = os.environ.get("LEAN_SERVER_USE_BWRAP", "0").strip().lower() in ("1", "true", "yes", "on", "required")
         if self.launch_spec is not None:
             raw_args = _strip_dynlib_args(list(self.launch_spec.args)) if self._is_repro_profile else list(self.launch_spec.args)
             cmd = [self.launch_spec.repl_bin, *raw_args]
@@ -254,7 +257,7 @@ class Repl:
             cwd, child_env = self.launch_spec.project_dir, dict(self.launch_spec.env)
             if self._is_repro_profile:
                 child_env.pop("LEAN_SERVER_PRECOMPILED_SO", None)
-            if os.environ.get("LEAN_SERVER_USE_BWRAP", "0") == "1":
+            if want_bwrap:
                 dynlib_ro = tuple([
                     *(raw_args[i + 1] for i, a in enumerate(raw_args[:-1]) if a == "--load-dynlib"),
                     *(a.split("=", 1)[1] for a in raw_args if a.startswith("--load-dynlib=") and a.split("=", 1)[1]),
@@ -265,7 +268,11 @@ class Repl:
                     ld_library_path=child_env.get("LD_LIBRARY_PATH", ""), extra_ro_paths=dynlib_ro, unshare_pid=False,
                 ):
                     cmd = [*bwrap, *cmd]
+                else:
+                    raise ReplError("bwrap_required_but_unavailable")
         else:
+            if want_bwrap:
+                raise ReplError("bwrap_required_but_unavailable")
             child_env = {k: v for k, v in os.environ.items() if k in ALLOWED_BASE_ENV_KEYS or k.startswith("MIMALLOC_")}
             child_env.setdefault("LEAN_NUM_THREADS", "1")
             direct = os.environ.get("LEAN_SERVER_DIRECT_REPL") == "1" or not ((settings.project_dir / "lakefile.lean").exists() or (settings.project_dir / "lakefile.toml").exists())

@@ -40,7 +40,7 @@ def summarize_lean_payload(payload: dict[str, Any]) -> tuple[bool, int]:
             sev = str(m.get("severity") or "").strip().lower()
             if sev == "error" or sev not in _KNOWN_NON_ERROR_SEVERITIES:
                 has_err = True
-            if any(w in str(m.get("data") or "") for w in _SORRY_WARN_SNIPPETS):
+            if sev == "warning" and any(w in str(m.get("data") or "") for w in _SORRY_WARN_SNIPPETS):
                 has_sorry_warn = True
         else:
             has_err = True
@@ -118,6 +118,7 @@ class CacheStats:
 class RawVerifyOutcome:
     payload: dict[str, Any]
     is_cacheable: bool
+    exec_s: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +128,7 @@ class _PreparedResult:
     raw_bytes: bytes | None
     has_error: bool
     sorry_count: int
+    exec_s: float
 
 
 @dataclass(slots=True)
@@ -149,7 +151,7 @@ class VerificationCacheSingleflight:
         self.max_inflight_keys, self.max_waiters_per_key, self.server_max_timeout = max_inflight_keys, max_waiters_per_key, server_max_timeout
         self.cache_enabled = enabled if cache_enabled is None else bool(cache_enabled)
         self.singleflight_enabled = enabled if singleflight_enabled is None else bool(singleflight_enabled)
-        self._lru: OrderedDict[bytes, tuple[bytes, bool, int]] = OrderedDict()
+        self._lru: OrderedDict[bytes, tuple[bytes, bool, int, float]] = OrderedDict()
         self._current_bytes = self._generation = 0
         self._inflight: dict[bytes, InflightFlight] = {}
         self._cancelling_tasks: set[asyncio.Task[Any]] = set()
@@ -182,7 +184,7 @@ class VerificationCacheSingleflight:
         if not task.cancelled():
             task.exception()
 
-    def _put_lru_raw(self, key: bytes, raw: bytes, has_err: bool, sorry_cnt: int) -> None:
+    def _put_lru_raw(self, key: bytes, raw: bytes, has_err: bool, sorry_cnt: int, exec_s: float = 0.0) -> None:
         if self.max_entries <= 0 or self.max_bytes <= 0:
             return
         if (sz := len(raw)) > self.max_entry_bytes or sz > self.max_bytes:
@@ -192,25 +194,26 @@ class VerificationCacheSingleflight:
             self._current_bytes -= len(old[0])
         else:
             self.stats.stores += 1
-        self._lru[key] = (raw, has_err, sorry_cnt)
+        self._lru[key] = (raw, has_err, sorry_cnt, max(0.0, float(exec_s)))
         self._current_bytes += sz
         while len(self._lru) > self.max_entries or self._current_bytes > self.max_bytes:
             self._current_bytes -= len(self._lru.popitem(last=False)[1][0])
             self.stats.evictions += 1
 
-    def _prepare_and_store(self, key: bytes, res: RawVerifyOutcome, can_store: bool) -> _PreparedResult:
+    def _prepare_and_store(self, key: bytes, res: RawVerifyOutcome, can_store: bool, measured_s: float = 0.0) -> _PreparedResult:
+        exec_s = max(0.0, float(res.exec_s)) if res.exec_s is not None else max(0.0, float(measured_s))
         if not res.is_cacheable:
             self.stats.uncacheable_errors += 1
-            return _PreparedResult(res, res.payload, None, True, 0)
+            return _PreparedResult(res, res.payload, None, True, 0, exec_s)
         clean = sanitize_cacheable_payload(res.payload)
         has_err, sorry_cnt = summarize_lean_payload(clean)
         raw = dumps_bytes(clean)
         if self.cache_enabled:
             if can_store:
-                self._put_lru_raw(key, raw, has_err, sorry_cnt)
+                self._put_lru_raw(key, raw, has_err, sorry_cnt, exec_s)
             else:
                 self.stats.stale_gen_skipped += 1
-        return _PreparedResult(res, clean, raw, has_err, sorry_cnt)
+        return _PreparedResult(res, clean, raw, has_err, sorry_cnt, exec_s)
 
     async def execute(
         self, *, key: bytes, header_line_count: int = 0, timeout: float | None, bypass_cache: bool,
@@ -229,14 +232,18 @@ class VerificationCacheSingleflight:
             return await _run_bypass(ineligible=not (bypass_cache or not self.enabled))
 
         if self.cache_enabled and (cached := self._lru.get(key)) is not None:
-            self._lru.move_to_end(key)
-            self.stats.hits += 1
-            return (cached, "HIT") if (return_raw_bytes and header_line_count == 0) else (apply_line_offset(loads_bytes(cached[0]), header_line_count), "HIT")
+            raw_b, has_err, sorry_cnt, cached_exec_s = cached
+            if timeout is None or cached_exec_s <= eff_to:
+                self._lru.move_to_end(key)
+                self.stats.hits += 1
+                return ((raw_b, has_err, sorry_cnt), "HIT") if (return_raw_bytes and header_line_count == 0) else (apply_line_offset(loads_bytes(raw_b), header_line_count), "HIT")
 
         if not self.singleflight_enabled:
             self.stats.misses += 1
             miss_gen = self._generation
-            prep = self._prepare_and_store(key, await asyncio.wait_for(compute_fn(), timeout=eff_to), self._generation == miss_gen)
+            t_run = time.perf_counter()
+            res = await asyncio.wait_for(compute_fn(), timeout=eff_to)
+            prep = self._prepare_and_store(key, res, self._generation == miss_gen, measured_s=time.perf_counter() - t_run)
             if return_raw_bytes and header_line_count == 0 and prep.raw_bytes is not None:
                 return (prep.raw_bytes, prep.has_error, prep.sorry_count), "MISS"
             return apply_line_offset(prep.clean_payload, header_line_count), "MISS"
@@ -256,9 +263,10 @@ class VerificationCacheSingleflight:
 
             async def _runner() -> _PreparedResult:
                 try:
+                    t_run = time.perf_counter()
                     res = await asyncio.wait_for(compute_fn(), timeout=self.server_max_timeout)
                     ok = holder is not None and not holder.cancelled and self._generation == f_gen and self._inflight.get(key) is holder
-                    return self._prepare_and_store(key, res, ok)
+                    return self._prepare_and_store(key, res, ok, measured_s=time.perf_counter() - t_run)
                 finally:
                     if holder is not None and self._inflight.get(key) is holder:
                         del self._inflight[key]
@@ -278,6 +286,9 @@ class VerificationCacheSingleflight:
                 self._cancelling_tasks.add(flight.task)
                 flight.task.cancel()
                 self.stats.singleflight_cancelled += 1
+
+        if status == "COALESCE" and timeout is not None and prep.outcome.is_cacheable and prep.exec_s > eff_to:
+            raise asyncio.TimeoutError()
 
         if return_raw_bytes and header_line_count == 0 and prep.outcome.is_cacheable and prep.raw_bytes is not None:
             return (prep.raw_bytes, prep.has_error, prep.sorry_count), status

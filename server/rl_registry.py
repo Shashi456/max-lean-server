@@ -340,16 +340,45 @@ class TargetRegistry:
             atomic_write_bytes(self.persist_dir / df, raw)
         atomic_write_bytes(self.persist_dir / _problem_filename(problem.problem_id), raw)
 
-    def unpersist_problem(self, problem_id: str) -> None:
+    def _unlink_digest_file(self, spec_digest: str | None) -> None:
+        if self.persist_dir is None or not spec_digest:
+            return
+        if df := _digest_filename(spec_digest):
+            try:
+                (self.persist_dir / df).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _read_disk_digest(self, pfile: Path) -> str | None:
+        if not pfile.is_file():
+            return None
+        try:
+            raw = json.loads(pfile.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+        return raw.get("spec_digest") if isinstance(raw, dict) and isinstance(raw.get("spec_digest"), str) else None
+
+    def unpersist_problem(self, problem_id: str, *, spec_digest: str | None = None) -> None:
         if self.persist_dir is None:
             return
+        pfile = self.persist_dir / _problem_filename(problem_id)
+        digests: set[str] = set()
+        if spec_digest:
+            digests.add(spec_digest)
+        if disk_d := self._read_disk_digest(pfile):
+            digests.add(disk_d)
+        if (entry := self._entries.get(problem_id)) is not None and entry.problem is not None:
+            digests.add(entry.problem.spec_digest)
         try:
-            (self.persist_dir / _problem_filename(problem_id)).unlink(missing_ok=True)
+            pfile.unlink(missing_ok=True)
         except OSError:
             pass
+        for d in digests:
+            self._unlink_digest_file(d)
 
     def put(self, problem: RegisteredProblem, *, overwrite: bool = False, persist: bool = True) -> RegisteredProblem:
         entry = self._entries.get(problem.problem_id)
+        old_digests: set[str] = set()
         if entry is not None and entry.state == ProblemState.ACTIVE and entry.problem is not None:
             existing = entry.problem
             same_spec = existing.spec_digest == problem.spec_digest and existing.options == problem.options
@@ -359,10 +388,17 @@ class TargetRegistry:
                 if persist:
                     self.persist_problem(existing)
                 return existing
+            if existing.spec_digest != problem.spec_digest:
+                old_digests.add(existing.spec_digest)
+        if persist and self.persist_dir is not None:
+            if (disk_d := self._read_disk_digest(self.persist_dir / _problem_filename(problem.problem_id))) and disk_d != problem.spec_digest:
+                old_digests.add(disk_d)
         rev = self._next_revision(problem.revision)
         versioned = replace(problem, revision=rev)
         if persist:
             self.persist_problem(versioned)
+            for old_d in old_digests:
+                self._unlink_digest_file(old_d)
         self._entries[problem.problem_id] = ProblemVersionEntry(problem.problem_id, rev, ProblemState.ACTIVE, versioned)
         return versioned
 
@@ -384,7 +420,8 @@ class TargetRegistry:
         if (entry is None or entry.state != ProblemState.ACTIVE) and not had_disk:
             return False, (entry.revision if entry is not None else 0)
         rev = self._next_revision()
-        self.unpersist_problem(problem_id)
+        old_digest = entry.problem.spec_digest if (entry is not None and entry.problem is not None) else None
+        self.unpersist_problem(problem_id, spec_digest=old_digest)
         self._entries[problem_id] = ProblemVersionEntry(problem_id, rev, ProblemState.DELETED, None)
         return True, rev
 
@@ -404,10 +441,7 @@ class TargetRegistry:
         if self.persist_dir is None or not self.persist_dir.is_dir():
             return None
         pfile = self.persist_dir / _problem_filename(problem_id)
-        cand = (
-            pfile if pfile.is_file()
-            else (dpath if (self.get_state(problem_id) != ProblemState.DELETED and expected_spec_digest and (df := _digest_filename(expected_spec_digest)) and (dpath := self.persist_dir / df).is_file()) else None)
-        )
+        cand = pfile if pfile.is_file() else None
         if cand is not None and (prob := _read_persisted_file(cand, expected_env_id=expected_env_id, expected_base_imports=expected_base_imports)) is not None and prob.problem_id == problem_id:
             return prob
         return None

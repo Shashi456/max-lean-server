@@ -373,8 +373,10 @@ class RLSubprocessWorker:
         return _child_setup
 
     async def start(self, startup_timeout: float = 60.0, *, include_olean_paths: bool = False) -> None:
+        if self._closed:
+            raise RLWorkerError(f"{self.role} worker closed before start")
         loop = asyncio.get_running_loop()
-        self._closed = self.protocol_violation = self.force_retire = False
+        self.protocol_violation = self.force_retire = False
         self.last_scope_key = self.last_returncode = None
         self.peak_rss_kb = self.consecutive_soft_cancels = self.burst_reuses = 0
         self.observed_cpu_affinity = ()
@@ -429,6 +431,10 @@ class RLSubprocessWorker:
             safe_close_fds(res_w, cancel_r)
 
         self.pid, self._stdin, self._cancel_w = self.proc.pid, self.proc.stdin, cancel_w
+        if self._closed:
+            safe_close_fds(res_r)
+            await self.close()
+            raise RLWorkerError(f"{self.role} worker closed during start")
         if self.pid is not None and hasattr(os, "sched_getaffinity"):
             try:
                 self.observed_cpu_affinity = tuple(sorted(os.sched_getaffinity(self.pid)))
@@ -444,6 +450,9 @@ class RLSubprocessWorker:
                 pipe_file.close()
                 raise
             self._resp_reader = reader
+            if self._closed:
+                await self.close()
+                raise RLWorkerError(f"{self.role} worker closed during start")
             if self.proc.stdout is not None:
                 self._drain_tasks.append(loop.create_task(self._drain_stream(self.proc.stdout, keep_tail=False)))
         else:
@@ -455,6 +464,9 @@ class RLSubprocessWorker:
             {"op": "ping", **({"include_olean_paths": True} if include_olean_paths else {})},
             timeout=startup_timeout, expected_op="ping",
         )
+        if self._closed:
+            await self.close()
+            raise RLWorkerError(f"{self.role} worker closed during start")
         if not pong.get("ok"):
             raise RLWorkerError(f"{self.role} ping failed: {pong}")
         self.lean_version = lv if isinstance(lv := pong.get("lean_version"), str) else self.lean_version
@@ -499,6 +511,7 @@ class RLSubprocessWorker:
             raise RLWorkerError(f"{self.role} EOF (rc={rc}){f': {err}' if err else ''}") from exc
 
     async def _await_with_rss_guard(self, coro: Any, *, timeout: float, max_rss_kb: int) -> Any:
+        self.peak_rss_kb = 0
         if max_rss_kb <= 0 or self.pid is None:
             return await asyncio.wait_for(coro, timeout=timeout)
         pid, work_task = self.pid, asyncio.create_task(coro)
@@ -586,26 +599,25 @@ class RLSubprocessWorker:
         return False
 
     async def close(self) -> None:
-        if self._closed:
-            return
         self._closed = True
         for t in self._drain_tasks:
             t.cancel()
         self._drain_tasks.clear()
         safe_close_fds(self._cancel_w)
         self._cancel_w = None
-        for closable in (self._stdin, self._resp_transport):
+        stdin, self._stdin = self._stdin, None
+        resp_tr, self._resp_transport = self._resp_transport, None
+        for closable in (stdin, resp_tr):
             if closable is not None:
                 try:
                     closable.close()
                 except Exception:
                     pass
-        self._resp_transport = None
         if self.proc is not None and self.proc.returncode is not None:
             self.last_returncode = self.proc.returncode
-        else:
+        elif self.pid is not None:
             kill_process_group(self.pid)
-        if self.proc is not None:
+        if self.proc is not None and self.proc.returncode is None:
             try:
                 await asyncio.wait_for(self.proc.wait(), timeout=2.0)
                 if self.last_returncode is None:
@@ -732,9 +744,9 @@ class RLCheckerService:
         self._t2_wait_tasks: set[asyncio.Task[Any]] = set()
         self._t2_all: set[RLSubprocessWorker] = set()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._startup_tasks: set[asyncio.Task[Any]] = set()
         self._cleanup_tasks: set[asyncio.Task[Any]] = set()
 
-        self._idem_lock = asyncio.Lock()
         self._idem_cache: OrderedDict[str, _IdempotencyEntry] = OrderedDict()
         self._idem_inflight: dict[str, tuple[str, asyncio.Future[dict[str, Any]]]] = {}
         self._idem_max_entries = max(16, env_int("LEAN_RL_IDEMPOTENCY_MAX_ENTRIES", 1024))
@@ -857,9 +869,15 @@ class RLCheckerService:
         if self._closing or not w.is_alive or w.force_retire:
             self._retire_worker_task(w, count_kill=bool(w.force_retire))
             return
+        retire = False
         async with self._t1_cond:
-            self._t1_idle.append(w)
-            self._t1_cond.notify(1)
+            if self._closing or not w.is_alive or w.force_retire:
+                retire = True
+            else:
+                self._t1_idle.append(w)
+                self._t1_cond.notify(1)
+        if retire:
+            self._retire_worker_task(w, count_kill=bool(w.force_retire))
 
     def _pop_best_tier1_idle_locked(self, scope_key: str) -> tuple[RLSubprocessWorker | None, list[RLSubprocessWorker]]:
         alive, dead = [], []
@@ -894,20 +912,39 @@ class RLCheckerService:
                 self._last_burst_spawn_ts = now
             w = self._new_worker(role, is_burst=is_burst)
             pool.add(w)
-        ok = False
+        async def _start_pool_worker() -> RLSubprocessWorker | None:
+            ok = False
+            try:
+                await w.start(startup_timeout=start_timeout, include_olean_paths=(role == "tier2"))
+                await self._verify_worker_env(w)
+                if self._closing:
+                    return None
+                self._startup_errors.pop(role, None)
+                ok = True
+                return w
+            finally:
+                if not ok:
+                    pool.discard(w)
+                    self._release_slot(w)
+                    await w.close()
+
+        start_task = self._track_task(_start_pool_worker(), self._startup_tasks)
         try:
-            await w.start(startup_timeout=start_timeout, include_olean_paths=(role == "tier2"))
-            await self._verify_worker_env(w)
-            if self._closing:
-                return None
-            self._startup_errors.pop(role, None)
-            ok = True
-            return w
-        finally:
-            if not ok:
-                pool.discard(w)
-                self._release_slot(w)
-                self._spawn_cleanup(w.close())
+            res = await start_task
+        except BaseException:
+            if not start_task.done():
+                start_task.cancel()
+                try:
+                    await start_task
+                except BaseException:
+                    pass
+            raise
+        if res is not None and self._closing:
+            pool.discard(res)
+            self._release_slot(res)
+            await res.close()
+            return None
+        return res
 
     async def start(self, *, on_tcb_verified: Callable[[], Any] | None = None) -> None:
         if self._started or not self.enabled:
@@ -922,7 +959,10 @@ class RLCheckerService:
             pool, cap, lock = self._pool_meta(role)
             try:
                 if (w := await self._try_spawn_pool_worker(role, pool, cap, lock, self.startup_timeout)) is not None:
-                    await (self._push_tier1_idle(w) if role == "tier1" else self._t2_idle.put(w))
+                    if role == "tier1":
+                        await self._push_tier1_idle(w)
+                    else:
+                        self._return_t2_or_retire(w, count_kill=False)
             except Exception as exc:
                 self._startup_errors[role] = str(exc)
                 logger.warning("RL checker {} warmup warning: {}", role, exc)
@@ -938,14 +978,14 @@ class RLCheckerService:
             t2_anchor_cnt = int(self._prewarm_t2 >= 1 and self.tier2_max >= 1)
             if t2_anchor_cnt:
                 await _boot_pool("tier2")
-            if self._env_id_verified:
+            if self._env_id_verified and not self._closing:
                 if self.registry.persist_dir is not None:
                     for prob in await asyncio.to_thread(self.registry.load_persisted_problems, expected_env_id=self.env_id, expected_base_imports=self.base_imports):
                         self.registry.put(prob, overwrite=True, persist=False)
                 if on_tcb_verified is not None:
                     on_tcb_verified()
                 self._state = RLServiceState.BOOTING_POOLS
-                if pool_tasks := [*(_boot_pool("tier2") for _ in range(max(0, self._prewarm_t2 - t2_anchor_cnt))), *(_boot_pool("tier1") for _ in range(self._prewarm_t1))]:
+                if not self._closing and (pool_tasks := [*(_boot_pool("tier2") for _ in range(max(0, self._prewarm_t2 - t2_anchor_cnt))), *(_boot_pool("tier1") for _ in range(self._prewarm_t1))]):
                     await asyncio.gather(*pool_tasks, return_exceptions=True)
             elif self._prewarm_t1 > 0:
                 self._startup_errors.setdefault("tier1", "tcb_unverified")
@@ -974,11 +1014,14 @@ class RLCheckerService:
         for wt in list(self._t2_wait_tasks):
             wt.cancel()
         self._t2_wait_tasks.clear()
-        if bg := list(self._bg_tasks):
-            for t in bg:
+        while self._bg_tasks or self._startup_tasks:
+            pending = [*self._bg_tasks, *self._startup_tasks]
+            for t in pending:
                 t.cancel()
-            await asyncio.gather(*bg, return_exceptions=True)
-            self._bg_tasks.clear()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for t in pending:
+                self._bg_tasks.discard(t)
+                self._startup_tasks.discard(t)
         reg_w, self._reg_worker = self._reg_worker, None
         workers: set[RLSubprocessWorker] = {*self._t1_all, *self._t1_burst_all, *self._t2_all, *([reg_w] if reg_w else [])}
         self._t1_all.clear()
@@ -995,9 +1038,10 @@ class RLCheckerService:
             self._t1_cond.notify_all()
         if workers:
             await asyncio.gather(*(w.close() for w in workers), return_exceptions=True)
-        if cleanups := list(self._cleanup_tasks):
+        while cleanups := list(self._cleanup_tasks):
             await asyncio.gather(*cleanups, return_exceptions=True)
-            self._cleanup_tasks.clear()
+            for t in cleanups:
+                self._cleanup_tasks.discard(t)
 
     async def _ensure_register_worker(self) -> RLSubprocessWorker:
         self._assert_accepting(require_enabled=False)
@@ -1007,19 +1051,40 @@ class RLCheckerService:
             await self._reg_worker.close()
             self._reg_worker = None
         w = self._new_worker("register")
+
+        async def _start_reg() -> RLSubprocessWorker:
+            try:
+                await w.start(startup_timeout=self.startup_timeout, include_olean_paths=True)
+                await self._verify_worker_env(w)
+                if self._closing:
+                    raise RLServiceDrainingError("RL checker service closed")
+                return w
+            except BaseException:
+                await w.close()
+                raise
+
+        start_task = self._track_task(_start_reg(), self._startup_tasks)
         try:
-            await w.start(startup_timeout=self.startup_timeout, include_olean_paths=True)
-            await self._verify_worker_env(w)
-            self._startup_errors.pop("register", None)
+            await start_task
         except BaseException:
+            if not start_task.done():
+                start_task.cancel()
+                try:
+                    await start_task
+                except BaseException:
+                    pass
             await w.close()
             raise
+        if self._closing:
+            await w.close()
+            raise RLServiceDrainingError("RL checker service closed")
+        self._startup_errors.pop("register", None)
         self._reg_worker = w
         return w
 
     async def _ensure_env_id_verified(self) -> None:
         if not self._env_id_verified:
-            await self._t2_idle.put(await self._acquire_tier2(timeout=30.0))
+            self._return_t2_or_retire(await self._acquire_tier2(timeout=30.0), count_kill=False)
 
     async def _wait_tier1_idle(self, scope_key: str, deadline: float) -> RLSubprocessWorker | None:
         while True:
@@ -1071,7 +1136,7 @@ class RLCheckerService:
                         await self._push_tier1_idle(nw)
                     else:
                         self.metrics.tier2_respawns_total += 1
-                        await self._t2_idle.put(nw)
+                        self._return_t2_or_retire(nw, count_kill=False)
             except BaseException as exc:
                 if not isinstance(exc, asyncio.CancelledError):
                     logger.warning("{} replenish failed: {}", role, exc)
@@ -1293,10 +1358,14 @@ class RLCheckerService:
                 )
                 committed = self.registry.put(persisted, overwrite=True, persist=False)
                 t2_w.synced_targets[committed.problem_id] = (committed.spec_digest, committed.revision)
+            except (RLTargetRejectedError, RLConflictError, ValueError):
+                t2_w.synced_targets.pop(persisted.problem_id, None)
+                self._return_t2_or_retire(t2_w, count_kill=False)
+                return None
             except BaseException:
                 self._retire_worker_task(t2_w)
-                return None
-            await self._t2_idle.put(t2_w)
+                raise
+            self._return_t2_or_retire(t2_w, count_kill=False)
             return committed
 
     async def register_problem(self, req: RLRegisterRequest) -> RegisteredProblem:
@@ -1355,7 +1424,7 @@ class RLCheckerService:
         compile_req: dict[str, Any] = {
             "op": "compile_target", "problem_id": req.problem_id, "code": parsed.line_aligned_body,
             "targets": targets_payload, "allowed_axioms": canon_req_axioms, "allow_opaque": req.allow_opaque,
-            "allow_def_holes": req.allow_def_holes, "options": dict(req.options or {}),
+            "allow_def_holes": req.allow_def_holes, "allow_negation": req.allow_negation, "options": dict(req.options or {}),
             **({"locked_defs": list(req.locked_defs)} if req.locked_defs is not None else {}),
         }
         try:
@@ -1413,15 +1482,12 @@ class RLCheckerService:
                 if w is not t2_owned and w.synced_targets.get(prob.problem_id) != (prob.spec_digest, prob.revision):
                     w.synced_targets.pop(prob.problem_id, None)
             w_rel, t2_owned = t2_owned, None
-            await self._t2_idle.put(w_rel)
+            self._return_t2_or_retire(w_rel, count_kill=False)
         except (RLTargetRejectedError, RLConflictError):
             if t2_owned is not None:
                 w_rel, t2_owned = t2_owned, None
-                if w_rel.is_alive and not w_rel.protocol_violation:
-                    w_rel.synced_targets.pop(req.problem_id, None)
-                    await self._t2_idle.put(w_rel)
-                else:
-                    await self._retire_worker(w_rel)
+                w_rel.synced_targets.pop(req.problem_id, None)
+                self._return_t2_or_retire(w_rel, count_kill=False)
             raise
         except BaseException:
             if t2_owned is not None:
@@ -1468,9 +1534,7 @@ class RLCheckerService:
                     )
                 except (_StaleSpecError, RLTargetRejectedError, RLConflictError) as exc:
                     w_rel, w_owned = w_owned, None
-                    self._return_t2_or_retire(w_rel, count_kill=False) if isinstance(exc, _StaleSpecError) else await (
-                        self._t2_idle.put(w_rel) if (w_rel.is_alive and not w_rel.protocol_violation) else self._retire_worker(w_rel)
-                    )
+                    self._return_t2_or_retire(w_rel, count_kill=False)
                     ms = elapsed_ms(t2_start)
                     if isinstance(exc, _StaleSpecError):
                         return fail("stale_spec", str(exc), ms=ms)
@@ -1504,7 +1568,7 @@ class RLCheckerService:
                 if resp.get("ok") is True and raw_status == "accepted" and resp.get("problem_id") == prob.problem_id and resp.get("spec_digest") == prob.spec_digest:
                     return ("accepted", [], axioms, polarities, t2_hb, t2_ms) if is_cur() else stale(t2_hb, t2_ms)
                 if raw_status in ("rejected", "invalid_export", "resource_limit"):
-                    if raw_status == "rejected" and any("spec_digest_mismatch" in r for r in reasons) and not is_cur():
+                    if not is_cur():
                         return stale(t2_hb, t2_ms)
                     return raw_status, reasons or [raw_status], axioms, polarities, t2_hb, t2_ms  # type: ignore[return-value]
                 if raw_status == "infra_error":
@@ -1522,7 +1586,7 @@ class RLCheckerService:
                     w_ret, w_owned = w_owned, None
                     if isinstance(exc, RLProtocolError) and "ndjson_frame_injection_blocked" in str(exc) and w_ret.is_alive:
                         w_ret.protocol_violation = False
-                        self._t2_idle.put_nowait(w_ret)
+                        self._return_t2_or_retire(w_ret, count_kill=False)
                     elif isinstance(exc, asyncio.CancelledError):
                         self._retire_worker_task(w_ret)
                     else:
@@ -1533,7 +1597,9 @@ class RLCheckerService:
                     return fail("resource_limit", "tier2_timeout" if isinstance(exc, asyncio.TimeoutError) else f"tier2_memory_limit:{exc}", ms=t2_ms)
                 if isinstance(exc, RLProtocolError):
                     self.metrics.protocol_violations_total += 1
-                    return fail("invalid_export", str(exc), ms=t2_ms)
+                    if "ndjson_frame_injection_blocked" in str(exc):
+                        return fail("invalid_export", str(exc), ms=t2_ms)
+                    return fail("infra_error", str(exc), ms=t2_ms)
                 if isinstance(exc, Exception):
                     if can_retry():
                         self.metrics.tier2_retries_total += 1
@@ -1554,6 +1620,14 @@ class RLCheckerService:
         tier1_actual_heartbeats: int | None = None, tier1_reused_heartbeats: int | None = None,
         tier2_heartbeats: int | None = None, messages: list[dict[str, Any]] | None = None,
     ) -> RLCheckItemResult:
+        if (
+            prob is not None
+            and status in ("accepted", "rejected", "invalid_export", "resource_limit")
+            and not self.registry.is_current(prob.problem_id, prob.revision)
+        ):
+            status = "stale_spec"
+            reasons = ["spec_superseded_or_deleted"]
+            limit_kind = None
         self.metrics.record_outcome(status)
         verified = status == "accepted"
         reward, reward_eligible, retryable = _OUTCOME_SCORING[status]
@@ -1603,6 +1677,8 @@ class RLCheckerService:
         origin_t1_worker: RLSubprocessWorker | None = None, export_payload: Any = None,
     ) -> None:
         if status not in ("rejected", "invalid_export"):
+            return
+        if not self.registry.is_current(prob.problem_id, prob.revision):
             return
         if status == "rejected" and reasons and all(r.startswith(_EXPECTED_TIER2_POLICY_PREFIXES) for r in reasons):
             self.metrics.tier2_policy_rejects_total += 1
@@ -1670,11 +1746,13 @@ class RLCheckerService:
 
         parsed = parse_lean_snippet(cand.code)
         if (imp_err := self._validate_imports(parsed, prob.base_imports, context="candidate")) is not None:
-            self.metrics.tier1_fast_rejects_total += 1
+            if self.registry.is_current(prob.problem_id, prob.revision):
+                self.metrics.tier1_fast_rejects_total += 1
             return finish("rejected", "broker", [imp_err])
         merged_opts, opt_err = sanitize_candidate_options(prob.options, cand.options, req.max_heartbeats)
         if opt_err is not None:
-            self.metrics.tier1_fast_rejects_total += 1
+            if self.registry.is_current(prob.problem_id, prob.revision):
+                self.metrics.tier1_fast_rejects_total += 1
             return finish("rejected", "broker", [opt_err])
 
         scope_key = f"{prob.problem_id}:{prob.spec_digest}"
@@ -1781,13 +1859,23 @@ class RLCheckerService:
             messages=t1_resp.get("messages") if req.include_messages else None,
         )
         if t1_resp.get("resource_limit") is True:
-            self.metrics.tier1_fast_rejects_total += 1
+            if self.registry.is_current(prob.problem_id, prob.revision):
+                self.metrics.tier1_fast_rejects_total += 1
             rl_reason = str(t1_resp.get("fast_reject_reason") or "tier1_resource_limit")
-            return finish("resource_limit", "tier1", [rl_reason], limit_kind=_infer_limit_kind([rl_reason]), **t1_meta)
+            raw_lk = t1_resp.get("limit_kind")
+            eff_lk: RLLimitKind = (
+                raw_lk if raw_lk in ("heartbeats", "rec_depth", "wall_clock", "memory")
+                else _infer_limit_kind([
+                    rl_reason,
+                    *(str(m.get("data") or "") for m in (t1_resp.get("messages") or []) if isinstance(m, dict)),
+                ])
+            )
+            return finish("resource_limit", "tier1", [rl_reason], limit_kind=eff_lk, **t1_meta)
         if exp_err := t1_resp.get("export_error"):
             return finish("invalid_export", "tier1", [str(exp_err)], **t1_meta)
         if not t1_resp.get("tier1_passed"):
-            self.metrics.tier1_fast_rejects_total += 1
+            if self.registry.is_current(prob.problem_id, prob.revision):
+                self.metrics.tier1_fast_rejects_total += 1
             return finish("rejected", "tier1", [str(t1_resp.get("fast_reject_reason") or "tier1_rejected")], **t1_meta)
         if not isinstance(export_obj := t1_resp.get("export"), dict):
             await self._handle_tier1_tier2_disagreement(prob=prob, cand=cand, status="invalid_export", reasons=["missing_tier1_export"], origin_t1_worker=origin_t1)
@@ -1817,9 +1905,11 @@ class RLCheckerService:
         key = idempotency_key.strip()
         if not key or len(key) > 256:
             raise ValueError("invalid_idempotency_key")
-        req_sha, now = hashlib.sha256(dumps_bytes(req.model_dump(mode="json"))).hexdigest(), time.monotonic()
-        wait_fut = own_fut = None
-        async with self._idem_lock:
+        req_sha = hashlib.sha256(dumps_bytes(req.model_dump(mode="json"))).hexdigest()
+        while True:
+            now = time.monotonic()
+            wait_fut: asyncio.Future[dict[str, Any]] | None = None
+            own_fut: asyncio.Future[dict[str, Any]] | None = None
             while self._idem_cache and next(iter(self._idem_cache.values())).expires_at <= now:
                 self._idem_cache.popitem(last=False)
             if (cached := self._idem_cache.get(key)) is not None:
@@ -1836,29 +1926,41 @@ class RLCheckerService:
             else:
                 own_fut = asyncio.get_running_loop().create_future()
                 self._idem_inflight[key] = (req_sha, own_fut)
-        if wait_fut is not None:
-            return await asyncio.shield(wait_fut), True
-        assert own_fut is not None
-        try:
-            prob, results = await self.check_batch(req)
-            payload = self.format_batch_payload(prob, results)
-            async with self._idem_lock:
-                self._idem_inflight.pop(key, None)
+            if wait_fut is not None:
+                try:
+                    return await asyncio.shield(wait_fut), True
+                except asyncio.CancelledError:
+                    cur = asyncio.current_task()
+                    if cur is not None and cur.cancelling() > 0:
+                        raise
+                    continue
+            assert own_fut is not None
+            try:
+                prob, results = await self.check_batch(req)
+                payload = self.format_batch_payload(prob, results)
+                if self._idem_inflight.get(key) == (req_sha, own_fut):
+                    self._idem_inflight.pop(key, None)
                 if not any(r.retryable for r in results):
                     self._idem_cache[key] = _IdempotencyEntry(req_sha, payload, time.monotonic() + self._idem_ttl_s)
                     self._idem_cache.move_to_end(key)
                     while len(self._idem_cache) > self._idem_max_entries:
                         self._idem_cache.popitem(last=False)
-            if not own_fut.done():
-                own_fut.set_result(payload)
-            return payload, False
-        except BaseException as exc:
-            async with self._idem_lock:
-                self._idem_inflight.pop(key, None)
-            if not own_fut.done():
-                own_fut.set_exception(exc)
-                own_fut.exception()
-            raise
+                if not own_fut.done():
+                    own_fut.set_result(payload)
+                return payload, False
+            except BaseException as exc:
+                if self._idem_inflight.get(key) == (req_sha, own_fut):
+                    self._idem_inflight.pop(key, None)
+                if not own_fut.done():
+                    if isinstance(exc, asyncio.CancelledError):
+                        own_fut.cancel()
+                    else:
+                        own_fut.set_exception(exc)
+                        own_fut.exception()
+                raise
+            finally:
+                if self._idem_inflight.get(key) == (req_sha, own_fut):
+                    self._idem_inflight.pop(key, None)
 
     async def check_batch(self, req: RLCheckRequest) -> tuple[RegisteredProblem, list[RLCheckItemResult]]:
         self._assert_accepting()
@@ -1938,7 +2040,7 @@ class RLCheckerService:
                     if not isinstance(exc, Exception):
                         raise
                 else:
-                    await self._t2_idle.put(w)
+                    self._return_t2_or_retire(w, count_kill=False)
             return True
 
     def stats_snapshot(self) -> dict[str, Any]:

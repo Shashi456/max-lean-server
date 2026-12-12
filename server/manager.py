@@ -562,7 +562,7 @@ class Manager:
 
     def _spawn_bg(self, coro: Any) -> asyncio.Task[Any]: return self._track_task(coro, self._bg_tasks)
     def _spawn_cleanup(self, coro: Any) -> asyncio.Task[Any]: return self._track_task(coro, self._cleanup_tasks)
-    def _rank_to_cpu(self, rank: int) -> int | None: return None if (self.launch_spec is None or not self.cpu_pool_order or os.environ.get("LEAN_SERVER_PIN_WORKERS", "1") == "0") else self.cpu_pool_order[rank % len(self.cpu_pool_order)]
+    def _rank_to_cpu(self, rank: int) -> int | None: return None if (not self.cpu_pool_order or os.environ.get("LEAN_SERVER_PIN_WORKERS", "1") == "0") else self.cpu_pool_order[rank % len(self.cpu_pool_order)]
 
     def _tier2a_init_command(self) -> str:
         cmd_str, _ = validate_and_format_lean_options(self.default_options)
@@ -649,7 +649,7 @@ class Manager:
         await (imp_sem.acquire() if startup_phase else _acquire_sem(imp_sem, max(0.05, float(timeout)), "runtime import slot"))
         try:
             t_prep0 = monotonic()
-            repl = Repl(header=header, max_repl_uses=self.max_repl_uses, launch_spec=self.launch_spec, tier=tier, core_rank=core_rank, cpu_core=cpu_core, anon_rss_max_kb=self.anon_rss_max_kb)
+            repl = Repl(header=header, max_repl_uses=self.max_repl_uses, launch_spec=self.launch_spec, tier=tier, core_rank=core_rank, cpu_core=cpu_core, anon_rss_max_kb=self.anon_rss_max_kb, worker_cpus=self.cpu_pool_order)
             uid = str(repl.uuid)
             try:
                 await repl.start()
@@ -1147,7 +1147,7 @@ class Manager:
         try:
             await _acquire_sem(self._exec_sem, q_deadline - monotonic(), "exec slot")
             try:
-                repl = Repl(header="", max_repl_uses=1, launch_spec=self.launch_spec, tier="oneshot", anon_rss_max_kb=self.anon_rss_max_kb)
+                repl = Repl(header="", max_repl_uses=1, launch_spec=self.launch_spec, tier="oneshot", anon_rss_max_kb=self.anon_rss_max_kb, worker_cpus=self.cpu_pool_order)
                 try:
                     await repl.start()
                     self.metrics.direct_spawns_total += 1

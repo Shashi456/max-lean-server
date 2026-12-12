@@ -294,10 +294,11 @@ async def _execute_single_with_cache(
 
     async def _compute_for_flight() -> RawVerifyOutcome:
         raw_item = await _execute_single_uncached(ctx, snippet, parsed, timeout_override=max(ctx.timeout, ctx.cache.server_max_timeout), pre_tier1=(is_t1, is_promoted), pre_cost=pre_cost, pre_prefix=pre_prefix)
-        leader_meta.update(time=float(raw_item.get("time", 0.0)), diag=raw_item.get("diagnostics"), shifted=bool(raw_item.get("positions_shifted", False)))
+        exec_s = float(raw_item.get("time", 0.0))
+        leader_meta.update(time=exec_s, diag=raw_item.get("diagnostics"), shifted=bool(raw_item.get("positions_shifted", False)))
         if _is_response_cacheable(raw_item):
-            return RawVerifyOutcome(payload=cast(dict[str, Any], raw_item["response"]), is_cacheable=True)
-        return RawVerifyOutcome(payload={"__uncacheable_item__": True, **{k: raw_item.get(k) for k in ("time", "error", "response", "diagnostics")}}, is_cacheable=False)
+            return RawVerifyOutcome(payload=cast(dict[str, Any], raw_item["response"]), is_cacheable=True, exec_s=exec_s)
+        return RawVerifyOutcome(payload={"__uncacheable_item__": True, **{k: raw_item.get(k) for k in ("time", "error", "response", "diagnostics")}}, is_cacheable=False, exec_s=exec_s)
 
     t0 = time.perf_counter()
     try:

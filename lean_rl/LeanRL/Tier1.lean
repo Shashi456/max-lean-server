@@ -92,9 +92,18 @@ private def messageToJson (m : Message) (rendered : String) : Json :=
 private def hasSubstr (haystack needle : String) : Bool :=
   (haystack.splitOn needle).length > 1
 
+private def detectResourceLimitKind? (s : String) : Option String :=
+  if hasSubstr s "excessive memory" || hasSubstr s "out of memory" then
+    some "memory"
+  else if hasSubstr s "maximum recursion depth" || hasSubstr s "deep recursion" then
+    some "rec_depth"
+  else if hasSubstr s "deterministic timeout" || hasSubstr s "(deterministic) timeout" then
+    some "heartbeats"
+  else
+    none
+
 private def isResourceLimitMsg (s : String) : Bool :=
-  hasSubstr s "deterministic timeout" || hasSubstr s "(deterministic) timeout" ||
-  hasSubstr s "maximum recursion depth" || hasSubstr s "deep recursion" || hasSubstr s "excessive memory"
+  (detectResourceLimitKind? s).isSome
 
 private def isSorryWarningText (s : String) : Bool :=
   hasSubstr s "uses 'sorry'" || hasSubstr s "uses ‘sorry’"
@@ -148,15 +157,48 @@ private def isTaintedOptionName (s : String) : Bool :=
 private def isBlockedSoundnessOptionName (s : String) : Bool :=
   s == "debug.skipKernelTC" || s.startsWith "debug." || s == "Elab.async" || s == "Elab.cmdlineSnapshots"
 
+private def isSetOptionKind (kind : Name) : Bool :=
+  kind == `Lean.Parser.Command.set_option ||
+  kind == `Lean.Parser.Term.set_option ||
+  kind == `Lean.Parser.Tactic.set_option
+
 private partial def findSetOptionMatching? (pred : String → Bool) (stx : Syntax) : Option String :=
   match stx with
   | .node _ kind args =>
-    if kind == `Lean.Parser.Command.set_option then
-      args.findSome? fun
-        | .ident _ _ val _ => let s := val.toString; if pred s then some s else none
-        | a => findSetOptionMatching? pred a
+    if isSetOptionKind kind then
+      let optHit? := match (args[1]? : Option Syntax) with
+        | some (.ident _ _ val _) =>
+          let s := val.eraseMacroScopes.toString
+          if pred s then some s else none
+        | _ => none
+      optHit? <|> args.findSome? (findSetOptionMatching? pred)
     else
       args.findSome? (findSetOptionMatching? pred)
+  | _ => none
+
+private partial def findBlockedOptionInSyntax? (effectiveHb : Nat) (stx : Syntax) : Option String :=
+  match stx with
+  | .node _ kind args =>
+    if isSetOptionKind kind then
+      let direct? := match (args[1]? : Option Syntax) with
+        | some (.ident _ _ val _) =>
+          let s := val.eraseMacroScopes.toString
+          if isBlockedSoundnessOptionName s then
+            some s
+          else if s == "maxHeartbeats" && effectiveHb > 0 then
+            match (args[3]? : Option Syntax) >>= Syntax.isNatLit? with
+            | some v => if v == 0 || v > effectiveHb then some s else none
+            | none => some s
+          else if s == "maxRecDepth" then
+            match (args[3]? : Option Syntax) >>= Syntax.isNatLit? with
+            | some v => if v == 0 || v > 4096 then some s else none
+            | none => some s
+          else
+            none
+        | _ => none
+      direct? <|> args.findSome? (findBlockedOptionInSyntax? effectiveHb)
+    else
+      args.findSome? (findBlockedOptionInSyntax? effectiveHb)
   | _ => none
 
 private def isTaintedKindName (k : Name) : Bool :=
@@ -172,7 +214,7 @@ private def isTaintedKindName (k : Name) : Bool :=
 
 private partial def isTaintedSyntax : Syntax → Bool
   | stx@(.node _ kind args) =>
-    if kind == `Lean.Parser.Command.set_option then
+    if isSetOptionKind kind then
       (findSetOptionMatching? isTaintedOptionName stx).isSome || args.any isTaintedSyntax
     else
       isTaintedKindName kind || args.any isTaintedSyntax
@@ -472,7 +514,7 @@ private def processCommandsTier1Sync
     pstate := nextPState
     let mut stepMsgs : MessageLog := parseMsgs
 
-    if let some blockedOpt := findSetOptionMatching? isBlockedSoundnessOptionName stx then
+    if let some blockedOpt := findBlockedOptionInSyntax? effectiveHb stx then
       astTainted := true; taintedRef.set true; canCache := false
       stepMsgs := stepMsgs.add {
         fileName := inputCtx.fileName, severity := .error,
@@ -589,10 +631,11 @@ private def mkOpErr (err : String) (rid? : Option String) (op? : Option String :
 
 private def mkElabEarlyResp (rid? : Option String) (reason : String) (elapsedMs : Nat)
     (cancelled tainted dirty resourceLimit : Bool := false) (msgs : Array Json := #[])
-    (hb actualHb reusedHb : Nat := 0) : String :=
+    (hb actualHb reusedHb : Nat := 0) (limitKind? : Option String := none) : String :=
   Json.compress <| withRid (
     [("ok", Json.bool true), ("op", Json.str "elab_export"), ("tier1_passed", Json.bool false)] ++
     (if cancelled then [("cancelled", Json.bool true)] else []) ++
+    (match limitKind? with | some lk => [("limit_kind", Json.str lk)] | none => []) ++
     [
       ("tainted", Json.bool tainted), ("dirty", Json.bool dirty),
       ("fast_reject_reason", Json.str reason), ("resource_limit", Json.bool resourceLimit),
@@ -681,10 +724,11 @@ private def runElabExport (baseEnv : Environment) (j : Json) (rid? : Option Stri
     if wasCancelled then
       return mkElabEarlyResp rid? "cancelled" elapsedMs (cancelled := true) (tainted := obsTainted) (dirty := true)
     let errStr := ex.toString
-    let resLim := isResourceLimitMsg errStr
+    let limitKind? := detectResourceLimitKind? errStr
+    let resLim := limitKind?.isSome
     let errMsg := #[Json.mkObj [("severity", Json.str "error"), ("data", Json.str (truncateUtf8 errStr maxMessageDataBytes))]]
     return mkElabEarlyResp rid? (if resLim then "resource_limit" else "elab_exception") elapsedMs
-      (tainted := obsTainted) (dirty := true) (resourceLimit := resLim) (msgs := errMsg)
+      (tainted := obsTainted) (dirty := true) (resourceLimit := resLim) (msgs := errMsg) (limitKind? := limitKind?)
   | .ok (.ok syncRes) =>
     let finalTainted := obsTainted || syncRes.astTainted
     if wasCancelled then
@@ -697,12 +741,15 @@ private def runElabExport (baseEnv : Environment) (j : Json) (rid? : Option Stri
     let mut msgJsons : Array Json := #[]
     let mut hasError := false
     let mut hasResourceLimit := false
+    let mut limitKind? : Option String := none
     let mut hasSorryWarning := false
     for m in syncRes.messages.toList do
       let txt ← m.data.toString
       if m.severity == .error then
         hasError := true
-        if isResourceLimitMsg txt then hasResourceLimit := true
+        if let some lk := detectResourceLimitKind? txt then
+          hasResourceLimit := true
+          if limitKind?.isNone then limitKind? := some lk
       if m.severity == .warning && isSorryWarningText txt then hasSorryWarning := true
       if msgJsons.size < maxMessagesPerReply then msgJsons := msgJsons.push (messageToJson m txt)
 
@@ -778,7 +825,8 @@ private def runElabExport (baseEnv : Environment) (j : Json) (rid? : Option Stri
       ("prefix_reused_cmds", Json.num syncRes.reusedCmds), ("messages", Json.arr msgJsons),
       ("heartbeats", Json.num syncRes.heartbeats), ("actual_heartbeats", Json.num syncRes.actualHeartbeats),
       ("reused_heartbeats", Json.num syncRes.reusedHeartbeats), ("tier1_ms", Json.num elapsedMs)
-    ] ++ (match fastReject? with | some r => [("fast_reject_reason", Json.str r)] | none => []) ++ extra
+    ] ++ (match limitKind? with | some lk => [("limit_kind", Json.str lk)] | none => [])
+      ++ (match fastReject? with | some r => [("fast_reject_reason", Json.str r)] | none => []) ++ extra
 
     -- Defer dropping `finalCmdState` until after `out.flush` so RC teardown leaves the critical path.
     deferredDropRef.set (some finalCmdState)

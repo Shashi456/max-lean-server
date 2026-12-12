@@ -66,7 +66,11 @@ async def rl_get_target(
     problem_id: str, raw_request: Request,
     svc: RLCheckerService = Depends(get_rl_service), _: str | None = Depends(require_key),
 ) -> Response:
-    if (prob := await svc.get_or_hydrate_problem(problem_id)) is None:
+    try:
+        prob = await svc.get_or_hydrate_problem(problem_id)
+    except (RLServiceDrainingError, RuntimeError, RLWorkerError, asyncio.TimeoutError) as exc:
+        raise HTTPException(503, str(exc), headers=_RETRY_HDR) from exc
+    if prob is None:
         raise HTTPException(404, f"Unknown problem_id: {problem_id}")
     return fast_json_response(prob.to_summary(), headers=_pin_headers(raw_request, svc))
 
@@ -107,7 +111,7 @@ async def rl_check(
         raise HTTPException(409, str(exc)) from exc
     except RLBackpressureError as exc:
         raise HTTPException(429, str(exc), headers={"Retry-After": str(exc.retry_after_s)}) from exc
-    except (RLServiceDrainingError, RuntimeError) as exc:
+    except (RLServiceDrainingError, RuntimeError, RLWorkerError, asyncio.TimeoutError) as exc:
         raise HTTPException(503, str(exc), headers=_RETRY_HDR) from exc
     extra_hdrs = {
         "Server-Timing": f"total;dur={(time.perf_counter() - t0) * 1000.0:.2f}",
