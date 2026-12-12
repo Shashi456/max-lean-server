@@ -97,7 +97,14 @@ for mod in Protocol Exporter Tier1 Tier2 Register; do
   "$CC" "${CFLAGS[@]}" -c ".lake/build/ir/LeanRL/${mod}.c" -o ".lake/build/obj/${mod}.o"
 done
 
-"$HOST_CC" "${C_HOST_FLAGS[@]}" -c "c/kernel_hb_reset.c" -o ".lake/build/obj/kernel_hb_reset.o"
+# Verify C shim prototypes match Lean's generated C declarations for this toolchain
+"$HOST_CC" "${C_HOST_FLAGS[@]}" -Wall -Wextra -Werror -fsyntax-only -xc - <<EOF
+#include <lean/lean.h>
+$(grep -E '^lean_object\* lean_rl_(reset_kernel_heartbeat|read_stdin_line_bounded)\(' .lake/build/ir/LeanRL/Protocol.c .lake/build/ir/LeanRL/Tier2.c | sed 's/^[^:]*://')
+#include "c/kernel_hb_reset.c"
+EOF
+
+"$HOST_CC" "${C_HOST_FLAGS[@]}" -Wall -Wextra -Werror -c "c/kernel_hb_reset.c" -o ".lake/build/obj/kernel_hb_reset.o"
 "$CXX" -O2 -DNDEBUG -Wno-unused-command-line-argument -c "c/kernel_hb_reset_cpp.cpp" -o ".lake/build/obj/kernel_hb_reset_cpp.o"
 
 # Tier 1: interpreter + dynlib + emit-relocs (for optional BOLT on Linux)

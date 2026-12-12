@@ -23,11 +23,15 @@ def get_rl_service(request: Request) -> RLCheckerService:
     return cast(RLCheckerService, svc)
 
 
-def _pin_headers(request: Request, extra: dict[str, str] | None = None) -> dict[str, str] | None:
+def _pin_headers(request: Request, svc: RLCheckerService | None = None, extra: dict[str, str] | None = None) -> dict[str, str] | None:
     pins: dict[str, Any] = getattr(request.app.state, "health_pins", {})
+    fp = str(pins.get("fingerprint") or (svc.env_id if svc is not None else "") or "")
+    lv = str(pins.get("lean_version") or (svc.lean_version if svc is not None else "") or "")
+    env_id = str((svc.env_id if svc is not None else "") or pins.get("rl_env_id") or "")
     hdrs = {
-        **({"X-Leanpool-Fingerprint": str(pins["fingerprint"])} if pins.get("fingerprint") else {}),
-        **({"X-Lean-Version": str(pins["lean_version"])} if pins.get("lean_version") else {}),
+        **({"X-Leanpool-Fingerprint": fp} if fp else {}),
+        **({"X-Lean-Version": lv} if lv else {}),
+        **({"X-Lean-RL-Env-Id": env_id} if env_id else {}),
         **(extra or {}),
     }
     return hdrs or None
@@ -45,26 +49,26 @@ async def rl_register(
         raise HTTPException(422, str(exc)) from exc
     except (RuntimeError, RLWorkerError, asyncio.TimeoutError) as exc:
         raise HTTPException(503, str(exc)) from exc
-    return fast_json_response(prob.to_summary(), headers=_pin_headers(raw_request))
+    return fast_json_response(prob.to_summary(), headers=_pin_headers(raw_request, svc))
 
 
 @router.get("/targets")
 async def rl_list_targets(raw_request: Request, svc: RLCheckerService = Depends(get_rl_service), _: str | None = Depends(require_key)) -> Response:
-    return fast_json_response({"targets": svc.registry.list_summaries()}, headers=_pin_headers(raw_request))
+    return fast_json_response({"targets": svc.registry.list_summaries()}, headers=_pin_headers(raw_request, svc))
 
 
 @router.get("/targets/{problem_id}")
 async def rl_get_target(problem_id: str, raw_request: Request, svc: RLCheckerService = Depends(get_rl_service), _: str | None = Depends(require_key)) -> Response:
     if (prob := svc.registry.get(problem_id)) is None:
         raise HTTPException(404, f"Unknown problem_id: {problem_id}")
-    return fast_json_response(prob.to_summary(), headers=_pin_headers(raw_request))
+    return fast_json_response(prob.to_summary(), headers=_pin_headers(raw_request, svc))
 
 
 @router.delete("/targets/{problem_id}")
 async def rl_delete_target(problem_id: str, raw_request: Request, svc: RLCheckerService = Depends(get_rl_service), _: str | None = Depends(require_rl_admin_key)) -> Response:
     if not await svc.delete_problem(problem_id):
         raise HTTPException(404, f"Unknown problem_id: {problem_id}")
-    return fast_json_response({"deleted": True, "problem_id": problem_id}, headers=_pin_headers(raw_request))
+    return fast_json_response({"deleted": True, "problem_id": problem_id}, headers=_pin_headers(raw_request, svc))
 
 
 @router.post("/check", response_model=RLCheckResponse)
@@ -81,5 +85,5 @@ async def rl_check(
     except RuntimeError as exc:
         raise HTTPException(503, str(exc)) from exc
     wall_ms = (time.perf_counter() - t0) * 1000.0
-    payload = {"problem_id": prob.problem_id, "spec_digest": prob.spec_digest, "results": [r.model_dump() for r in results]}
-    return fast_json_response(payload, headers=_pin_headers(raw_request, {"Server-Timing": f"total;dur={wall_ms:.2f}"}))
+    payload = {"problem_id": prob.problem_id, "spec_digest": prob.spec_digest, "env_id": prob.env_id or svc.env_id, "results": [r.model_dump() for r in results]}
+    return fast_json_response(payload, headers=_pin_headers(raw_request, svc, {"Server-Timing": f"total;dur={wall_ms:.2f}"}))

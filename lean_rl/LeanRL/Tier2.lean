@@ -164,10 +164,13 @@ private def axiomValStructEq (a b : AxiomVal) : Bool :=
 private def isPreReplayForbiddenConst (n : Name) : Bool :=
   n == ``Lean.reduceBool || n == ``Lean.reduceNat || isNeverAllowedAxiom n
 
-private abbrev ReplayM := ReaderT (Std.HashMap Name ConstantInfo × USize × USize) (StateT ReplayState (Except ReplayError))
+private abbrev ReplayCtx :=
+  Std.HashMap Name ConstantInfo × Std.HashMap (List Name) (Array Name) × USize × USize
+
+private abbrev ReplayM := ReaderT ReplayCtx (StateT ReplayState (Except ReplayError))
 
 private def addDeclStrict (d : Declaration) : ReplayM Unit := do
-  let (_, maxHb, maxRec) ← read
+  let (_, _, maxHb, maxRec) ← read
   let st ← get
   match st.env.addDeclCore maxHb maxRec d (cancelTk? := none) with
   | .ok env' => set { st with env := env' }
@@ -177,7 +180,7 @@ private partial def replayConstantStrict (name : Name) : ReplayM Unit := do
   let st ← get
   if !st.remaining.contains name then
     return ()
-  let (deltaMap, _, _) ← read
+  let (deltaMap, recsByAll, _, _) ← read
   let some ci := deltaMap[name]? | throw (.invalidExport s!"missing_delta_const:{name}")
   match ci with
   | .inductInfo info =>
@@ -191,10 +194,8 @@ private partial def replayConstantStrict (name : Name) : ReplayM Unit := do
       familySet := familySet.insert (mkRecName a)
       for cn in iv.ctors do
         familySet := familySet.insert cn
-    for (rn, rci) in deltaMap.toList do
-      if let .recInfo rv := rci then
-        if rv.all == info.all then
-          familySet := familySet.insert rn
+    for rn in recsByAll[info.all]?.getD #[] do
+      familySet := familySet.insert rn
     let allInfos := allInfosRev.reverse
     for a in info.all do
       modify fun s => { s with remaining := s.remaining.erase a, pending := s.pending.insert a }
@@ -278,11 +279,16 @@ private def replayDeltaStrict (baseKEnv : Kernel.Environment)
   let clampedRec := Nat.max 64 (Nat.min maxRecDepth maxTier2RecDepth)
   let hbRaw : USize := (clampedHb * 1000).toUSize
   let recRaw : USize := clampedRec.toUSize
+  let mut recsByAll : Std.HashMap (List Name) (Array Name) := {}
+  for (n, ci) in deltaMap.toList do
+    if let .recInfo rv := ci then
+      let prev := recsByAll[rv.all]?.getD #[]
+      recsByAll := recsByAll.insert rv.all (prev.push n)
   let act : ReplayM Kernel.Environment := do
     for n in orderedNames do
       replayConstantStrict n
     let st ← get
-    let (dm, _, _) ← read
+    let (dm, _, _, _) ← read
     for cn in st.postponedCtors do
       match st.env.find? cn, dm[cn]? with
       | some (.ctorInfo generated), some (.ctorInfo supplied) =>
@@ -341,7 +347,7 @@ private def replayDeltaStrict (baseKEnv : Kernel.Environment)
       else if (st.env.find? n).isNone then
         throw (.rejected s!"missing_replayed_constant:{n}")
     return st.env
-  match (act.run (deltaMap, hbRaw, recRaw)).run { env := baseKEnv, remaining } with
+  match (act.run (deltaMap, recsByAll, hbRaw, recRaw)).run { env := baseKEnv, remaining } with
   | .ok (env', _) => return .ok env'
   | .error e => return .error e
 
@@ -610,6 +616,7 @@ private def validateSpecClosure (baseKEnv : Kernel.Environment) (spec : Register
       throw s!"target_collides_with_base:{t.name}"
     if targetSet.contains t.name then
       throw s!"duplicate_target:{t.name}"
+    validateTargetKindAdmissible spec.allowOpaque t.name t.kind
     targetSet := targetSet.insert t.name
 
   for oh in spec.openHoles do
@@ -617,6 +624,7 @@ private def validateSpecClosure (baseKEnv : Kernel.Environment) (spec : Register
       throw s!"open_hole_collides_with_base:{oh.name}"
     if targetSet.contains oh.name || openHoleSet.contains oh.name then
       throw s!"duplicate_open_hole:{oh.name}"
+    validateTargetKindAdmissible spec.allowOpaque oh.name oh.kind
     openHoleSet := openHoleSet.insert oh.name
 
   for ld in spec.lockedDefs do
@@ -652,6 +660,11 @@ private def validateSpecClosure (baseKEnv : Kernel.Environment) (spec : Register
       if !isCovered dep then
         throw s!"unconstrained_spec_dependency:{dep}"
 
+  let mut recCountByAll : Std.HashMap (List Name) Nat := {}
+  for rld in spec.lockedDefs do
+    if let .recInfo rv := rld then
+      recCountByAll := recCountByAll.insert rv.all (recCountByAll[rv.all]?.getD 0 + 1)
+
   for ld in spec.lockedDefs do
     for dep in collectConstantUsedNames ld do
       if !isCovered dep then
@@ -664,11 +677,7 @@ private def validateSpecClosure (baseKEnv : Kernel.Environment) (spec : Register
       let recName := mkRecName ld.name
       if !isCovered recName then throw s!"unconstrained_inductive_family:{recName}"
       if iv.numNested > 0 && iv.all.head? == some ld.name then
-        let mut famRecCount : Nat := 0
-        for rld in spec.lockedDefs do
-          if let .recInfo rv := rld then
-            if rv.all == iv.all then
-              famRecCount := famRecCount + 1
+        let famRecCount := recCountByAll[iv.all]?.getD 0
         if famRecCount < iv.all.length + iv.numNested then
           throw s!"unconstrained_nested_recursor_family:{ld.name}"
 
@@ -889,6 +898,7 @@ private def handleCheckDelta (baseKEnv : Kernel.Environment)
   return Json.mkObj fields
 
 private partial def loop (baseKEnv : Kernel.Environment) (baseImports : Array String)
+    (importedModNames : Array Name)
     (targetsRef : IO.Ref (Std.HashMap String RegisteredTarget))
     (baseCacheRef : IO.Ref (Std.HashMap Name (Array Name)))
     (reader : BoundedLineReader) (out : IO.FS.Stream) : IO Unit := do
@@ -896,11 +906,11 @@ private partial def loop (baseKEnv : Kernel.Environment) (baseImports : Array St
   | none => return ()
   | some (.error readErr) =>
     writeJsonLine out (mkErrorResp "invalid_export" readErr none)
-    loop baseKEnv baseImports targetsRef baseCacheRef reader out
+    loop baseKEnv baseImports importedModNames targetsRef baseCacheRef reader out
   | some (.ok rawLine) =>
     let line := rawLine.trimAscii.toString
     if line.isEmpty then
-      loop baseKEnv baseImports targetsRef baseCacheRef reader out
+      loop baseKEnv baseImports importedModNames targetsRef baseCacheRef reader out
     else
       let ridBest := extractRidBestEffort line
       let resp ← match precheckJsonLine line maxFrameBytes maxJsonNesting with
@@ -918,12 +928,19 @@ private partial def loop (baseKEnv : Kernel.Environment) (baseImports : Array St
             match op with
             | "ping" =>
               let nTargets := (← targetsRef.get).size
+              let wantPaths := (j.getObjValAs? Bool "include_olean_paths").toOption.getD false
+              let extraPaths ← if wantPaths then
+                pure [("olean_paths", ← collectImportedOLeanPathsJson importedModNames)]
+              else
+                pure []
               pure <| Json.mkObj ([
                 ("ok", Json.bool true),
                 ("op", Json.str "ping"),
                 ("base_imports", Json.arr (baseImports.map Json.str)),
-                ("registered_targets", Json.num nTargets)
-              ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
+                ("registered_targets", Json.num nTargets),
+                ("lean_version", Json.str Lean.versionString),
+                ("lean_githash", Json.str Lean.githash)
+              ] ++ extraPaths ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
             | "register_target" =>
               handleRegisterTarget baseKEnv targetsRef j rid?
             | "unregister_target" =>
@@ -939,7 +956,7 @@ private partial def loop (baseKEnv : Kernel.Environment) (baseImports : Array St
             | _ =>
               pure (mkErrorResp "invalid_export" s!"unknown_op:{op}" rid?)
       writeJsonLine out resp
-      loop baseKEnv baseImports targetsRef baseCacheRef reader out
+      loop baseKEnv baseImports importedModNames targetsRef baseCacheRef reader out
 
 def runMain (args : List String) : IO Unit := do
   if args.contains "--capabilities" then
@@ -961,13 +978,14 @@ def runMain (args : List String) : IO Unit := do
   let imports := parseImportsCsv importsCsv
   let baseEnv ← Lean.importModules imports Options.empty (trustLevel := 0)
     (plugins := #[]) (leakEnv := true) (loadExts := false) (level := .private)
+  let importedModNames := baseEnv.header.moduleNames
   let baseKEnv := baseEnv.toKernelEnv
   let targetsRef ← IO.mkRef ({} : Std.HashMap String RegisteredTarget)
   let baseCacheRef ← IO.mkRef ({} : Std.HashMap Name (Array Name))
   let reader ← mkBoundedLineReader (← IO.getStdin)
   let out ← IO.getStdout
   let baseImportNames := imports.map fun i => i.module.toString
-  loop baseKEnv baseImportNames targetsRef baseCacheRef reader out
+  loop baseKEnv baseImportNames importedModNames targetsRef baseCacheRef reader out
   IO.Process.exit 0
 
 end LeanRL.Tier2

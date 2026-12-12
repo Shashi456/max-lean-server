@@ -79,7 +79,7 @@ def resolve_static_health_pins(
     *, project_dir: Path, repl_path: Path, configured_lean_version: str, workspace_fingerprint: str,
     launch_spec: Any | None, server_version: str, default_options: dict[str, Any] | None = None,
     header_alias_mode: str = "mathlib-first-closure", profile: str = "throughput",
-    cache_enabled: bool = True, singleflight_enabled: bool = True,
+    cache_enabled: bool = True, singleflight_enabled: bool = True, rl_env_id: str | None = None,
 ) -> dict[str, Any]:
     lean_toolchain = configured_lean_version or "unknown"
     if (tc_file := project_dir / "lean-toolchain").is_file():
@@ -122,6 +122,7 @@ def resolve_static_health_pins(
         "project": {"name": project_dir.name or "workspace", "kind": "mathlib" if (project_dir / "Mathlib.lean").is_file() else "lake-project", "git_sha": project_git_sha, "mathlib_rev": mathlib_rev, "workspace_fingerprint": workspace_fingerprint, "lake_lean_options": lake_opts},
         "repl": {"kind": "patched-repl" if cap_tags else "stock-repl", "git_sha": repl_git_sha, "protocol": protocol, "native_tactics_sha": native_tactics_sha},
         "defaults": {"profile": norm_profile, "options": dict(default_options or {}), "import_policy": "exact", "header_alias": header_alias_mode, "strict_imports": True},
+        **({"rl_env_id": rl_env_id} if rl_env_id else {}),
     }
     fingerprint = f"b2b128:{hashlib.blake2b(json.dumps(pins_core, sort_keys=True).encode('utf-8'), digest_size=16).hexdigest()}"
     return {
@@ -129,6 +130,7 @@ def resolve_static_health_pins(
         "lean_version": lean_version, "lean_toolchain": lean_toolchain, "mathlib_rev": mathlib_rev,
         "project_dir": str(project_dir), "project_git_sha": project_git_sha, "repl_bin": str(repl_path),
         "repl_version": repl_version, "workspace_fingerprint": workspace_fingerprint, "fingerprint": fingerprint,
+        **({"rl_env_id": rl_env_id} if rl_env_id else {}),
         "profile": norm_profile, "cache_enabled": cache_enabled, "singleflight_enabled": singleflight_enabled,
         "lake_lean_options": lake_opts, "protocol": protocol, "pins": {"fingerprint": fingerprint, **pins_core},
         "capabilities": {
@@ -230,23 +232,39 @@ class AsyncJsonlTelemetrySink:
         return {"enabled": True, "path": str(self.path), "enqueued": self.enqueued_total, "flushed": self.flushed_total, "dropped": self.dropped_total, "queue_len": len(self._queue)}
 
 
-def _compute_lifecycle_state(mgr: Any | None) -> tuple[str, str, int, list[str]]:
+def _compute_lifecycle_state(mgr: Any | None, rl_svc: Any | None = None) -> tuple[str, str, int, list[str]]:
     if mgr is None:
-        return "ok", "ready", 200, []
-    if getattr(mgr, "_shutting_down", False):
+        st, state, code, reasons = "ok", "ready", 200, []
+    elif getattr(mgr, "_shutting_down", False):
         return "draining", "draining", 503, []
-    pool_ready = bool(mgr.pool_ready)
-    if not pool_ready and (mgr._tier1_bg_inflight + mgr._tier1_fg_inflight + mgr._standby_warming + mgr._tier2a_warming) > 0:
-        return "starting", "starting", 503, []
-    if not pool_ready and (mgr.tier1_min == 0 or mgr.prewarm_configured or mgr.metrics.warmup_failures_total > 0 or not mgr._tier1_free_ranks):
-        return "unhealthy", "unhealthy", 503, ["tier1_unavailable"]
-    degraded = [
-        *(["standby_empty"] if (mgr.standby_target > 0 and not mgr._standby_free and mgr.wave2_settled) else []),
-        *(["queue_saturated"] if mgr._queued_snippets >= int(mgr.max_queued_snippets * 0.9) else []),
-    ]
-    if not mgr.wave2_settled:
-        return "ok", "warming", 200, degraded
-    return ("ok", "degraded", 200, degraded) if degraded else ("ok", "ready", 200, [])
+    else:
+        pool_ready = bool(mgr.pool_ready)
+        if not pool_ready and (mgr._tier1_bg_inflight + mgr._tier1_fg_inflight + mgr._standby_warming + mgr._tier2a_warming) > 0:
+            st, state, code, reasons = "starting", "starting", 503, []
+        elif not pool_ready and (mgr.tier1_min == 0 or mgr.prewarm_configured or mgr.metrics.warmup_failures_total > 0 or not mgr._tier1_free_ranks):
+            st, state, code, reasons = "unhealthy", "unhealthy", 503, ["tier1_unavailable"]
+        else:
+            degraded = [
+                *(["standby_empty"] if (mgr.standby_target > 0 and not mgr._standby_free and mgr.wave2_settled) else []),
+                *(["queue_saturated"] if mgr._queued_snippets >= int(mgr.max_queued_snippets * 0.9) else []),
+            ]
+            if not mgr.wave2_settled:
+                st, state, code, reasons = "ok", "warming", 200, degraded
+            elif degraded:
+                st, state, code, reasons = "ok", "degraded", 200, degraded
+            else:
+                st, state, code, reasons = "ok", "ready", 200, []
+
+    if rl_svc is not None and getattr(rl_svc, "enabled", False):
+        rl_ready, rl_state, rl_reasons = rl_svc.readiness_state()
+        if not rl_ready:
+            merged_reasons = [*reasons, *rl_reasons]
+            if rl_state == "draining":
+                return "draining", "draining", 503, merged_reasons
+            if rl_state == "starting":
+                return ("unhealthy", "unhealthy", 503, merged_reasons) if state == "unhealthy" else ("starting", "starting", 503, merged_reasons)
+            return "unhealthy", "unhealthy", 503, merged_reasons
+    return st, state, code, reasons
 
 
 @health_router.get("/health/live")
@@ -256,8 +274,14 @@ async def get_health_live() -> Response:
 
 @health_router.get("/health/ready")
 async def get_health_ready(request: Request) -> Response:
-    st, state, code, reasons = _compute_lifecycle_state(getattr(request.app.state, "manager", None))
-    return fast_json_response({"status": st, "state": state, "degraded_reasons": reasons}, status_code=code, headers={"Retry-After": "1"} if code == 503 else None)
+    mgr = getattr(request.app.state, "manager", None)
+    rl_svc = getattr(request.app.state, "rl_service", None)
+    st, state, code, reasons = _compute_lifecycle_state(mgr, rl_svc)
+    rl_ready = rl_svc.readiness_state()[0] if (rl_svc is not None and getattr(rl_svc, "enabled", False)) else None
+    payload: dict[str, Any] = {"status": st, "state": state, "degraded_reasons": reasons}
+    if rl_ready is not None:
+        payload["rl_ready"] = rl_ready
+    return fast_json_response(payload, status_code=code, headers={"Retry-After": "1"} if code == 503 else None)
 
 
 @health_router.get("/api/info")
@@ -275,7 +299,7 @@ async def get_health(request: Request) -> Response:
     st = request.app.state
     pins: dict[str, Any] = getattr(st, "health_pins", {})
     mgr, rl_svc = getattr(st, "manager", None), getattr(st, "rl_service", None)
-    status_str, state, code, degraded = _compute_lifecycle_state(mgr)
+    status_str, state, code, degraded = _compute_lifecycle_state(mgr, rl_svc)
     warm_headers = mgr.warm_headers_list() if mgr is not None else []
     capacity = (
         {
@@ -455,18 +479,20 @@ def create_app(cfg: Settings, launch_spec_override: Any | None = None, rl_servic
             singleflight_enabled=os.environ.get("LEAN_SERVER_SINGLEFLIGHT", "1").strip().lower() not in ENV_OFF_TOKENS,
         )
         manager = Manager(max_repls=cfg.max_repls, max_repl_uses=cfg.max_repl_uses, max_repl_mem=cfg.max_repl_mem, init_repls=cfg.init_repls, max_wait=cfg.max_wait, launch_spec=launch_spec)
-        health_pins = resolve_static_health_pins(
-            project_dir=cfg.project_dir, repl_path=cfg.repl_path, configured_lean_version=cfg.lean_version,
-            workspace_fingerprint=workspace_fp, launch_spec=launch_spec, server_version=__version__,
-            default_options=manager.default_options, header_alias_mode=manager.header_alias_mode,
-            profile=manager.profile, cache_enabled=cache.cache_enabled, singleflight_enabled=cache.singleflight_enabled,
-        )
         rl_enabled = os.environ.get("LEAN_RL_ENABLED", "1").strip().lower() not in ENV_OFF_TOKENS
         rl_service: RLCheckerService | None = rl_service_override if rl_service_override is not None else (
             RLCheckerService(
                 repo_root=BASE_DIR, project_dir=cfg.project_dir, lean_version=cfg.lean_version,
                 launch_spec=launch_spec, mathlib_closure_modules=manager.mathlib_closure_modules,
+                closure_provider=lambda: manager.mathlib_closure_modules,
             ) if rl_enabled else None
+        )
+        health_pins = resolve_static_health_pins(
+            project_dir=cfg.project_dir, repl_path=cfg.repl_path, configured_lean_version=cfg.lean_version,
+            workspace_fingerprint=workspace_fp, launch_spec=launch_spec, server_version=__version__,
+            default_options=manager.default_options, header_alias_mode=manager.header_alias_mode,
+            profile=manager.profile, cache_enabled=cache.cache_enabled, singleflight_enabled=cache.singleflight_enabled,
+            rl_env_id=(rl_service.env_id if (rl_service is not None and rl_service.enabled) else None),
         )
         telemetry_sink: AsyncJsonlTelemetrySink | None = None
         try:
@@ -481,6 +507,13 @@ def create_app(cfg: Settings, launch_spec_override: Any | None = None, rl_servic
             if rl_service is not None and rl_service.enabled:
                 rl_service.mathlib_closure_modules = frozenset(manager.mathlib_closure_modules)
                 await rl_service.start()
+                app.state.health_pins = resolve_static_health_pins(
+                    project_dir=cfg.project_dir, repl_path=cfg.repl_path, configured_lean_version=cfg.lean_version,
+                    workspace_fingerprint=workspace_fp, launch_spec=launch_spec, server_version=__version__,
+                    default_options=manager.default_options, header_alias_mode=manager.header_alias_mode,
+                    profile=manager.profile, cache_enabled=cache.cache_enabled, singleflight_enabled=cache.singleflight_enabled,
+                    rl_env_id=rl_service.env_id,
+                )
             yield
         finally:
             if rl_service is not None:

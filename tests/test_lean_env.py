@@ -1,27 +1,28 @@
-"""Local unit tests for lean_env.py and stage_oleans_tmpfs.py (v2.0)."""
+"""Local unit tests for lean_env.py and OS setup script."""
 
 from __future__ import annotations
 
-import json
+import hashlib
 import os
+from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 import time
-from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "server"))
 
 from lean_env import (
     DEFAULT_STREAM_READER_LIMIT,
-    apply_tmpfs_olean_mirror,
     build_bwrap_prefix,
     compute_workspace_fingerprint,
     discover_cpu_topology,
     parse_cpu_list,
     probe_repl_capabilities,
+    resolve_hugetext_path,
+    verify_hugetext_binary,
 )
-from stage_oleans_tmpfs import is_lean_artifact
 
 
 def test_parse_cpu_list() -> None:
@@ -60,7 +61,6 @@ def test_epyc_9b45_topology_striping() -> None:
         assert plan.cpu_pool_order[:47] == plan.physical_worker_cpus
         assert plan.cpu_pool_order[47:] == plan.smt_worker_cpus
 
-        # Respect effective cpuset subset (e.g. only CCD 1)
         sub_plan = discover_cpu_topology(str(root), allowed_cpus=set(range(8, 16)) | set(range(56, 64)))
         assert sub_plan.orchestrator_cpu == 8
         assert sub_plan.housekeeping_cpu == 56
@@ -68,8 +68,7 @@ def test_epyc_9b45_topology_striping() -> None:
         assert len(sub_plan.smt_worker_cpus) == 7
 
 
-def test_tmpfs_fingerprint_and_ir_guard() -> None:
-    """Switching lean-toolchain or omitting IR siblings invalidates tmpfs mirror."""
+def test_workspace_fingerprint_tracks_toolchain_and_artifacts() -> None:
     with tempfile.TemporaryDirectory() as td:
         base = Path(td)
         proj = base / "mathlib4"
@@ -78,44 +77,66 @@ def test_tmpfs_fingerprint_and_ir_guard() -> None:
         (proj / "lake-manifest.json").write_text('{"version": 1}\n')
         repl = base / "repl"
         repl.write_bytes(b"ELF")
-        orig_lib = base / "orig_build"
-        orig_lib.mkdir()
-        tmpfs_dir = base / "tmpfs_oleans"
-        tmpfs_lib = tmpfs_dir / "lib0"
-        tmpfs_lib.mkdir(parents=True)
 
         fp1 = compute_workspace_fingerprint(str(proj), str(repl))
-        env = {"LEAN_PATH": str(orig_lib.resolve())}
-
-        # Missing includes_ir_siblings must be rejected (partial overlay guard)
-        (tmpfs_dir / "manifest.json").write_text(
-            json.dumps({
-                "workspace_fingerprint": fp1,
-                "lean_path_map": {str(orig_lib.resolve()): str(tmpfs_lib.resolve())},
-            })
-        )
-        _, active_partial = apply_tmpfs_olean_mirror(env, str(tmpfs_dir), fp1)
-        assert active_partial is False
-
-        # Complete manifest succeeds
-        (tmpfs_dir / "manifest.json").write_text(
-            json.dumps({
-                "workspace_fingerprint": fp1,
-                "includes_ir_siblings": True,
-                "lean_path_map": {str(orig_lib.resolve()): str(tmpfs_lib.resolve())},
-            })
-        )
-        env_ok, active = apply_tmpfs_olean_mirror(env, str(tmpfs_dir), fp1)
-        assert active is True
-        assert env_ok["LEAN_PATH"] == str(tmpfs_lib.resolve())
-
-        # Version switch invalidates immediately
         (proj / "lean-toolchain").write_text("leanprover/lean4:v4.35.0\n")
         fp2 = compute_workspace_fingerprint(str(proj), str(repl))
         assert fp2 != fp1
-        env_fallback, active2 = apply_tmpfs_olean_mirror(env, str(tmpfs_dir), fp2)
-        assert active2 is False
-        assert env_fallback["LEAN_PATH"] == str(orig_lib.resolve())
+
+
+def test_hugetext_sidecar_binds_src_and_bin_digests() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td).resolve()
+        src = base / "repl"
+        hdir = base / "huge"
+        hdir.mkdir()
+        staged = hdir / "repl"
+        sidecar = hdir / "repl.src_b2b"
+
+        src.write_bytes(b"SOURCE_V1")
+        staged.write_bytes(b"BOLTED_V1")
+        os.chmod(src, 0o755)
+        os.chmod(staged, 0o755)
+        src_b2b = hashlib.blake2b(src.read_bytes(), digest_size=16).hexdigest()
+        bin_b2b = hashlib.blake2b(staged.read_bytes(), digest_size=16).hexdigest()
+
+        # Legacy single-token sidecar is rejected when bin differs from source
+        sidecar.write_text(f"{src_b2b}\n", encoding="ascii")
+        assert verify_hugetext_binary(staged, src_path=src) is False
+        resolved_legacy, ok_legacy = resolve_hugetext_path(str(src), str(hdir), require_exec=True)
+        # Auto-stage overwrites with exact copy unless disabled
+        old_auto = os.environ.get("LEAN_SERVER_HUGETEXT_AUTO_STAGE")
+        os.environ["LEAN_SERVER_HUGETEXT_AUTO_STAGE"] = "0"
+        try:
+            staged.write_bytes(b"BOLTED_V1")
+            sidecar.write_text(f"{src_b2b}\n", encoding="ascii")
+            _, ok_legacy = resolve_hugetext_path(str(src), str(hdir), require_exec=True)
+            assert ok_legacy is False
+
+            # Valid (src_b2b, bin_b2b) pair is accepted
+            sidecar.write_text(f"{src_b2b} {bin_b2b}\n", encoding="ascii")
+            assert verify_hugetext_binary(staged, src_path=src) is True
+            resolved_ok, ok_pair = resolve_hugetext_path(str(src), str(hdir), require_exec=True)
+            assert ok_pair is True
+            assert Path(resolved_ok).resolve() == staged
+
+            # Tampering staged binary invalidates sidecar (prevents A->B->A rollback mismatch)
+            staged.write_bytes(b"BOLTED_V2_MISMATCH")
+            assert verify_hugetext_binary(staged, src_path=src) is False
+            _, ok_bad_bin = resolve_hugetext_path(str(src), str(hdir), require_exec=True)
+            assert ok_bad_bin is False
+
+            # Changing source invalidates sidecar even when bin_b2b matches
+            staged.write_bytes(b"BOLTED_V1")
+            src.write_bytes(b"SOURCE_V2")
+            assert verify_hugetext_binary(staged, src_path=src) is False
+            _, ok_bad_src = resolve_hugetext_path(str(src), str(hdir), require_exec=True)
+            assert ok_bad_src is False
+        finally:
+            if old_auto is None:
+                os.environ.pop("LEAN_SERVER_HUGETEXT_AUTO_STAGE", None)
+            else:
+                os.environ["LEAN_SERVER_HUGETEXT_AUTO_STAGE"] = old_auto
 
 
 def test_probe_does_not_hang_stock_repl() -> None:
@@ -151,9 +172,9 @@ def test_probe_detects_patched_ndjson_two_exchange() -> None:
             "            continue\n"
             "        req = json.loads(line)\n"
             "        if req.get('ephemeral') and 'env' in req:\n"
-            "            print(json.dumps({'env': req['env']}))\n"
+            "            print(json.dumps({'env': req['env']}), flush=True)\n"
             "        else:\n"
-            "            print(json.dumps({'env': idx}))\n"
+            "            print(json.dumps({'env': idx}), flush=True)\n"
             "            idx += 1\n"
             "    sys.exit(0)\n"
         )
@@ -165,17 +186,18 @@ def test_probe_detects_patched_ndjson_two_exchange() -> None:
         assert caps.leak_env is True
 
 
-def test_artifact_suffixes_include_ir_sig() -> None:
-    for fn in ("Foo.olean", "Foo.olean.server", "Foo.olean.private", "Foo.ilean", "Foo.ir", "Foo.ir.sig"):
-        assert is_lean_artifact(fn), fn
-    assert not is_lean_artifact("Foo.lean")
+def test_stream_limit_and_setup_os_script_hygiene() -> None:
     assert DEFAULT_STREAM_READER_LIMIT == 16 * 1024 * 1024
+    setup_os = Path(__file__).resolve().parent.parent / "scripts" / "setup_os.sh"
+    text = setup_os.read_text(encoding="utf-8")
+    assert "stage_oleans_tmpfs" not in text
+    res = subprocess.run(["bash", "-n", str(setup_os)], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
 
 
 def test_probe_detects_rid_and_heartbeats_and_rejects_liar() -> None:
     """Live 2-exchange probe verifies `ephemeral`, `rid` echo & `heartbeats` rather than trusting `--capabilities`."""
     with tempfile.TemporaryDirectory() as td:
-        # Honest Step 6 REPL
         honest = Path(td) / "honest_repl.py"
         honest.write_text(
             f"#!{sys.executable}\n"
@@ -192,7 +214,7 @@ def test_probe_detects_rid_and_heartbeats_and_rejects_liar() -> None:
             "        if not (req.get('ephemeral') and 'env' in req): idx += 1\n"
             "        out = {'env': env_out, 'heartbeats': 1234 + idx}\n"
             "        if 'rid' in req: out['rid'] = req['rid']\n"
-            "        print(json.dumps(out))\n"
+            "        print(json.dumps(out), flush=True)\n"
             "    sys.exit(0)\n"
         )
         os.chmod(honest, stat.S_IRWXU)
@@ -203,7 +225,6 @@ def test_probe_detects_rid_and_heartbeats_and_rejects_liar() -> None:
         assert caps.rid_echo is True
         assert caps.heartbeats is True
 
-        # Lying REPL advertises ephemeral/rid/heartbeats in --capabilities but ignores them on wire
         liar = Path(td) / "liar_repl.py"
         liar.write_text(
             f"#!{sys.executable}\n"
@@ -216,7 +237,7 @@ def test_probe_detects_rid_and_heartbeats_and_rejects_liar() -> None:
             "    for line in sys.stdin:\n"
             "        if not line.strip(): continue\n"
             "        json.loads(line)\n"
-            "        print(json.dumps({'env': idx}))\n"
+            "        print(json.dumps({'env': idx}), flush=True)\n"
             "        idx += 1\n"
             "    sys.exit(0)\n"
         )
@@ -259,8 +280,8 @@ def test_build_bwrap_prefix() -> None:
         assert "--die-with-parent" in cmd
         assert cmd[-3:] == ["--chdir", str(proj), "--"]
         for expected in (str(sysroot), str(repl_dir), str(proj), str(lp1), str(ld1)):
-            assert cmd.count(expected) == 2 or expected == str(proj)  # ro-bind src dst (+ chdir for proj)
-        assert cmd.count(str(lp1)) == 2  # deduplicated
+            assert cmd.count(expected) == 2 or expected == str(proj)
+        assert cmd.count(str(lp1)) == 2
 
         cmd_nopid = build_bwrap_prefix(
             str(proj),
@@ -277,10 +298,11 @@ def test_build_bwrap_prefix() -> None:
 if __name__ == "__main__":
     test_parse_cpu_list()
     test_epyc_9b45_topology_striping()
-    test_tmpfs_fingerprint_and_ir_guard()
+    test_workspace_fingerprint_tracks_toolchain_and_artifacts()
+    test_hugetext_sidecar_binds_src_and_bin_digests()
     test_probe_does_not_hang_stock_repl()
     test_probe_detects_patched_ndjson_two_exchange()
-    test_artifact_suffixes_include_ir_sig()
+    test_stream_limit_and_setup_os_script_hygiene()
     test_probe_detects_rid_and_heartbeats_and_rejects_liar()
     test_build_bwrap_prefix()
-    print("ALL lean_env + stage_oleans_tmpfs tests passed (8/8)")
+    print("ALL lean_env tests passed (9/9)")

@@ -6,6 +6,8 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 import hashlib
+import heapq
+import json
 import os
 from pathlib import Path
 import re
@@ -13,7 +15,7 @@ import shutil
 import signal
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 
 try:
     import psutil
@@ -24,7 +26,7 @@ from .header_parser import parse_lean_snippet
 from .lean_env import ALLOWED_BASE_ENV_KEYS, DEFAULT_MIMALLOC_ENV, build_bwrap_prefix, safe_close_fds, verify_hugetext_binary
 from .manager import splitmix64
 from .rl_models import DEFAULT_ALLOWED_AXIOMS, RLCandidateIn, RLCheckItemResult, RLCheckRequest, RLOutcome, RLRegisterRequest
-from .rl_registry import RegisteredProblem, TargetRegistry, compute_spec_digest
+from .rl_registry import RegisteredProblem, TargetRegistry, compute_spec_digest, normalize_effective_options
 from .settings import ENV_OFF_TOKENS, dumps_bytes, loads_bytes, logger
 
 MAX_EXPORT_BYTES = 16 * 1024 * 1024
@@ -233,6 +235,102 @@ def _build_tier1_env(launch_spec: Any | None, lean_version: str) -> dict[str, st
     return env
 
 
+def _sha256_file(path: Path | None) -> str:
+    if path is None:
+        return ""
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            while chunk := fh.read(1024 * 1024):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return ""
+
+
+def _hash_single_file_cached(path: Path, cache: dict[tuple[str, int, int], str]) -> str:
+    try:
+        real_p = os.path.realpath(path)
+        st = os.stat(real_p)
+    except OSError:
+        return ""
+    key = (real_p, st.st_size, st.st_mtime_ns)
+    if (cached := cache.get(key)) is not None:
+        return cached
+    h = hashlib.blake2b(digest_size=16)
+    try:
+        with open(real_p, "rb") as fh:
+            while chunk := fh.read(1024 * 1024):
+                h.update(chunk)
+        dig = h.hexdigest()
+    except OSError:
+        return ""
+    cache[key] = dig
+    return dig
+
+
+def _hash_olean_bundle(path_str: str, cache: dict[tuple[str, int, int], str]) -> str:
+    if not path_str:
+        return ""
+    base = Path(path_str)
+    parts: list[str] = []
+    for suf in ("", ".private", ".server"):
+        p = Path(f"{base}{suf}") if suf else base
+        if p.is_file():
+            parts.append(f"{suf}:{_hash_single_file_cached(p, cache)}")
+    return "|".join(parts)
+
+
+def _resolve_base_import_oleans(base_imports: tuple[str, ...], env: dict[str, str], project_dir: Path) -> list[tuple[str, str]]:
+    roots: list[Path] = []
+    for raw in env.get("LEAN_PATH", "").split(":"):
+        if raw.strip():
+            roots.append(Path(raw.strip()))
+    roots.append(project_dir / ".lake" / "build" / "lib" / "lean")
+    if sysroot := env.get("LEAN_SYSROOT", "").strip():
+        roots.append(Path(sysroot) / "lib" / "lean")
+    out: list[tuple[str, str]] = []
+    for mod in base_imports:
+        rel = Path(*mod.split(".")).with_suffix(".olean")
+        found = ""
+        for root in roots:
+            cand = root / rel
+            if cand.is_file():
+                found = str(cand.resolve())
+                break
+        out.append((mod, found))
+    return out
+
+
+def _compute_rl_env_id(
+    *,
+    lean_version: str,
+    lean_githash: str,
+    tier2_sha256: str,
+    register_sha256: str,
+    base_imports: tuple[str, ...],
+    olean_paths: list[tuple[str, str]],
+    hash_cache: dict[tuple[str, int, int], str],
+) -> tuple[str, str]:
+    closure_h = hashlib.blake2b(digest_size=16)
+    for mod_name, path_str in sorted(olean_paths):
+        bundle = _hash_olean_bundle(path_str, hash_cache)
+        entry = f"{mod_name}={bundle}\n".encode("utf-8")
+        closure_h.update(len(entry).to_bytes(4, "little") + entry)
+    olean_closure_digest = closure_h.hexdigest()
+    manifest = {
+        "schema": "lean_rl_env/1",
+        "lean_version": lean_version,
+        "lean_githash": lean_githash,
+        "tier2_sha256": tier2_sha256,
+        "register_sha256": register_sha256,
+        "base_imports": list(base_imports),
+        "olean_closure": olean_closure_digest,
+    }
+    raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return "b2b128:" + hashlib.blake2b(raw, digest_size=16).hexdigest(), olean_closure_digest
+
+
 def _discover_rl_bins(repo_root: Path) -> tuple[Path | None, Path | None, Path | None]:
     default_dir = repo_root / "lean_rl" / ".lake" / "build" / "bin"
     use_huge = os.environ.get("LEAN_RL_USE_HUGETEXT", "1").strip().lower() not in ENV_OFF_TOKENS
@@ -241,9 +339,10 @@ def _discover_rl_bins(repo_root: Path) -> tuple[Path | None, Path | None, Path |
     def _resolve(env_key: str, name: str) -> Path | None:
         if raw := os.environ.get(env_key, "").strip():
             return p if ((p := Path(raw)).is_file() and os.access(p, os.X_OK)) else None
-        if use_huge and huge_dir.is_dir() and verify_hugetext_binary(hp := huge_dir / name):
+        src_p = default_dir / name
+        if use_huge and huge_dir.is_dir() and verify_hugetext_binary(hp := huge_dir / name, src_path=src_p if src_p.is_file() else None):
             return hp
-        return p if ((p := default_dir / name).is_file() and os.access(p, os.X_OK)) else None
+        return src_p if (src_p.is_file() and os.access(src_p, os.X_OK)) else None
 
     return _resolve("LEAN_RL_TIER1_BIN", "leancheck_tier1"), _resolve("LEAN_RL_TIER2_BIN", "leancheck_tier2"), _resolve("LEAN_RL_REGISTER_BIN", "leancheck_register")
 
@@ -286,13 +385,13 @@ class RLSubprocessWorker:
         self, *, role: str, bin_path: Path, base_imports: tuple[str, ...], env: dict[str, str],
         cwd: str | None = None, use_leak_env: bool = False, use_result_fd: bool = False, use_cancel_fd: bool = False,
         use_bwrap: bool = False, bwrap_required: bool = False, project_dir: str | None = None,
-        is_burst: bool = False, worker_id: int = 0, load_dynlibs: tuple[str, ...] = (),
+        is_burst: bool = False, worker_id: int = 0, slot_id: int | None = None, load_dynlibs: tuple[str, ...] = (),
         prefix_cache_docs: int | None = None, cpu_affinity: tuple[int, ...] | None = None,
     ) -> None:
         self.role, self.bin_path, self.base_imports, self.env, self.cwd = role, bin_path, base_imports, env, cwd
         self.use_leak_env, self.use_result_fd, self.use_cancel_fd = use_leak_env, use_result_fd, use_cancel_fd
         self.use_bwrap, self.bwrap_required, self.project_dir = use_bwrap, bwrap_required, project_dir
-        self.is_burst, self.worker_id, self.load_dynlibs = is_burst, worker_id, load_dynlibs
+        self.is_burst, self.worker_id, self.slot_id, self.load_dynlibs = is_burst, worker_id, slot_id, load_dynlibs
         self.prefix_cache_docs, self.cpu_affinity = prefix_cache_docs, cpu_affinity
 
         self.proc: asyncio.subprocess.Process | None = None
@@ -305,7 +404,10 @@ class RLSubprocessWorker:
         self._stderr_tail: deque[bytes] = deque(maxlen=16)
         self.last_rid: str | None = None
         self.last_scope_key: str | None = None
-        self._closed = self.protocol_violation = False
+        self._closed = self.protocol_violation = self._retired = self._slot_released = False
+        self.lean_version: str = ""
+        self.lean_githash: str = ""
+        self.olean_paths: list[tuple[str, str]] = []
         self.synced_targets: dict[str, str] = {}
         self.pending_unregisters: set[str] = set()
 
@@ -313,7 +415,7 @@ class RLSubprocessWorker:
     def is_alive(self) -> bool:
         return not self._closed and self.proc is not None and self.proc.returncode is None
 
-    async def start(self, startup_timeout: float = 60.0) -> None:
+    async def start(self, startup_timeout: float = 60.0, *, include_olean_paths: bool = False) -> None:
         loop = asyncio.get_running_loop()
         self._closed = self.protocol_violation = False
         self.last_scope_key = None
@@ -401,9 +503,22 @@ class RLSubprocessWorker:
         if self.proc.stderr is not None:
             self._drain_tasks.append(loop.create_task(self._drain_stream(self.proc.stderr, keep_tail=True)))
 
-        pong = await self.request({"op": "ping"}, timeout=startup_timeout, expected_op="ping")
+        ping_payload: dict[str, Any] = {"op": "ping"}
+        if include_olean_paths:
+            ping_payload["include_olean_paths"] = True
+        pong = await self.request(ping_payload, timeout=startup_timeout, expected_op="ping")
         if not pong.get("ok"):
             raise RLWorkerError(f"{self.role} ping failed: {pong}")
+        if isinstance(lv := pong.get("lean_version"), str):
+            self.lean_version = lv
+        if isinstance(gh := pong.get("lean_githash"), str):
+            self.lean_githash = gh
+        if isinstance(raw_paths := pong.get("olean_paths"), list):
+            self.olean_paths = [
+                (str(item[0]), str(item[1]))
+                for item in raw_paths
+                if isinstance(item, list) and len(item) >= 2
+            ]
 
     async def _drain_stream(self, stream: asyncio.StreamReader, *, keep_tail: bool) -> None:
         try:
@@ -540,6 +655,7 @@ class RLCheckerService:
         tier1_bin: Path | None = None, tier2_bin: Path | None = None, register_bin: Path | None = None,
         tier1_workers: int | None = None, tier2_workers: int | None = None,
         mathlib_closure_modules: frozenset[str] | set[str] | None = None,
+        closure_provider: Callable[[], frozenset[str]] | None = None,
     ) -> None:
         self.repo_root, self.project_dir, self.lean_version, self.launch_spec = repo_root, project_dir, lean_version, launch_spec
         if base_imports:
@@ -551,6 +667,7 @@ class RLCheckerService:
         else:
             self.base_imports = ("Init",)
         self.mathlib_closure_modules: frozenset[str] = frozenset(mathlib_closure_modules or ())
+        self._closure_provider = closure_provider
 
         disc_t1, disc_t2, disc_reg = _discover_rl_bins(repo_root)
         self.tier1_bin, self.tier2_bin, self.register_bin = tier1_bin or disc_t1, tier2_bin or disc_t2, register_bin or disc_reg
@@ -578,21 +695,50 @@ class RLCheckerService:
         self.tier1_max_rss_kb = int(os.environ.get("LEAN_RL_TIER1_MAX_RSS_MB", str(4096 if "Mathlib" in self.base_imports else 1536))) * 1024
         self.startup_timeout = float(os.environ.get("LEAN_RL_STARTUP_TIMEOUT_S", "90"))
 
+        self._tier2_sha256 = _sha256_file(self.tier2_bin)
+        self._register_sha256 = _sha256_file(self.register_bin)
+        self._olean_hash_cache: dict[tuple[str, int, int], str] = {}
+        self._lean_githash = ""
+        self._imported_modules_closure: frozenset[str] = frozenset()
+        self._env_id_verified = False
+        base_oleans = _resolve_base_import_oleans(self.base_imports, self.stock_env, self.project_dir)
+        self.env_id, self._olean_closure_digest = _compute_rl_env_id(
+            lean_version=self.lean_version, lean_githash="", tier2_sha256=self._tier2_sha256,
+            register_sha256=self._register_sha256, base_imports=self.base_imports,
+            olean_paths=base_oleans, hash_cache=self._olean_hash_cache,
+        )
+
         self.registry = TargetRegistry()
         self.metrics = RLMetrics()
-        self._started = self._closing = False
+        self._started = self._starting = self._closing = False
+        self._startup_errors: dict[str, str] = {}
+        self._prewarm_t1 = 0
+        self._prewarm_t2 = 0
         self._reg_lock = asyncio.Lock()
         self._reg_worker: RLSubprocessWorker | None = None
 
         self._t1_idle: list[RLSubprocessWorker] = []
         self._t1_cond = asyncio.Condition()
         self._t1_next_id = self._t2_next_id = 0
+        self._t1_free_slots: list[int] = list(range(max(0, self.tier1_max)))
+        self._t2_free_slots: list[int] = list(range(max(0, self.tier2_max)))
+        heapq.heapify(self._t1_free_slots)
+        heapq.heapify(self._t2_free_slots)
         self._worker_cpus: tuple[int, ...] = ()
         if hasattr(os, "sched_setaffinity"):
+            allowed_mask: list[int] = []
+            if hasattr(os, "sched_getaffinity"):
+                try:
+                    allowed_mask = sorted(os.sched_getaffinity(0))
+                except OSError:
+                    allowed_mask = []
+            allowed_set = set(allowed_mask)
             topo = getattr(launch_spec, "topology", None)
             phys = list(getattr(topo, "physical_worker_cpus", None) or getattr(topo, "physical_cpus", ()) or ())
             smt = list(getattr(topo, "smt_worker_cpus", None) or getattr(topo, "smt_cpus", ()) or ())
-            self._worker_cpus = tuple([c for c in (phys + smt) if c != 0] or list(range(1, max(2, os.cpu_count() or 2))))
+            topo_cpus = [c for c in (phys + smt) if c != 0 and (not allowed_set or c in allowed_set)]
+            fallback_cpus = [c for c in allowed_mask if c != 0] or allowed_mask or list(range(1, max(2, os.cpu_count() or 2)))
+            self._worker_cpus = tuple(topo_cpus or fallback_cpus)
 
         self._t1_all: set[RLSubprocessWorker] = set()
         self._t1_burst_all: set[RLSubprocessWorker] = set()
@@ -603,10 +749,15 @@ class RLCheckerService:
         self._t2_all: set[RLSubprocessWorker] = set()
         self._t2_spawn_lock = asyncio.Lock()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._cleanup_tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def enabled(self) -> bool:
         return self.tier1_bin is not None and self.tier2_bin is not None and self.register_bin is not None
+
+    @property
+    def register_ready(self) -> bool:
+        return self._reg_worker is not None and self._reg_worker.is_alive
 
     @property
     def tier1_ready(self) -> int:
@@ -616,14 +767,82 @@ class RLCheckerService:
     def tier2_ready(self) -> int:
         return sum(1 for w in self._t2_all if w.is_alive)
 
+    def readiness_state(self) -> tuple[bool, str, list[str]]:
+        if not self.enabled:
+            return False, "disabled", ["rl_binaries_unavailable"]
+        if self._closing:
+            return False, "draining", ["rl_draining"]
+        if self._starting:
+            return False, "starting", ["rl_starting"]
+        if not self._started:
+            return False, "unstarted", ["rl_unstarted"]
+        reasons: list[str] = []
+        if not self.register_ready:
+            reasons.append("rl_register_unavailable")
+        if (self._prewarm_t1 > 0 or "tier1" in self._startup_errors) and self.tier1_ready == 0:
+            reasons.append("rl_tier1_unavailable")
+        if (self._prewarm_t2 > 0 or "tier2" in self._startup_errors) and self.tier2_ready == 0:
+            reasons.append("rl_tier2_unavailable")
+        if reasons:
+            return False, "unhealthy", reasons
+        return True, "ready", []
+
     def _spawn_bg(self, coro: Any) -> None:
         if not self._closing:
             t = asyncio.create_task(coro)
             self._bg_tasks.add(t)
             t.add_done_callback(self._bg_tasks.discard)
 
+    def _spawn_cleanup(self, coro: Any) -> asyncio.Task[Any]:
+        t = asyncio.create_task(coro)
+        self._cleanup_tasks.add(t)
+        t.add_done_callback(self._cleanup_tasks.discard)
+        return t
+
     def _pick_cpu(self, slot: int) -> tuple[int, ...] | None:
         return (self._worker_cpus[slot % len(self._worker_cpus)],) if self._worker_cpus else None
+
+    def _alloc_slot(self, role: str, *, is_burst: bool = False) -> int | None:
+        if is_burst:
+            return None
+        heap = self._t1_free_slots if role == "tier1" else (self._t2_free_slots if role == "tier2" else None)
+        if heap is None or not heap:
+            return None
+        return heapq.heappop(heap)
+
+    def _release_slot(self, w: RLSubprocessWorker) -> None:
+        if w._slot_released or w.slot_id is None or w.is_burst:
+            return
+        w._slot_released = True
+        if w.role == "tier1":
+            if w.slot_id not in self._t1_free_slots:
+                heapq.heappush(self._t1_free_slots, w.slot_id)
+        elif w.role == "tier2":
+            if w.slot_id not in self._t2_free_slots:
+                heapq.heappush(self._t2_free_slots, w.slot_id)
+
+    async def _verify_worker_env(self, w: RLSubprocessWorker) -> None:
+        if w.role in ("register", "tier2") and w.olean_paths:
+            cand_env_id, cand_closure = await asyncio.to_thread(
+                _compute_rl_env_id,
+                lean_version=w.lean_version or self.lean_version,
+                lean_githash=w.lean_githash,
+                tier2_sha256=self._tier2_sha256,
+                register_sha256=self._register_sha256,
+                base_imports=self.base_imports,
+                olean_paths=w.olean_paths,
+                hash_cache=self._olean_hash_cache,
+            )
+            if not self._env_id_verified:
+                self.env_id = cand_env_id
+                self._olean_closure_digest = cand_closure
+                self._lean_githash = w.lean_githash
+                self._imported_modules_closure = frozenset(m for m, _ in w.olean_paths if m)
+                self._env_id_verified = True
+            elif cand_env_id != self.env_id:
+                raise RLWorkerError(f"{w.role} env_id mismatch: expected={self.env_id} got={cand_env_id}")
+        elif w.role == "tier1" and self._lean_githash and w.lean_githash and w.lean_githash != self._lean_githash:
+            raise RLWorkerError(f"tier1 lean_githash mismatch: expected={self._lean_githash} got={w.lean_githash}")
 
     def _new_worker(self, role: str, *, is_burst: bool = False) -> RLSubprocessWorker:
         cwd = str(self.project_dir) if self.project_dir.is_dir() else None
@@ -631,20 +850,24 @@ class RLCheckerService:
             assert self.tier1_bin is not None
             wid = self._t1_next_id
             self._t1_next_id += 1
+            slot = self._alloc_slot("tier1", is_burst=is_burst)
+            cpu_slot = slot if slot is not None else (wid % max(1, self.tier1_max))
             return RLSubprocessWorker(
                 role="tier1", bin_path=self.tier1_bin, base_imports=self.base_imports, env=self.tier1_env, cwd=cwd,
                 use_leak_env=True, use_result_fd=True, use_cancel_fd=True,
                 use_bwrap=self.use_bwrap, bwrap_required=self.bwrap_required, project_dir=str(self.project_dir),
-                is_burst=is_burst, worker_id=wid, load_dynlibs=self.tier1_dynlibs,
-                prefix_cache_docs=self.tier1_prefix_cache_docs, cpu_affinity=self._pick_cpu(wid),
+                is_burst=is_burst, worker_id=wid, slot_id=slot, load_dynlibs=self.tier1_dynlibs,
+                prefix_cache_docs=self.tier1_prefix_cache_docs, cpu_affinity=self._pick_cpu(cpu_slot),
             )
         if role == "tier2":
             assert self.tier2_bin is not None
             tid = self._t2_next_id
             self._t2_next_id += 1
+            slot = self._alloc_slot("tier2")
+            cpu_slot = slot if slot is not None else (tid % max(1, self.tier2_max))
             return RLSubprocessWorker(
                 role="tier2", bin_path=self.tier2_bin, base_imports=self.base_imports, env=self.stock_env, cwd=cwd,
-                worker_id=tid, cpu_affinity=self._pick_cpu(self.tier1_max + tid),
+                worker_id=tid, slot_id=slot, cpu_affinity=self._pick_cpu(self.tier1_max + cpu_slot),
             )
         assert self.register_bin is not None
         return RLSubprocessWorker(
@@ -663,7 +886,6 @@ class RLCheckerService:
             if w.is_alive:
                 alive.append(w)
             else:
-                self._t1_all.discard(w)
                 dead.append(w)
         if not alive:
             self._t1_idle = []
@@ -682,41 +904,57 @@ class RLCheckerService:
             w = self._new_worker(role, is_burst=is_burst)
             pool.add(w)
         try:
-            await w.start(startup_timeout=start_timeout)
+            await w.start(startup_timeout=start_timeout, include_olean_paths=(role == "tier2"))
+            await self._verify_worker_env(w)
+            self._startup_errors.pop(role, None)
             return w
         except BaseException:
             pool.discard(w)
+            self._release_slot(w)
             await w.close()
             raise
 
     async def start(self) -> None:
         if self._started or not self.enabled:
             return
-        self._started, self._closing = True, False
-        init_t1 = min(self.tier1_max, int(os.environ.get("LEAN_RL_PREWARM_TIER1", "2")))
-        init_t2 = min(self.tier2_max, int(os.environ.get("LEAN_RL_PREWARM_TIER2", "2")))
+        self._started, self._starting, self._closing = True, True, False
+        self._startup_errors.clear()
+        self._prewarm_t1 = min(self.tier1_max, int(os.environ.get("LEAN_RL_PREWARM_TIER1", "2")))
+        self._prewarm_t2 = min(self.tier2_max, int(os.environ.get("LEAN_RL_PREWARM_TIER2", "2")))
 
         async def _boot_pool(role: str, pool: set[RLSubprocessWorker], cap: int, lock: asyncio.Lock, on_ready: Any) -> None:
-            if (w := await self._try_spawn_pool_worker(role, pool, cap, lock, self.startup_timeout)) is not None:
-                await on_ready(w)
+            try:
+                if (w := await self._try_spawn_pool_worker(role, pool, cap, lock, self.startup_timeout)) is not None:
+                    await on_ready(w)
+            except Exception as exc:
+                self._startup_errors[role] = str(exc)
+                logger.warning("RL checker {} warmup warning: {}", role, exc)
 
         async def _boot_reg() -> None:
-            async with self._reg_lock:
-                await self._ensure_register_worker()
+            try:
+                async with self._reg_lock:
+                    await self._ensure_register_worker()
+            except Exception as exc:
+                self._startup_errors["register"] = str(exc)
+                logger.warning("RL checker register warmup warning: {}", exc)
 
-        tasks = [
-            _boot_reg(),
-            *(_boot_pool("tier1", self._t1_all, self.tier1_max, self._t1_spawn_lock, self._push_tier1_idle) for _ in range(init_t1)),
-            *(_boot_pool("tier2", self._t2_all, self.tier2_max, self._t2_spawn_lock, self._t2_idle.put) for _ in range(init_t2)),
-        ]
-        for res in await asyncio.gather(*tasks, return_exceptions=True):
-            if isinstance(res, Exception):
-                logger.warning("RL checker warmup warning: {}", res)
+        try:
+            tasks = [
+                _boot_reg(),
+                *(_boot_pool("tier1", self._t1_all, self.tier1_max, self._t1_spawn_lock, self._push_tier1_idle) for _ in range(self._prewarm_t1)),
+                *(_boot_pool("tier2", self._t2_all, self.tier2_max, self._t2_spawn_lock, self._t2_idle.put) for _ in range(self._prewarm_t2)),
+            ]
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            self._starting = False
 
     async def close(self) -> None:
         self._closing = True
-        for t in list(self._bg_tasks):
+        bg = list(self._bg_tasks)
+        for t in bg:
             t.cancel()
+        if bg:
+            await asyncio.gather(*bg, return_exceptions=True)
         self._bg_tasks.clear()
         workers = [*self._t1_all, *self._t1_burst_all, *self._t2_all, *([self._reg_worker] if self._reg_worker is not None else [])]
         self._reg_worker = None
@@ -727,6 +965,10 @@ class RLCheckerService:
             self._t1_idle.clear()
             self._t1_cond.notify_all()
         await asyncio.gather(*(w.close() for w in workers), return_exceptions=True)
+        cleanups = list(self._cleanup_tasks)
+        if cleanups:
+            await asyncio.gather(*cleanups, return_exceptions=True)
+        self._cleanup_tasks.clear()
 
     async def _ensure_register_worker(self) -> RLSubprocessWorker:
         if self._reg_worker is not None and self._reg_worker.is_alive:
@@ -736,37 +978,48 @@ class RLCheckerService:
             self._reg_worker = None
         w = self._new_worker("register")
         try:
-            await w.start(startup_timeout=self.startup_timeout)
+            await w.start(startup_timeout=self.startup_timeout, include_olean_paths=True)
+            await self._verify_worker_env(w)
+            self._startup_errors.pop("register", None)
         except BaseException:
             await w.close()
             raise
         self._reg_worker = w
         return w
 
+    async def _ensure_env_id_verified(self) -> None:
+        if self._env_id_verified:
+            return
+        t2_w = await self._acquire_tier2(timeout=30.0)
+        await self._t2_idle.put(t2_w)
+
     async def _wait_tier1_idle(self, scope_key: str, deadline: float) -> RLSubprocessWorker | None:
         while True:
             async with self._t1_cond:
                 w, dead = self._pop_best_tier1_idle_locked(scope_key)
-                if w is None:
+                if w is not None:
+                    break
+                if not dead:
                     if (rem := deadline - time.monotonic()) <= 0:
-                        break
+                        return None
                     try:
                         await asyncio.wait_for(self._t1_cond.wait(), timeout=rem)
                     except asyncio.TimeoutError:
-                        break
+                        return None
                     continue
             for dw in dead:
-                await dw.close()
-            return w
+                await self._retire_tier1(dw, count_kill=False)
+            if (deadline - time.monotonic()) <= 0:
+                return None
         for dw in dead:
-            await dw.close()
-        return None
+            await self._retire_tier1(dw, count_kill=False)
+        return w
 
     async def _acquire_tier1(self, timeout: float, *, scope_key: str = "", allow_burst: bool = False) -> RLSubprocessWorker:
         async with self._t1_cond:
             w, dead = self._pop_best_tier1_idle_locked(scope_key)
         for dw in dead:
-            await dw.close()
+            await self._retire_tier1(dw, count_kill=False)
         if w is not None:
             return w
         start_to = min(self.startup_timeout, max(timeout, 15.0))
@@ -789,6 +1042,7 @@ class RLCheckerService:
                 if (nw := await self._try_spawn_pool_worker(role, pool, cap, lock, self.startup_timeout)) is not None:
                     if self._closing:
                         pool.discard(nw)
+                        self._release_slot(nw)
                         await nw.close()
                     else:
                         await on_ready(nw)
@@ -798,13 +1052,26 @@ class RLCheckerService:
 
         self._spawn_bg(_replenish())
 
-    async def _retire_tier1(self, w: RLSubprocessWorker, *, count_kill: bool = True) -> None:
-        (self._t1_burst_all if w.is_burst else self._t1_all).discard(w)
+    def _retire_tier1_task(self, w: RLSubprocessWorker, *, count_kill: bool = True) -> asyncio.Task[None]:
+        if w._retired:
+            return self._spawn_cleanup(asyncio.sleep(0))
+        w._retired = True
         if count_kill:
             self.metrics.tier1_kills_total += 1
-        await w.close()
-        if not w.is_burst:
-            self._schedule_replenish("tier1", self._t1_all, self.tier1_max, self._t1_spawn_lock, self._push_tier1_idle)
+
+        async def _do_retire() -> None:
+            try:
+                await w.close()
+            finally:
+                (self._t1_burst_all if w.is_burst else self._t1_all).discard(w)
+                self._release_slot(w)
+                if not w.is_burst and not self._closing:
+                    self._schedule_replenish("tier1", self._t1_all, self.tier1_max, self._t1_spawn_lock, self._push_tier1_idle)
+
+        return self._spawn_cleanup(_do_retire())
+
+    async def _retire_tier1(self, w: RLSubprocessWorker, *, count_kill: bool = True) -> None:
+        await asyncio.shield(self._retire_tier1_task(w, count_kill=count_kill))
 
     async def _release_tier1(self, w: RLSubprocessWorker, *, tainted: bool = False) -> None:
         if w.is_burst:
@@ -819,8 +1086,7 @@ class RLCheckerService:
             w = self._t2_idle.get_nowait()
             if w.is_alive:
                 return w
-            self._t2_all.discard(w)
-            await w.close()
+            await self._retire_tier2(w, count_kill=False)
         start_to = min(self.startup_timeout, max(timeout, 15.0))
         if (spawn_w := await self._try_spawn_pool_worker("tier2", self._t2_all, self.tier2_max, self._t2_spawn_lock, start_to)) is not None:
             return spawn_w
@@ -833,20 +1099,33 @@ class RLCheckerService:
                 raise RLQueueTimeoutError("tier2_queue_timeout") from exc
             if w.is_alive:
                 return w
-            self._t2_all.discard(w)
-            await w.close()
+            await self._retire_tier2(w, count_kill=False)
         raise RLQueueTimeoutError("tier2_queue_timeout")
 
-    async def _retire_tier2(self, w: RLSubprocessWorker) -> None:
-        self._t2_all.discard(w)
-        self.metrics.tier2_kills_total += 1
-        await w.close()
+    def _retire_tier2_task(self, w: RLSubprocessWorker, *, count_kill: bool = True) -> asyncio.Task[None]:
+        if w._retired:
+            return self._spawn_cleanup(asyncio.sleep(0))
+        w._retired = True
+        if count_kill:
+            self.metrics.tier2_kills_total += 1
 
         async def _on_t2_ready(nw: RLSubprocessWorker) -> None:
             self.metrics.tier2_respawns_total += 1
             await self._t2_idle.put(nw)
 
-        self._schedule_replenish("tier2", self._t2_all, self.tier2_max, self._t2_spawn_lock, _on_t2_ready)
+        async def _do_retire() -> None:
+            try:
+                await w.close()
+            finally:
+                self._t2_all.discard(w)
+                self._release_slot(w)
+                if not self._closing:
+                    self._schedule_replenish("tier2", self._t2_all, self.tier2_max, self._t2_spawn_lock, _on_t2_ready)
+
+        return self._spawn_cleanup(_do_retire())
+
+    async def _retire_tier2(self, w: RLSubprocessWorker, *, count_kill: bool = True) -> None:
+        await asyncio.shield(self._retire_tier2_task(w, count_kill=count_kill))
 
     async def _flush_worker_unregisters(self, w: RLSubprocessWorker, timeout: float) -> None:
         for pid in list(w.pending_unregisters):
@@ -871,11 +1150,24 @@ class RLCheckerService:
         w.synced_targets[problem_id] = spec_digest
         return resp
 
-    def _validate_candidate_imports(self, parsed: Any, prob: RegisteredProblem) -> str | None:
+    def _allowed_imports_for_base(self, base_imports: tuple[str, ...]) -> frozenset[str]:
+        allowed = set(base_imports) | {"Init"}
+        if self._imported_modules_closure and base_imports == self.base_imports:
+            allowed |= self._imported_modules_closure
+        if "Mathlib" in base_imports:
+            closure = self._closure_provider() if self._closure_provider is not None else self.mathlib_closure_modules
+            allowed |= closure
+        return frozenset(allowed)
+
+    def _validate_imports(self, parsed: Any, base_imports: tuple[str, ...], *, context: str) -> str | None:
         if getattr(parsed, "is_whole_file_fresh", False):
-            return "malformed_or_unsupported_header"
-        allowed = set(prob.base_imports) | {"Init"} | (self.mathlib_closure_modules if ("Mathlib" in prob.base_imports) else frozenset())
-        return next((f"unauthorized_import:{imp}" for imp in parsed.imports if imp not in allowed), None)
+            return "malformed_or_unsupported_challenge_header" if context == "challenge" else "malformed_or_unsupported_header"
+        allowed = self._allowed_imports_for_base(base_imports)
+        prefix = "challenge_import_not_in_base" if context == "challenge" else "unauthorized_import"
+        return next((f"{prefix}:{imp}" for imp in parsed.imports if imp not in allowed), None)
+
+    def _validate_candidate_imports(self, parsed: Any, prob: RegisteredProblem) -> str | None:
+        return self._validate_imports(parsed, prob.base_imports, context="candidate")
 
     async def register_problem(self, req: RLRegisterRequest) -> RegisteredProblem:
         if not self.enabled:
@@ -895,13 +1187,41 @@ class RLCheckerService:
         if req.spec is not None:
             if not isinstance(req.spec, dict) or req.spec.get("protocol") != "lean_rl_delta/1":
                 raise ValueError("invalid_spec_protocol")
+            await self._ensure_env_id_verified()
             spec_json = {**req.spec, "problem_id": req.problem_id}
-            req_opts = dict(req.options if req.options is not None else (spec_json.get("options") or {}))
+            spec_env_id = spec_json.get("env_id")
+            if spec_env_id is not None and str(spec_env_id) != "" and str(spec_env_id) != self.env_id:
+                raise ValueError(f"spec_env_id_mismatch:expected={self.env_id}:got={spec_env_id}")
+            spec_json["env_id"] = self.env_id
+            raw_spec_opts = spec_json.get("options")
+            if raw_spec_opts is not None and not isinstance(raw_spec_opts, dict):
+                raise ValueError("invalid_options_object")
+            req_opts = normalize_effective_options(req.options if req.options is not None else raw_spec_opts)
+            spec_json["options"] = req_opts
+
+            raw_spec_axioms = spec_json.get("allowed_axioms")
+            if raw_spec_axioms is not None and not isinstance(raw_spec_axioms, list):
+                raise ValueError("invalid_allowed_axioms")
             if req.allowed_axioms is not None:
-                if spec_json.get("allowed_axioms") is not None and spec_json["allowed_axioms"] != list(req.allowed_axioms):
+                req_axioms = list(req.allowed_axioms)
+                if raw_spec_axioms is not None and raw_spec_axioms != req_axioms:
                     raise ValueError("spec_allowed_axioms_mismatch")
-                spec_json.setdefault("allowed_axioms", list(req.allowed_axioms))
-            spec_digest = compute_spec_digest(base_imports=self.base_imports, spec_json=spec_json, problem_id=req.problem_id, options=req_opts)
+                resolved_axioms = req_axioms
+            elif raw_spec_axioms is not None:
+                resolved_axioms = list(raw_spec_axioms)
+            else:
+                resolved_axioms = list(DEFAULT_ALLOWED_AXIOMS)
+            for ax in resolved_axioms:
+                ax_name = ax if isinstance(ax, str) else (".".join(str(p) for p in ax) if isinstance(ax, list) else "")
+                if ax_name in _NEVER_ALLOWED_AXIOMS:
+                    raise ValueError(f"forbidden_allowed_axiom:{ax}")
+            spec_json["allowed_axioms"] = resolved_axioms
+            expected_axioms = resolved_axioms
+
+            spec_digest = compute_spec_digest(
+                base_imports=self.base_imports, spec_json=spec_json, problem_id=req.problem_id,
+                options=req_opts, env_id=self.env_id,
+            )
             if spec_json.get("allow_opaque") is True and not req.allow_opaque:
                 raise ValueError("spec_allow_opaque_disallowed")
             spec_holes, spec_targets = spec_json.get("open_holes") or [], spec_json.get("targets") or []
@@ -914,12 +1234,9 @@ class RLCheckerService:
         else:
             assert req.challenge_code is not None
             parsed = parse_lean_snippet(req.challenge_code)
-            if parsed.is_whole_file_fresh:
-                raise ValueError("malformed_or_unsupported_challenge_header")
-            allowed_base = set(self.base_imports) | {"Init"} | self.mathlib_closure_modules
-            for imp in parsed.imports:
-                if imp not in allowed_base:
-                    raise ValueError(f"challenge_import_not_in_base:{imp}")
+            reg_w = await self._ensure_register_worker()
+            if (imp_err := self._validate_imports(parsed, self.base_imports, context="challenge")) is not None:
+                raise ValueError(imp_err)
 
             targets_payload = (
                 [{"name": t.name, "kind": t.kind, "allow_negation": t.allow_negation} for t in req.targets]
@@ -932,7 +1249,6 @@ class RLCheckerService:
                 "allow_def_holes": req.allow_def_holes, "options": dict(req.options or {}),
                 **({"locked_defs": list(req.locked_defs)} if req.locked_defs is not None else {}),
             }
-            reg_w = await self._ensure_register_worker()
             try:
                 resp = await reg_w.request(compile_req, timeout=60.0, expected_op="compile_target")
             except BaseException:
@@ -943,8 +1259,16 @@ class RLCheckerService:
                 raise ValueError(str(resp.get("error") or "compile_target_failed"))
             spec_json = dict(resp["spec"])
             raw_eff = resp.get("effective_options")
-            req_opts = dict(raw_eff) if isinstance(raw_eff, dict) else {"autoImplicit": False, **(req.options or {})}
-            spec_digest = compute_spec_digest(base_imports=self.base_imports, spec_json=spec_json, problem_id=req.problem_id, options=req_opts)
+            req_opts = normalize_effective_options(raw_eff if isinstance(raw_eff, dict) else (req.options or {}))
+            spec_json["options"] = req_opts
+            spec_json["env_id"] = self.env_id
+            resolved_src_axioms = list(spec_json["allowed_axioms"]) if isinstance(spec_json.get("allowed_axioms"), list) else list(allowed_axioms)
+            spec_json["allowed_axioms"] = resolved_src_axioms
+            expected_axioms = resolved_src_axioms
+            spec_digest = compute_spec_digest(
+                base_imports=self.base_imports, spec_json=spec_json, problem_id=req.problem_id,
+                options=req_opts, env_id=self.env_id,
+            )
             spec_json["spec_digest"] = spec_digest
 
         existing = self.registry.get(req.problem_id)
@@ -958,22 +1282,25 @@ class RLCheckerService:
             await (self._t2_idle.put(t2_w) if (t2_w.is_alive and not t2_w.protocol_violation) else self._retire_tier2(t2_w))
             raise
         except BaseException:
-            await self._retire_tier2(t2_w)
+            self._retire_tier2_task(t2_w)
             raise
         else:
             await self._t2_idle.put(t2_w)
 
         assert t2_resp is not None
-        raw_t2_axioms = t2_resp["allowed_axioms"] if "allowed_axioms" in t2_resp else allowed_axioms
+        raw_t2_axioms = t2_resp["allowed_axioms"] if "allowed_axioms" in t2_resp else expected_axioms
+        t2_axioms_tuple = tuple(str(x) for x in raw_t2_axioms)
+        if len(t2_axioms_tuple) != len(expected_axioms):
+            raise RLProtocolError(f"Tier-2 allowed_axioms count mismatch: expected={expected_axioms} got={list(t2_axioms_tuple)}")
         prob = RegisteredProblem(
             problem_id=req.problem_id, spec_digest=spec_digest, base_imports=self.base_imports,
             targets=tuple(t2_resp.get("targets") or ()),
             locked_defs=tuple(str(x) for x in (t2_resp.get("locked_defs") or ())),
             open_holes=tuple(str(x) for x in (t2_resp.get("open_holes") or ())),
             has_def_holes=bool(t2_resp.get("has_def_holes", False)),
-            allowed_axioms=tuple(str(x) for x in raw_t2_axioms),
+            allowed_axioms=t2_axioms_tuple,
             allow_opaque=bool(t2_resp.get("allow_opaque", req.allow_opaque)),
-            spec_json=spec_json, options=req_opts,
+            spec_json=spec_json, options=req_opts, env_id=self.env_id,
         )
         try:
             self.registry.put(prob, overwrite=req.overwrite)
@@ -1003,17 +1330,18 @@ class RLCheckerService:
                 return "infra_error", [f"tier2_unavailable:{exc}"], [], 0.0
 
             t2_start = time.perf_counter()
+            w_owned: RLSubprocessWorker | None = w
             try:
-                await self._sync_target_on_tier2(w, prob.problem_id, prob.spec_digest, prob.spec_json, timeout=min(timeout, 15.0), replace=True)
+                await self._sync_target_on_tier2(w_owned, prob.problem_id, prob.spec_digest, prob.spec_json, timeout=min(timeout, 15.0), replace=True)
                 payload: dict[str, Any] = {
                     "op": "check_delta", "problem_id": prob.problem_id, "spec_digest": prob.spec_digest,
                     "max_heartbeats": max_heartbeats, "max_rec_depth": max_rec_depth,
                     **({"raw_export_str": raw_export_str} if raw_export_str is not None else {"export": export_obj}),
                 }
-                resp = await w.request(payload, timeout=timeout, expected_op="check_delta")
+                resp = await w_owned.request(payload, timeout=timeout, expected_op="check_delta")
                 t2_ms = round((time.perf_counter() - t2_start) * 1000.0, 3)
-                w_rel, w = w, None
-                await self._t2_idle.put(w_rel)
+                w_rel, w_owned = w_owned, None
+                self._t2_idle.put_nowait(w_rel)
 
                 raw_status = str(resp.get("status", ""))
                 reasons = [str(r) for r in (resp.get("reasons") or [])]
@@ -1025,8 +1353,12 @@ class RLCheckerService:
                 return "invalid_export", reasons or ["unexpected_tier2_status"], [], t2_ms
             except BaseException as exc:
                 t2_ms = round((time.perf_counter() - t2_start) * 1000.0, 3)
-                if w is not None:
-                    await self._retire_tier2(w)
+                if w_owned is not None:
+                    w_ret, w_owned = w_owned, None
+                    if isinstance(exc, asyncio.CancelledError):
+                        self._retire_tier2_task(w_ret)
+                    else:
+                        await self._retire_tier2(w_ret)
                 if isinstance(exc, asyncio.CancelledError):
                     raise
                 if isinstance(exc, asyncio.TimeoutError):
@@ -1040,6 +1372,10 @@ class RLCheckerService:
                 if isinstance(exc, Exception):
                     return "infra_error", [f"tier2_unavailable:{exc}"], [], t2_ms
                 raise
+            finally:
+                if w_owned is not None:
+                    self._retire_tier2_task(w_owned)
+                    w_owned = None
 
     def _finish_item(
         self, cand_id: str, status: RLOutcome, stage: str, reasons: list[str], *,
@@ -1137,45 +1473,65 @@ class RLCheckerService:
             raise
 
         t1_start = time.perf_counter()
+        w_owned: RLSubprocessWorker | None = w1
         try:
-            t1_resp = await w1.request(
-                {
-                    "op": "elab_export", "code": parsed.line_aligned_body, "target_names": prob.target_names,
-                    "options": merged_opts, "max_heartbeats": req.max_heartbeats,
-                    "scope_key": scope_key, "prefix_cache": not req.bypass_cache,
-                },
-                timeout=req.timeout, max_rss_kb=self.tier1_max_rss_kb, expected_op="elab_export",
-            )
-            t1_ms = (time.perf_counter() - t1_start) * 1000.0
-            eff_tainted = tainted or bool(t1_resp.get("tainted"))
-            w_rel, w1 = w1, None
-            if not eff_tainted:
-                w_rel.last_scope_key = scope_key
-            await self._release_tier1(w_rel, tainted=eff_tainted)
-        except BaseException as exc:
-            t1_ms = (time.perf_counter() - t1_start) * 1000.0
-            if w1 is not None:
-                if isinstance(exc, asyncio.TimeoutError) and not tainted and not self.tier1_one_shot and not w1.is_burst and await w1.try_soft_cancel(w1.last_rid, ack_timeout=0.15):
-                    await self._release_tier1(w1, tainted=False)
+            try:
+                t1_resp = await w_owned.request(
+                    {
+                        "op": "elab_export", "code": parsed.line_aligned_body, "target_names": prob.target_names,
+                        "options": merged_opts, "max_heartbeats": req.max_heartbeats,
+                        "scope_key": scope_key, "prefix_cache": not req.bypass_cache,
+                    },
+                    timeout=req.timeout, max_rss_kb=self.tier1_max_rss_kb, expected_op="elab_export",
+                )
+            except BaseException as exc:
+                t1_ms = (time.perf_counter() - t1_start) * 1000.0
+                if isinstance(exc, asyncio.TimeoutError) and not tainted and not self.tier1_one_shot and not w_owned.is_burst:
+                    try:
+                        soft_ok = await w_owned.try_soft_cancel(w_owned.last_rid, ack_timeout=0.15)
+                    except BaseException:
+                        w_ret, w_owned = w_owned, None
+                        self._retire_tier1_task(w_ret)
+                        raise
+                    if soft_ok:
+                        w_rel, w_owned = w_owned, None
+                        await asyncio.shield(self._spawn_cleanup(self._release_tier1(w_rel, tainted=False)))
+                    else:
+                        w_ret, w_owned = w_owned, None
+                        await self._retire_tier1(w_ret)
                 else:
-                    await self._retire_tier1(w1)
-            if isinstance(exc, asyncio.CancelledError):
-                self.metrics.record_outcome("cancelled")
+                    w_ret, w_owned = w_owned, None
+                    if isinstance(exc, asyncio.CancelledError):
+                        self._retire_tier1_task(w_ret)
+                    else:
+                        await self._retire_tier1(w_ret)
+                if isinstance(exc, asyncio.CancelledError):
+                    self.metrics.record_outcome("cancelled")
+                    raise
+                if isinstance(exc, asyncio.TimeoutError):
+                    return self._finish_item(cand.id, "resource_limit", "tier1", ["tier1_timeout"], t0=t0, tier1_ms=t1_ms)
+                if isinstance(exc, RLMemoryLimitError):
+                    return self._finish_item(cand.id, "resource_limit", "tier1", [f"tier1_memory_limit:{exc}"], t0=t0, tier1_ms=t1_ms)
+                if isinstance(exc, RLProtocolError):
+                    self.metrics.protocol_violations_total += 1
+                    return self._finish_item(cand.id, "invalid_export", "tier1", [f"tier1_protocol_violation:{exc}"], t0=t0, tier1_ms=t1_ms)
+                if isinstance(exc, Exception):
+                    err_s = str(exc)
+                    if "rc=-9" in err_s or "rc=137" in err_s:
+                        return self._finish_item(cand.id, "resource_limit", "tier1", [f"tier1_oom_or_killed:{err_s}"], t0=t0, tier1_ms=t1_ms)
+                    return self._finish_item(cand.id, "rejected", "tier1", [f"tier1_worker_crash:{err_s}"], t0=t0, tier1_ms=t1_ms)
                 raise
-            if isinstance(exc, asyncio.TimeoutError):
-                return self._finish_item(cand.id, "resource_limit", "tier1", ["tier1_timeout"], t0=t0, tier1_ms=t1_ms)
-            if isinstance(exc, RLMemoryLimitError):
-                return self._finish_item(cand.id, "resource_limit", "tier1", [f"tier1_memory_limit:{exc}"], t0=t0, tier1_ms=t1_ms)
-            if isinstance(exc, RLProtocolError):
-                self.metrics.protocol_violations_total += 1
-                return self._finish_item(cand.id, "invalid_export", "tier1", [f"tier1_protocol_violation:{exc}"], t0=t0, tier1_ms=t1_ms)
-            if isinstance(exc, Exception):
-                err_s = str(exc)
-                if "rc=-9" in err_s or "rc=137" in err_s:
-                    return self._finish_item(cand.id, "resource_limit", "tier1", [f"tier1_oom_or_killed:{err_s}"], t0=t0, tier1_ms=t1_ms)
-                return self._finish_item(cand.id, "rejected", "tier1", [f"tier1_worker_crash:{err_s}"], t0=t0, tier1_ms=t1_ms)
-            raise
+            else:
+                t1_ms = (time.perf_counter() - t1_start) * 1000.0
+                eff_tainted = tainted or bool(t1_resp.get("tainted"))
+                if not eff_tainted:
+                    w_owned.last_scope_key = scope_key
+                w_rel, w_owned = w_owned, None
+                await asyncio.shield(self._spawn_cleanup(self._release_tier1(w_rel, tainted=eff_tainted)))
         finally:
+            if w_owned is not None:
+                self._retire_tier1_task(w_owned)
+                w_owned = None
             if acquired_heavy:
                 self._t1_heavy_sem.release()
 
@@ -1256,12 +1612,14 @@ class RLCheckerService:
             except asyncio.QueueEmpty:
                 break
             if not w.is_alive:
-                self._t2_all.discard(w)
-                await w.close()
+                await self._retire_tier2(w, count_kill=False)
                 continue
             try:
                 await self._flush_worker_unregisters(w, timeout=5.0)
             except BaseException as exc:
+                if isinstance(exc, asyncio.CancelledError):
+                    self._retire_tier2_task(w)
+                    raise
                 await self._retire_tier2(w)
                 if not isinstance(exc, Exception):
                     raise
@@ -1271,10 +1629,24 @@ class RLCheckerService:
 
     def stats_snapshot(self) -> dict[str, Any]:
         m = self.metrics
+        rl_ready, rl_state, rl_reasons = self.readiness_state()
+        t1_idle = sum(1 for w in self._t1_idle if w.is_alive)
+        t1_live = self.tier1_ready
+        t2_idle = self._t2_idle.qsize()
+        t2_live = self.tier2_ready
         return {
-            "enabled": self.enabled, "base_imports": list(self.base_imports), "registered_targets": len(self.registry),
-            "tier1_ready": self.tier1_ready, "tier1_max": self.tier1_max,
-            "tier2_ready": self.tier2_ready, "tier2_max": self.tier2_max,
+            "enabled": self.enabled, "ready": rl_ready, "state": rl_state, "degraded_reasons": rl_reasons,
+            "env_id": self.env_id, "env_id_verified": self._env_id_verified,
+            "base_imports": list(self.base_imports), "registered_targets": len(self.registry),
+            "register_ready": self.register_ready,
+            "tier1_ready": t1_live, "tier1_max": self.tier1_max,
+            "tier2_ready": t2_live, "tier2_max": self.tier2_max,
+            "roles": {
+                "register": {"live": int(self.register_ready), "error": self._startup_errors.get("register")},
+                "tier1": {"live": t1_live, "idle": t1_idle, "checked_out": max(0, t1_live - t1_idle), "max": self.tier1_max, "error": self._startup_errors.get("tier1")},
+                "tier2": {"live": t2_live, "idle": t2_idle, "checked_out": max(0, t2_live - t2_idle), "max": self.tier2_max, "error": self._startup_errors.get("tier2")},
+            },
+            "worker_cpus": list(self._worker_cpus),
             "checks_total": m.checks_total, "register_total": m.register_total,
             "tier1_fast_rejects_total": m.tier1_fast_rejects_total, "tier2_checks_total": m.tier2_checks_total,
             "tier1_accepted_tier2_rejected_total": m.tier1_accepted_tier2_rejected_total,

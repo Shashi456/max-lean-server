@@ -1992,6 +1992,441 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ordered[0], "light_omega")
         self.assertEqual(ordered[-1], "heavy_loop")
 
+    async def test_audit_regressions_tcb_and_broker(self) -> None:
+        import asyncio
+        import subprocess
+        from unittest.mock import patch
+
+        from server.rl_models import RLCandidateIn, RLCheckRequest, RLRegisterRequest
+        from server.rl_workers import RLSubprocessWorker
+
+        app = self._make_app()
+        async with app.router.lifespan_context(app):
+            svc: RLCheckerService = app.state.rl_service
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                # Health fingerprint matches /rl/register and /rl/check headers
+                r_health = await client.get("/health")
+                self.assertEqual(r_health.status_code, 200)
+                health_fp = r_health.headers.get("x-leanpool-fingerprint", "")
+                self.assertTrue(health_fp.startswith("b2b128:"), r_health.headers)
+                r_ready = await client.get("/health/ready")
+                self.assertEqual(r_ready.status_code, 200)
+                self.assertEqual(r_ready.json()["state"], "ready")
+                self.assertTrue(r_ready.json().get("rl_ready"))
+
+                # P0.1: Precompiled spec with allowed_axioms=null + request allowed_axioms=[] keeps empty list
+                r_base_g = await client.post(
+                    "/rl/register",
+                    json={"problem_id": "p_p01_src", "challenge_code": "theorem g : True := True.intro\n"},
+                )
+                self.assertEqual(r_base_g.status_code, 200, r_base_g.text)
+                self.assertEqual(r_base_g.headers.get("x-leanpool-fingerprint"), health_fp)
+                self.assertEqual(r_base_g.headers.get("x-lean-rl-env-id"), svc.env_id)
+                base_spec = dict(svc.registry.get("p_p01_src").spec_json)  # type: ignore[union-attr]
+
+                null_ax_spec = {**base_spec, "allowed_axioms": None}
+                r_null_empty = await client.post(
+                    "/rl/register",
+                    json={"problem_id": "p_p01_null_empty", "spec": null_ax_spec, "allowed_axioms": []},
+                )
+                self.assertEqual(r_null_empty.status_code, 200, r_null_empty.text)
+                self.assertEqual(r_null_empty.json()["allowed_axioms"], [])
+
+                conflict_spec = {**base_spec, "allowed_axioms": ["propext"]}
+                r_ax_conflict = await client.post(
+                    "/rl/register",
+                    json={"problem_id": "p_p01_conflict", "spec": conflict_spec, "allowed_axioms": []},
+                )
+                self.assertEqual(r_ax_conflict.status_code, 422, r_ax_conflict.text)
+                self.assertIn("spec_allowed_axioms_mismatch", r_ax_conflict.text)
+
+                omit_ax_spec = {k: v for k, v in base_spec.items() if k != "allowed_axioms"}
+                r_omit_def = await client.post(
+                    "/rl/register",
+                    json={"problem_id": "p_p01_def", "spec": omit_ax_spec},
+                )
+                r_null_def = await client.post(
+                    "/rl/register",
+                    json={"problem_id": "p_p01_def", "spec": null_ax_spec},
+                )
+                self.assertEqual(r_omit_def.status_code, 200, r_omit_def.text)
+                self.assertEqual(r_null_def.status_code, 200, r_null_def.text)
+                self.assertEqual(r_omit_def.json()["spec_digest"], r_null_def.json()["spec_digest"])
+
+                # P0.2 & P1.4: Provenance-based target selection & locking
+                r_child = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_g_child",
+                        "challenge_code": (
+                            "theorem g : True := trivial\n"
+                            "theorem g.child : True := trivial\n"
+                            "theorem other : True := g.child\n"
+                        ),
+                    },
+                )
+                self.assertEqual(r_child.status_code, 200, r_child.text)
+                self.assertEqual(
+                    sorted(t["name"] for t in r_child.json()["targets"]),
+                    ["g", "g.child", "other"],
+                )
+
+                r_eq1 = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_g_eq1",
+                        "challenge_code": "theorem g : True := by sorry\ntheorem g.eq_1 : True := by sorry\n",
+                    },
+                )
+                self.assertEqual(r_eq1.status_code, 200, r_eq1.text)
+                self.assertEqual(sorted(t["name"] for t in r_eq1.json()["targets"]), ["g", "g.eq_1"])
+
+                r_ns_hole = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_ns_hole",
+                        "challenge_code": (
+                            "theorem g : True := trivial\n"
+                            "namespace g\n"
+                            "def threshold : Nat := by sorry\n"
+                            "end g\n"
+                        ),
+                    },
+                )
+                self.assertEqual(r_ns_hole.status_code, 422, r_ns_hole.text)
+                self.assertIn("def_holes_not_allowed", r_ns_hole.text)
+
+                r_comp_app = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_comp_app",
+                        "challenge_code": (
+                            "def partApp (x : Nat) : Nat := (sorry : Nat → Nat) (x + 1)\n"
+                            "theorem t_pa : partApp 0 = 0 := by sorry\n"
+                        ),
+                        "target_name": "t_pa",
+                        "allow_def_holes": True,
+                    },
+                )
+                self.assertEqual(r_comp_app.status_code, 422, r_comp_app.text)
+                self.assertIn("locked_decl_uses_sorry", r_comp_app.text)
+
+                # Structure with allowed_axioms=[] does not drag in generated Wrap.mk.inj / injEq
+                r_wrap = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_wrap_noax",
+                        "challenge_code": (
+                            "structure Wrap where\n"
+                            "  n : Nat\n"
+                            "theorem g (n : Nat) : (Wrap.mk n).n = n := rfl\n"
+                        ),
+                        "allowed_axioms": [],
+                    },
+                )
+                self.assertEqual(r_wrap.status_code, 200, r_wrap.text)
+                self.assertEqual([t["name"] for t in r_wrap.json()["targets"]], ["g"])
+                r_wrap_chk = await client.post(
+                    "/rl/check",
+                    json={
+                        "problem_id": "p_wrap_noax",
+                        "candidates": [
+                            {
+                                "id": "w_ok",
+                                "code": "structure Wrap where\n  n : Nat\ntheorem g (n : Nat) : (Wrap.mk n).n = n := rfl\n",
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(r_wrap_chk.status_code, 200, r_wrap_chk.text)
+                self.assertEqual(r_wrap_chk.headers.get("x-leanpool-fingerprint"), health_fp)
+                self.assertEqual(r_wrap_chk.json()["results"][0]["status"], "accepted", r_wrap_chk.text)
+
+                # Nested `let rec` inside theorem proof is excluded from automatic targets
+                r_letrec = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_letrec",
+                        "challenge_code": (
+                            "theorem outer : True := by\n"
+                            "  let rec go (n : Nat) : True := match n with | 0 => trivial | k + 1 => go k\n"
+                            "  exact go 1\n"
+                        ),
+                    },
+                )
+                self.assertEqual(r_letrec.status_code, 200, r_letrec.text)
+                self.assertEqual([t["name"] for t in r_letrec.json()["targets"]], ["outer"])
+
+                # P1.5: Incompatible target kinds rejected at registration time
+                r_op_target_deny = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_op_t_deny",
+                        "challenge_code": "opaque h : Nat := 0\n",
+                        "targets": [{"name": "h", "kind": "opaque"}],
+                        "allow_opaque": False,
+                    },
+                )
+                self.assertEqual(r_op_target_deny.status_code, 422, r_op_target_deny.text)
+                self.assertIn("target_opaque_forbidden", r_op_target_deny.text)
+
+                r_op_target_ok = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_op_t_ok",
+                        "challenge_code": "opaque h : Nat := 0\n",
+                        "targets": [{"name": "h", "kind": "opaque"}],
+                        "allow_opaque": True,
+                    },
+                )
+                self.assertEqual(r_op_target_ok.status_code, 200, r_op_target_ok.text)
+
+                r_ax_target = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_ax_t_deny",
+                        "challenge_code": "axiom h : True\n",
+                        "targets": [{"name": "h", "kind": "axiom"}],
+                    },
+                )
+                self.assertEqual(r_ax_target.status_code, 422, r_ax_target.text)
+                self.assertIn("target_axiom_forbidden", r_ax_target.text)
+
+                # P1.6: Effective options post-override & reload round-trip produce identical spec_digest
+                r_opt_def = await client.post(
+                    "/rl/register",
+                    json={"problem_id": "p_opt_rt", "challenge_code": "theorem g : True := trivial\n"},
+                )
+                self.assertEqual(r_opt_def.status_code, 200, r_opt_def.text)
+                self.assertEqual(
+                    r_opt_def.json()["options"],
+                    {"Elab.async": False, "autoImplicit": False, "debug.skipKernelTC": False},
+                )
+                d_rt = r_opt_def.json()["spec_digest"]
+
+                r_opt_async = await client.post(
+                    "/rl/register",
+                    json={
+                        "problem_id": "p_opt_rt",
+                        "challenge_code": "theorem g : True := trivial\n",
+                        "options": {"Elab.async": True},
+                    },
+                )
+                self.assertEqual(r_opt_async.status_code, 200, r_opt_async.text)
+                self.assertEqual(r_opt_async.json()["spec_digest"], d_rt)
+                self.assertEqual(r_opt_async.json()["options"]["Elab.async"], False)
+
+                saved_rt_spec = dict(svc.registry.get("p_opt_rt").spec_json)  # type: ignore[union-attr]
+                r_opt_reload = await client.post(
+                    "/rl/register",
+                    json={"problem_id": "p_opt_rt", "spec": saved_rt_spec},
+                )
+                self.assertEqual(r_opt_reload.status_code, 200, r_opt_reload.text)
+                self.assertEqual(r_opt_reload.json()["spec_digest"], d_rt)
+                self.assertEqual(r_opt_reload.json()["options"], r_opt_def.json()["options"])
+
+                # P1.9: Challenge & candidate import validation parity with non-Mathlib base_imports
+                saved_closure = svc.mathlib_closure_modules
+                svc.mathlib_closure_modules = frozenset({"Mathlib", "Mathlib.Algebra"})
+                try:
+                    r_imp_reg = await client.post(
+                        "/rl/register",
+                        json={
+                            "problem_id": "p_imp_parity",
+                            "challenge_code": "import Mathlib\ntheorem g : True := trivial\n",
+                        },
+                    )
+                    self.assertEqual(r_imp_reg.status_code, 422, r_imp_reg.text)
+                    self.assertIn("challenge_import_not_in_base:Mathlib", r_imp_reg.text)
+                finally:
+                    svc.mathlib_closure_modules = saved_closure
+
+        # P0.3: Different imported .olean module contents produce distinct env_id & spec_digest
+        lean_sysroot = svc.stock_env.get("LEAN_SYSROOT", "")
+        lean_exe = Path(lean_sysroot) / "bin" / "lean" if lean_sysroot else Path("lean")
+        if lean_exe.is_file():
+            with tempfile.TemporaryDirectory() as otd:
+                od = Path(otd)
+                d1, d2 = od / "m1", od / "m2"
+                d1.mkdir()
+                d2.mkdir()
+                (d1 / "ReviewBase.lean").write_text("def k : Nat := 1\n", encoding="utf-8")
+                (d2 / "ReviewBase.lean").write_text("def k : Nat := 2\n", encoding="utf-8")
+                for mod_dir in (d1, d2):
+                    proc = subprocess.run(
+                        [str(lean_exe), "-R", str(mod_dir), "-o", str(mod_dir / "ReviewBase.olean"), str(mod_dir / "ReviewBase.lean")],
+                        env=svc.stock_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+
+                digests: list[str] = []
+                env_ids: list[str] = []
+                specs: list[dict[str, Any]] = []
+                for mod_dir in (d1, d2):
+                    svc_mod = RLCheckerService(
+                        repo_root=BASE_DIR,
+                        project_dir=mod_dir,
+                        lean_version="v4.34.0-rc1",
+                        base_imports=("ReviewBase",),
+                        tier1_workers=1,
+                        tier2_workers=1,
+                    )
+                    svc_mod.stock_env["LEAN_PATH"] = f"{mod_dir}:{svc_mod.stock_env.get('LEAN_PATH', '')}".rstrip(":")
+                    svc_mod.tier1_env["LEAN_PATH"] = svc_mod.stock_env["LEAN_PATH"]
+                    try:
+                        await svc_mod.start()
+                        prob_m = await svc_mod.register_problem(
+                            RLRegisterRequest(problem_id="p_env", challenge_code="theorem g : k = k := rfl\n")
+                        )
+                        digests.append(prob_m.spec_digest)
+                        env_ids.append(svc_mod.env_id)
+                        specs.append(dict(prob_m.spec_json))
+                    finally:
+                        await svc_mod.close()
+
+                self.assertNotEqual(env_ids[0], env_ids[1])
+                self.assertNotEqual(digests[0], digests[1])
+
+                # Cross-env precompiled spec reload must be rejected
+                svc_mod2 = RLCheckerService(
+                    repo_root=BASE_DIR,
+                    project_dir=d2,
+                    lean_version="v4.34.0-rc1",
+                    base_imports=("ReviewBase",),
+                    tier1_workers=1,
+                    tier2_workers=1,
+                )
+                svc_mod2.stock_env["LEAN_PATH"] = f"{d2}:{svc_mod2.stock_env.get('LEAN_PATH', '')}".rstrip(":")
+                svc_mod2.tier1_env["LEAN_PATH"] = svc_mod2.stock_env["LEAN_PATH"]
+                try:
+                    await svc_mod2.start()
+                    with self.assertRaises(ValueError) as ctx:
+                        await svc_mod2.register_problem(RLRegisterRequest(problem_id="p_env_x", spec=specs[0]))
+                    self.assertIn("spec_env_id_mismatch", str(ctx.exception))
+                finally:
+                    await svc_mod2.close()
+
+        # P1.8: Cancellation inside try_soft_cancel must NOT strand Tier-1 worker
+        svc_c = RLCheckerService(
+            repo_root=BASE_DIR,
+            project_dir=self.tmp_path,
+            lean_version="v4.34.0-rc1",
+            base_imports=("Init",),
+            tier1_workers=1,
+            tier2_workers=1,
+        )
+        soft_entered = asyncio.Event()
+        closed_workers: list[int] = []
+
+        class _MockT1Worker(RLSubprocessWorker):
+            def __init__(self, wid: int, fail_timeout: bool) -> None:
+                super().__init__(role="tier1", bin_path=Path("/bin/true"), base_imports=("Init",), env={}, worker_id=wid, slot_id=0)
+                self._fail_timeout = fail_timeout
+                self._alive = True
+
+            @property
+            def is_alive(self) -> bool:
+                return self._alive and not self._closed
+
+            async def start(self, startup_timeout: float = 60.0, *, include_olean_paths: bool = False) -> None:
+                self._alive = True
+
+            async def request(self, payload: dict[str, Any], *, timeout: float, max_rss_kb: int = 0, expected_op: str | None = None) -> dict[str, Any]:
+                self.last_rid = "mock-rid"
+                if self._fail_timeout:
+                    raise asyncio.TimeoutError()
+                return {"ok": True, "op": "elab_export", "tier1_passed": False, "fast_reject_reason": "mock_ok"}
+
+            async def try_soft_cancel(self, rid: str | None, *, ack_timeout: float = 0.15) -> bool:
+                soft_entered.set()
+                await asyncio.sleep(10.0)
+                return True
+
+            async def close(self) -> None:
+                self._closed = True
+                self._alive = False
+                closed_workers.append(self.worker_id)
+
+        w_bad = _MockT1Worker(0, fail_timeout=True)
+        w_good = _MockT1Worker(1, fail_timeout=False)
+        svc_c._t1_all.add(w_bad)
+        svc_c._t1_idle.append(w_bad)
+        svc_c._t1_free_slots.clear()
+        svc_c._new_worker = lambda role, is_burst=False: w_good  # type: ignore[method-assign]
+        from server.rl_registry import RegisteredProblem
+
+        dummy_prob = RegisteredProblem(
+            problem_id="p_cancel", spec_digest="b2b128:test", base_imports=("Init",),
+            targets=({"name": "g", "kind": "thm"},), locked_defs=(), open_holes=(),
+            has_def_holes=False, allowed_axioms=(), allow_opaque=False, spec_json={}, options={},
+        )
+        svc_c.registry.put(dummy_prob)
+        req_c = RLCheckRequest(problem_id="p_cancel", candidates=[RLCandidateIn(id="c1", code="theorem g : True := trivial\n")])
+        task = asyncio.create_task(svc_c.check_batch(req_c))
+        await asyncio.wait_for(soft_entered.wait(), timeout=2.0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        await asyncio.gather(*list(svc_c._cleanup_tasks), return_exceptions=True)
+        await asyncio.gather(*list(svc_c._bg_tasks), return_exceptions=True)
+        self.assertIn(0, closed_workers)
+        self.assertNotIn(w_bad, svc_c._t1_all)
+        _, next_res = await svc_c.check_batch(req_c)
+        self.assertEqual(next_res[0].status, "rejected")
+        self.assertEqual(len(svc_c._t1_burst_all), 0)
+        await svc_c.close()
+
+        # P1.10: /health/ready returns 503 when configured RL roles fail startup
+        rl_fail = RLCheckerService(
+            repo_root=BASE_DIR,
+            project_dir=self.tmp_path,
+            lean_version="v4.34.0-rc1",
+            base_imports=("Init",),
+            tier1_workers=1,
+            tier2_workers=1,
+        )
+        cfg_fail = Settings(
+            host="127.0.0.1", port=8010, repl_path=self.mock_repl, project_dir=self.tmp_path,
+            max_repls=1, max_repl_uses=-1, max_repl_mem=12, init_repls={},
+        )
+        spec_fail = _MockSpec(
+            repl_bin=sys.executable, project_dir=str(self.tmp_path),
+            args=(str(self.mock_repl), str(self.count_file)), env=dict(os.environ),
+        )
+        app_fail = create_app(cfg_fail, launch_spec_override=spec_fail, rl_service_override=rl_fail)
+        with patch.object(RLSubprocessWorker, "start", side_effect=RuntimeError("boom")):
+            async with app_fail.router.lifespan_context(app_fail):
+                transport_f = httpx.ASGITransport(app=app_fail)
+                async with httpx.AsyncClient(transport=transport_f, base_url="http://test") as client_f:
+                    r_rdy = await client_f.get("/health/ready")
+                    self.assertEqual(r_rdy.status_code, 503, r_rdy.text)
+                    self.assertEqual(r_rdy.json()["state"], "unhealthy")
+                    for reason in ("rl_register_unavailable", "rl_tier1_unavailable", "rl_tier2_unavailable"):
+                        self.assertIn(reason, r_rdy.json()["degraded_reasons"])
+
+        # P2.14: Replacement Tier-1 worker reuses freed slot CPU instead of colliding with Tier-2
+        svc_aff = RLCheckerService(
+            repo_root=BASE_DIR,
+            project_dir=self.tmp_path,
+            lean_version="v4.34.0-rc1",
+            base_imports=("Init",),
+            tier1_workers=2,
+            tier2_workers=1,
+        )
+        svc_aff._worker_cpus = (1, 2, 3)
+        t1_a = svc_aff._new_worker("tier1")
+        t1_b = svc_aff._new_worker("tier1")
+        t2_a = svc_aff._new_worker("tier2")
+        self.assertEqual((t1_a.cpu_affinity, t1_b.cpu_affinity, t2_a.cpu_affinity), ((1,), (2,), (3,)))
+        svc_aff._release_slot(t1_a)
+        t1_replacement = svc_aff._new_worker("tier1")
+        self.assertEqual(t1_replacement.slot_id, 0)
+        self.assertEqual(t1_replacement.cpu_affinity, (1,))
+
 
 if __name__ == "__main__":
     unittest.main()

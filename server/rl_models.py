@@ -54,6 +54,7 @@ class RLTargetSummary(BaseModel):
 class RLRegisterResponse(BaseModel):
     problem_id: str
     spec_digest: str
+    env_id: str = ""
     base_imports: list[str]
     targets: list[RLTargetSummary]
     locked_defs: list[str]
@@ -121,4 +122,5 @@ class RLCheckItemResult(BaseModel):
 class RLCheckResponse(BaseModel):
     problem_id: str
     spec_digest: str
+    env_id: str = ""
     results: list[RLCheckItemResult]

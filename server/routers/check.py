@@ -133,8 +133,6 @@ def _normalize_repl_command_response(cmd_resp: Any) -> tuple[dict[str, Any] | No
         return None, "Malformed REPL response: invalid message field"
     if not has_env and not has_msg:
         return None, "Malformed REPL response: missing env"
-    if has_msg and not isinstance(cmd_resp.get("messages"), list):
-        cmd_resp = {**cmd_resp, "messages": [{"severity": "error", "data": str(raw_msg)}]}
     return cmd_resp, None
 
 

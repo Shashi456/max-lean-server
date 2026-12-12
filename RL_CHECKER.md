@@ -22,7 +22,7 @@ RL    ──▶ POST /rl/check ──▶ Broker (server/rl_workers.py: spec_dige
          Tier-1: leancheck_tier1      Tier-2: leancheck_tier2
          (UNTRUSTED, sandboxed)       (TRUSTED TCB: 100% stock Lean C++)
          • fail-closed bwrap          • supportInterpreter=false, loadExts=false
-         • FD-4 result / FD-3 cancel  • trustLevel=0, initializers OFF
+         • dedicated result/cancel pipes • trustLevel=0, initializers OFF
          • prefix reuse + native .so  • no C++ runtime patches, no BOLT
          • optional C++ overlay/BOLT  • replays delta onto immutable baseKEnv
                     │                           │
@@ -36,14 +36,14 @@ RL    ──▶ POST /rl/check ──▶ Broker (server/rl_workers.py: spec_dige
 - Rejects `def := sorry` holes by default (`422 def_holes_not_allowed`); opt-in `allow_def_holes=true` tracks only direct `sorry`-bodied definitions in `open_holes` while keeping fixed verifier predicates strictly body-locked.
 
 ### 2. Tier 1 — Sandboxed Warm Elaborator (`lean_rl/LeanRL/Tier1.lean`, `leancheck_tier1`)
-- Warm NDJSON worker that loads base imports once (`--leak-env`), runs synchronous elaboration with deferred single-threaded RC teardown after response flush, and communicates over a dedicated result pipe (`--result-fd`, FD-4) with 128-bit cryptographic `rid` nonces plus a separate cooperative cancel pipe (`--cancel-fd`, FD-3).
+- Warm NDJSON worker that loads base imports once (`--leak-env`), runs synchronous elaboration with deferred single-threaded RC teardown after response flush, and communicates over a dedicated OS-allocated result pipe (`--result-fd`) with 128-bit cryptographic `rid` nonces plus a separate cooperative cancel pipe (`--cancel-fd`).
 - Isolated inside fail-closed Linux `bwrap` (`--unshare-net --unshare-pid`), pinned to dedicated worker CPUs off CPU 0, and guarded by a private-anonymous child-tree RSS watchdog.
 - Supports Tier-1-only throughput accelerations: native tactics dynlibs (`--load-dynlib`), sound `stx.eqWithInfo` command-level prefix reuse (always exporting the delta against the original immutable `baseEnv`), optional custom Lean C++ runtime overlay (`flat_hash` + `fast_rc`) and `llvm-bolt` (`-icf=0`, `-split-eh`), plus `spec_digest`-sticky worker affinity and 4-band Bounded-LPT batch scheduling.
 - Any candidate matching regex or AST taint patterns (metaprogramming, IO, compiler attributes, environment mutation) retires its Tier-1 worker immediately after completion.
 
 ### 3. Tier 2 — Trusted Stock Kernel Replay Daemon (`lean_rl/LeanRL/Tier2.lean`, `leancheck_tier2`)
 - **Strict TCB Split**: Built **exclusively from 100% unmodified stock upstream Lean C++** (`supportInterpreter = false`, zero C++ runtime patches, zero BOLT, no `-rdynamic`, stripped `LD_PRELOAD`/`LD_LIBRARY_PATH`, Linux 2 MiB ELF alignment only).
-- Never calls `enableInitializersExecution`; loads pinned base imports once with `loadExts := false`, `plugins := #[]`, `trustLevel := 0`; reads stdin via O(1)-memory `readLineBounded` and prechecks JSON size, nesting depth, and numeric literals before parsing.
+- Never calls `enableInitializersExecution`; loads pinned base imports once with `loadExts := false`, `plugins := #[]`, `trustLevel := 0`; reads stdin via cap-bounded `readLineBounded` (storage proportional to line length up to `maxFrameBytes`) and prechecks JSON size, nesting depth, and numeric literals before parsing.
 - Enforces five checks in sequence on every candidate delta:
   1. **Structural prevalidation (fail-fast)**: Validate JSON/DAG bounds, reject key mismatches, duplicate declarations, base-name collisions, malformed inductive families, and non-inductive dependency cycles before target lookup.
   2. **Policy & pre-replay screening**: Verify matching `spec_digest`; reject forbidden compiler attributes (`implemented_by`, `extern`, `csimp`, `init`, `builtin_init`, `export`), `axiom`, `quot`, `unsafe`, `partial`, disallowed `opaque`, and direct or base-transitive references to `Lean.reduceBool`, `Lean.reduceNat`, `Lean.ofReduceBool`, `Lean.ofReduceNat`, `Lean.trustCompiler`, or `sorryAx` before `addDeclCore` executes.

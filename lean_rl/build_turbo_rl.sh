@@ -8,7 +8,7 @@ set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STOCK_SYS="${LEAN_RL_STOCK_SYSROOT:-$HOME/.elan/toolchains/leanprover--lean4---v4.34.0-rc1}"
-TIER1_SYS="${LEAN_RL_TIER1_SYSROOT:-$STOCK_SYS}"
+TIER1_SYS="${LEAN_RL_TIER1_SYSROOT:-}"
 STAGE_DIR="${LEAN_RL_STAGE_DIR:-/opt/leanhuge}"
 WORK_ROOT="${LEAN_RL_BUILD_WORK:-/tmp/lean_rl_turbo_build}"
 USE_BOLT=0
@@ -45,6 +45,10 @@ while [ $# -gt 0 ]; do
     *) echo "Unknown arg: $1" >&2; usage; exit 2 ;;
   esac
 done
+
+if [ -z "$TIER1_SYS" ]; then
+  TIER1_SYS="$STOCK_SYS"
+fi
 
 [ -x "$STOCK_SYS/bin/lake" ] || { echo "Missing stock lake at $STOCK_SYS/bin/lake" >&2; exit 1; }
 [ -x "$TIER1_SYS/bin/lake" ] || { echo "Missing Tier-1 lake at $TIER1_SYS/bin/lake" >&2; exit 1; }
@@ -83,6 +87,7 @@ echo "=== [2/4] Build isolated TURBO leancheck_tier1 (separate tree; NEVER touch
     "$TIER1_SYS/bin/lake" build leancheck_tier1
 )
 TURBO_T1="$WORK_ROOT/tier1_tree/.lake/build/bin/leancheck_tier1"
+TURBO_T1_SRC="$TURBO_T1"
 
 if [ "$USE_BOLT" -eq 1 ]; then
   echo "=== [2b/4] BOLT-optimizing leancheck_tier1 ONLY (instrumentation, -icf=0, -split-eh) ==="
@@ -158,26 +163,46 @@ PY
 fi
 
 echo "=== [3/4] Mandatory Stock-vs-Turbo Tier-1 export byte-parity & Stock Tier-2 acceptance gate ==="
-python3 - "$STOCK_T1" "$TURBO_T1" "$STOCK_T2" "$STOCK_REG" <<'PY'
-import hashlib, json, subprocess, sys
+python3 - "$DIR" "$STOCK_T1" "$TURBO_T1" "$STOCK_T2" "$STOCK_REG" <<'PY'
+import json, pathlib, select, subprocess, sys, time
 
-stock_t1, turbo_t1, stock_t2, stock_reg = sys.argv[1:5]
+repo_root = pathlib.Path(sys.argv[1]).resolve().parent
+sys.path.insert(0, str(repo_root))
+from server.rl_registry import compute_spec_digest, normalize_effective_options
 
-def rpc(bin_path, reqs):
+stock_t1, turbo_t1, stock_t2, stock_reg = sys.argv[2:6]
+
+def fail(msg):
+    sys.stderr.write(f"PARITY GATE FAILED: {msg}\n")
+    sys.exit(1)
+
+def rpc(bin_path, reqs, timeout_s=30.0):
     p = subprocess.Popen(
         [bin_path, "--imports", "Init"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    assert p.stdin and p.stdout
+    if p.stdin is None or p.stdout is None:
+        fail(f"{bin_path} missing pipes")
     out = []
-    for r in reqs:
-        p.stdin.write(json.dumps(r, separators=(",", ":")) + "\n")
-        p.stdin.flush()
-        line = p.stdout.readline()
-        assert line, f"{bin_path} EOF; stderr={p.stderr.read() if p.stderr else ''}"
-        out.append(json.loads(line))
-    p.stdin.close()
-    p.wait(timeout=10)
+    try:
+        for r in reqs:
+            p.stdin.write(json.dumps(r, separators=(",", ":")) + "\n")
+            p.stdin.flush()
+            deadline = time.monotonic() + timeout_s
+            ready, _, _ = select.select([p.stdout.fileno()], [], [], max(0.1, deadline - time.monotonic()))
+            if not ready:
+                fail(f"{bin_path} timed out reading response for rid={r.get('rid')}")
+            line = p.stdout.readline()
+            if not line:
+                err_txt = p.stderr.read() if p.stderr else ""
+                fail(f"{bin_path} EOF for rid={r.get('rid')}; stderr={err_txt}")
+            out.append(json.loads(line))
+        p.stdin.close()
+        p.wait(timeout=10)
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait(timeout=5)
     return out
 
 challenge = (
@@ -187,9 +212,12 @@ challenge = (
     "theorem g (n : Nat) : helper n = n + 1 := by sorry\n"
 )
 reg_out = rpc(stock_reg, [{"rid": "r1", "op": "compile_target", "problem_id": "gate", "code": challenge, "targets": [{"name": "g", "kind": "thm"}]}])[0]
-assert reg_out.get("ok"), reg_out
-spec = reg_out["spec"]
-digest = "b2b128:" + hashlib.blake2b(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode(), digest_size=16).hexdigest()
+if not reg_out.get("ok"):
+    fail(f"compile_target failed: {reg_out}")
+spec = dict(reg_out["spec"])
+eff_opts = normalize_effective_options(reg_out.get("effective_options"))
+spec["options"] = eff_opts
+digest = compute_spec_digest(base_imports=["Init"], spec_json=spec, problem_id="gate", options=eff_opts)
 spec["spec_digest"] = digest
 
 cand_ok = (
@@ -200,27 +228,33 @@ cand_ok = (
 )
 cand_bad = "theorem g (n : Nat) : n = n + 1 := rfl\n"
 reqs = [
-    {"rid": "c1", "op": "elab_export", "code": cand_ok, "target_names": ["g"], "scope_key": f"gate:{digest}"},
-    {"rid": "c2", "op": "elab_export", "code": cand_ok, "target_names": ["g"], "scope_key": f"gate:{digest}"},
-    {"rid": "c3", "op": "elab_export", "code": cand_bad, "target_names": ["g"], "scope_key": f"gate:{digest}"},
+    {"rid": "c1", "op": "elab_export", "code": cand_ok, "target_names": ["g"], "options": eff_opts, "scope_key": f"gate:{digest}"},
+    {"rid": "c2", "op": "elab_export", "code": cand_ok, "target_names": ["g"], "options": eff_opts, "scope_key": f"gate:{digest}"},
+    {"rid": "c3", "op": "elab_export", "code": cand_bad, "target_names": ["g"], "options": eff_opts, "scope_key": f"gate:{digest}"},
+    {"rid": "s1", "op": "stats"},
 ]
 s_res = rpc(stock_t1, reqs)
 t_res = rpc(turbo_t1, reqs)
-for idx in range(len(reqs)):
-    assert s_res[idx]["tier1_passed"] == t_res[idx]["tier1_passed"], (idx, s_res[idx], t_res[idx])
-    if s_res[idx]["tier1_passed"]:
+for idx in range(3):
+    if s_res[idx].get("tier1_passed") != t_res[idx].get("tier1_passed"):
+        fail(f"tier1_passed mismatch on req {idx}: stock={s_res[idx]} turbo={t_res[idx]}")
+    if s_res[idx].get("tier1_passed"):
         s_exp = json.dumps(s_res[idx]["export"], sort_keys=True, separators=(",", ":"))
         t_exp = json.dumps(t_res[idx]["export"], sort_keys=True, separators=(",", ":"))
-        assert s_exp == t_exp, f"Tier-1 export parity mismatch on req {idx}"
+        if s_exp != t_exp:
+            fail(f"Tier-1 export parity mismatch on req {idx}")
+if t_res[3].get("prefix_cache_hits", 0) < 1:
+    fail(f"Expected >= 1 prefix cache hit on repeated candidate, got {t_res[3]}")
 
 t2_res = rpc(stock_t2, [
     {"rid": "t0", "op": "register_target", "spec": spec, "replace": True},
     {"rid": "t1", "op": "check_delta", "problem_id": "gate", "spec_digest": digest, "export": t_res[0]["export"]},
     {"rid": "t2", "op": "check_delta", "problem_id": "gate", "spec_digest": digest, "export": t_res[1]["export"]},
 ])
-assert t2_res[0].get("ok"), t2_res[0]
-assert t2_res[1].get("status") == "accepted", t2_res[1]
-assert t2_res[2].get("status") == "accepted", t2_res[2]
+if not t2_res[0].get("ok"):
+    fail(f"Tier-2 register_target failed: {t2_res[0]}")
+if t2_res[1].get("status") != "accepted" or t2_res[2].get("status") != "accepted":
+    fail(f"Tier-2 acceptance failed: {t2_res[1:]}")
 print("PARITY GATE PASSED: stock Tier-1 == turbo Tier-1 (cold & prefix-warm) && stock Tier-2 accepted")
 PY
 
@@ -232,37 +266,42 @@ elif [ ! -w "$STAGE_DIR" ]; then
   SUDO_STAGE="sudo"
 fi
 stage_one() {
-  local src="$1" name="$2"
+  local bin_src="$1" name="$2" orig_src="$3"
   local tmp="$STAGE_DIR/${name}.tmp.$$"
   if [ -n "$SUDO_STAGE" ]; then
-    sudo install -o root -g root -m 0555 "$src" "$tmp"
+    sudo install -o root -g root -m 0555 "$bin_src" "$tmp"
     sudo mv -f "$tmp" "$STAGE_DIR/$name"
   else
-    cp "$src" "$tmp"
+    cp "$bin_src" "$tmp"
     chmod 0555 "$tmp"
     mv -f "$tmp" "$STAGE_DIR/$name"
   fi
-  local b2b_val sha_val
-  b2b_val="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.blake2b(pathlib.Path(sys.argv[1]).read_bytes(), digest_size=16).hexdigest())' "$STAGE_DIR/$name")"
+  local src_b2b bin_b2b sha_val
+  src_b2b="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.blake2b(pathlib.Path(sys.argv[1]).read_bytes(), digest_size=16).hexdigest())' "$orig_src")"
+  bin_b2b="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.blake2b(pathlib.Path(sys.argv[1]).read_bytes(), digest_size=16).hexdigest())' "$STAGE_DIR/$name")"
   sha_val="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$STAGE_DIR/$name")"
   if [ -n "$SUDO_STAGE" ]; then
-    printf '%s\n' "$b2b_val" | sudo tee "$STAGE_DIR/${name}.src_b2b" >/dev/null
-    printf '%s  %s\n' "$sha_val" "$STAGE_DIR/$name" | sudo tee "$STAGE_DIR/${name}.sha256" >/dev/null
-    sudo chown root:root "$STAGE_DIR/${name}.src_b2b" "$STAGE_DIR/${name}.sha256"
-    sudo chmod 0644 "$STAGE_DIR/${name}.src_b2b" "$STAGE_DIR/${name}.sha256"
+    printf '%s %s\n' "$src_b2b" "$bin_b2b" | sudo tee "$STAGE_DIR/${name}.src_b2b.tmp.$$" >/dev/null
+    printf '%s  %s\n' "$sha_val" "$STAGE_DIR/$name" | sudo tee "$STAGE_DIR/${name}.sha256.tmp.$$" >/dev/null
+    sudo chown root:root "$STAGE_DIR/${name}.src_b2b.tmp.$$" "$STAGE_DIR/${name}.sha256.tmp.$$"
+    sudo chmod 0644 "$STAGE_DIR/${name}.src_b2b.tmp.$$" "$STAGE_DIR/${name}.sha256.tmp.$$"
+    sudo mv -f "$STAGE_DIR/${name}.src_b2b.tmp.$$" "$STAGE_DIR/${name}.src_b2b"
+    sudo mv -f "$STAGE_DIR/${name}.sha256.tmp.$$" "$STAGE_DIR/${name}.sha256"
   else
-    printf '%s\n' "$b2b_val" > "$STAGE_DIR/${name}.src_b2b"
-    printf '%s  %s\n' "$sha_val" "$STAGE_DIR/$name" > "$STAGE_DIR/${name}.sha256"
+    printf '%s %s\n' "$src_b2b" "$bin_b2b" > "$STAGE_DIR/${name}.src_b2b.tmp.$$"
+    printf '%s  %s\n' "$sha_val" "$STAGE_DIR/$name" > "$STAGE_DIR/${name}.sha256.tmp.$$"
+    mv -f "$STAGE_DIR/${name}.src_b2b.tmp.$$" "$STAGE_DIR/${name}.src_b2b"
+    mv -f "$STAGE_DIR/${name}.sha256.tmp.$$" "$STAGE_DIR/${name}.sha256"
   fi
 }
 
-stage_one "$TURBO_T1" "leancheck_tier1"
-stage_one "$STOCK_T2" "leancheck_tier2"
-stage_one "$STOCK_REG" "leancheck_register"
+stage_one "$TURBO_T1" "leancheck_tier1" "$TURBO_T1_SRC"
+stage_one "$STOCK_T2" "leancheck_tier2" "$STOCK_T2"
+stage_one "$STOCK_REG" "leancheck_register" "$STOCK_REG"
 
-# Also update local .lake/build/bin/ with stock Tier-2/Register and built Tier-1
+# Also update local .lake/build/bin/ with un-BOLTed Tier-1 source (matching .src_b2b) and stock Tier-2/Register
 mkdir -p "$DIR/.lake/build/bin"
-cp -f "$TURBO_T1" "$DIR/.lake/build/bin/leancheck_tier1"
+cp -f "$TURBO_T1_SRC" "$DIR/.lake/build/bin/leancheck_tier1"
 cp -f "$STOCK_T2" "$DIR/.lake/build/bin/leancheck_tier2"
 cp -f "$STOCK_REG" "$DIR/.lake/build/bin/leancheck_register"
 chmod 0755 "$DIR/.lake/build/bin/leancheck_tier1" "$DIR/.lake/build/bin/leancheck_tier2" "$DIR/.lake/build/bin/leancheck_register"

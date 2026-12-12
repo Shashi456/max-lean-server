@@ -877,7 +877,9 @@ private partial def loop
             pure <| Json.compress <| Json.mkObj ([
               ("ok", Json.bool true),
               ("op", Json.str "ping"),
-              ("base_imports", Json.arr (baseImports.map Json.str))
+              ("base_imports", Json.arr (baseImports.map Json.str)),
+              ("lean_version", Json.str Lean.versionString),
+              ("lean_githash", Json.str Lean.githash)
             ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
           | "stats" =>
             let pst ← prefixCacheRef.get

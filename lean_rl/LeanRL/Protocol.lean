@@ -49,6 +49,7 @@ structure RegisteredTarget where
   allowedAxioms : Array Name
   allowOpaque : Bool := false
   hasDefHoles : Bool := false
+  optionsJson : Option Json := none
   deriving Inhabited
 
 structure DecodedDelta where
@@ -336,6 +337,15 @@ def normalizeKindString (s : String) : Except String String :=
   | "rec" | "recursor" => pure "rec"
   | "quot" => pure "quot"
   | _ => throw s!"unknown_kind:{s}"
+
+def validateTargetKindAdmissible (allowOpaque : Bool) (name : Name) (kind : String) : Except String Unit := do
+  match kind with
+  | "axiom" => throw s!"target_axiom_forbidden:{name}"
+  | "quot" => throw s!"target_quot_forbidden:{name}"
+  | "opaque" =>
+    if !allowOpaque then
+      throw s!"target_opaque_forbidden:{name}"
+  | _ => pure ()
 
 def stripMData (e : Expr) : Expr :=
   match e with
@@ -746,7 +756,7 @@ def encodeTargetSpec (spec : RegisteredTarget) : Except String Json := do
       hs := hs.push (← encodeTargetDecl h)
     return (ts, lds, hs)
   ).run {}
-  return Json.mkObj [
+  return Json.mkObj ([
     ("protocol", Json.str protocolVersion),
     ("problem_id", Json.str spec.problemId),
     ("spec_digest", Json.str spec.specDigest),
@@ -759,7 +769,7 @@ def encodeTargetSpec (spec : RegisteredTarget) : Except String Json := do
     ("allowed_axioms", Json.arr (spec.allowedAxioms.map nameToLosslessJson)),
     ("allow_opaque", Json.bool spec.allowOpaque),
     ("has_def_holes", Json.bool (spec.hasDefHoles || !spec.openHoles.isEmpty))
-  ]
+  ] ++ match spec.optionsJson with | some oj => [("options", oj)] | none => [])
 
 private def getField (j : Json) (k : String) : Except String Json :=
   match j.getObjVal? k with
@@ -1225,5 +1235,32 @@ def applyOptionsJsonStrict (baseOpts : Options) (optsJson? : Option Json) : Exce
       | _ => throw s!"invalid_option_value:{k}"
   | some .null | none => pure baseOpts
   | some _ => throw "invalid_options_object"
+
+def dataValueToJson : DataValue → Option Json
+  | .ofString s => some (Json.str s)
+  | .ofBool b => some (Json.bool b)
+  | .ofNat n => some (Json.num n)
+  | .ofInt i => some (Json.num i)
+  | .ofName nm => some (Json.str nm.toString)
+  | .ofSyntax _ => none
+
+def optionsToJson (opts : Options) : Json := Id.run do
+  let mut pairs : Array (String × Json) := #[]
+  for (k, v) in opts do
+    if let some jv := dataValueToJson v then
+      pairs := pairs.push (k.toString, jv)
+  pairs := pairs.qsort fun a b => a.1 < b.1
+  return Json.mkObj pairs.toList
+
+def collectImportedOLeanPathsJson (moduleNames : Array Name) : IO Json := do
+  let mut out : Array Json := Array.mkEmpty moduleNames.size
+  for m in moduleNames do
+    let pathStr ← try
+      let p ← Lean.findOLean m
+      pure p.toString
+    catch _ =>
+      pure ""
+    out := out.push (Json.arr #[Json.str m.toString, Json.str pathStr])
+  return Json.arr out
 
 end LeanRL

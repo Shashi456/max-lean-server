@@ -4,10 +4,9 @@
 
 extern void lean_rl_call_reset_heartbeat(void);
 
-LEAN_EXPORT lean_obj_res lean_rl_reset_kernel_heartbeat(lean_obj_arg w) {
-    (void)w;
+LEAN_EXPORT lean_obj_res lean_rl_reset_kernel_heartbeat(void) {
     lean_rl_call_reset_heartbeat();
-    return lean_io_result_mk_ok(lean_box(0));
+    return lean_box(0);
 }
 
 static int is_valid_utf8(const unsigned char *s, size_t n) {
@@ -37,8 +36,7 @@ static int is_valid_utf8(const unsigned char *s, size_t n) {
     return 1;
 }
 
-LEAN_EXPORT lean_obj_res lean_rl_read_stdin_line_bounded(size_t max_bytes, lean_obj_arg w) {
-    (void)w;
+LEAN_EXPORT lean_obj_res lean_rl_read_stdin_line_bounded(size_t max_bytes) {
     size_t cap = 4096;
     if (cap > max_bytes + 2) cap = max_bytes + 2;
     if (cap < 16) cap = 16;

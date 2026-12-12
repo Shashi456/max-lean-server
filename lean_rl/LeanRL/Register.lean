@@ -16,53 +16,67 @@ private def mkErr (msg : String) (rid? : Option String) : Json :=
     ("error", Json.str msg)
   ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
 
-private partial def unwrapLamMData : Expr → Expr
-  | .mdata _ b => unwrapLamMData b
-  | .lam _ _ b _ => unwrapLamMData b
-  | e => e
+private partial def unwrapLamMDataCheckingTypes : Expr → Option Expr
+  | .mdata _ b => unwrapLamMDataCheckingTypes b
+  | .lam _ ty b _ =>
+    if ty.getUsedConstantsAsSet.contains ``sorryAx then none
+    else unwrapLamMDataCheckingTypes b
+  | e => some e
+
+private partial def unpackAppNoMData (e : Expr) (revArgs : Array Expr := #[]) : Expr × Array Expr :=
+  match stripMData e with
+  | .app f a => unpackAppNoMData f (revArgs.push a)
+  | fn => (fn, revArgs.reverse)
+
+private def isBareSorryExpr (e : Expr) : Bool :=
+  let (fn, args) := unpackAppNoMData e
+  if !fn.isConstOf ``sorryAx then false
+  else if args.size == 2 then
+    !args[0]!.getUsedConstantsAsSet.contains ``sorryAx &&
+    !args[1]!.getUsedConstantsAsSet.contains ``sorryAx
+  else if args.size == 3 then
+    match stripMData args[0]! with
+    | .forallE _ dom _ _ =>
+      (stripMData dom).isConstOf ``Lean.Name &&
+      !args[0]!.getUsedConstantsAsSet.contains ``sorryAx &&
+      !args[1]!.getUsedConstantsAsSet.contains ``sorryAx &&
+      !args[2]!.hasLooseBVars &&
+      !args[2]!.getUsedConstantsAsSet.contains ``sorryAx
+    | _ => false
+  else
+    false
 
 private def isDirectSorryHole (ci : ConstantInfo) : Bool :=
   match ci with
   | .defnInfo dv =>
     if dv.safety != .safe then false
     else
-      let body := unwrapLamMData dv.value
-      body.getAppFn.isConstOf ``sorryAx
+      match unwrapLamMDataCheckingTypes dv.value with
+      | none => false
+      | some body => isBareSorryExpr body
   | _ => false
 
-private def hasAncestorIn (n : Name) (roots : Std.HashSet Name) : Bool :=
+private def posLe (a b : Position) : Bool :=
+  a.line < b.line || (a.line == b.line && a.column <= b.column)
+
+private def posLt (a b : Position) : Bool :=
+  a.line < b.line || (a.line == b.line && a.column < b.column)
+
+private def rangeStrictlyInside (inner outer : DeclarationRange) : Bool :=
+  posLe outer.pos inner.pos &&
+  posLe inner.endPos outer.endPos &&
+  (posLt outer.pos inner.pos || posLt inner.endPos outer.endPos)
+
+private def isExampleDeclName (n : Name) : Bool :=
   match n with
-  | .anonymous => false
-  | .str p _ | .num p _ =>
-    if roots.contains p then true
-    else hasAncestorIn p roots
+  | .str _ "_example" => true
+  | _ => n == `_example
 
-private def isAllDigits (cs : List Char) : Bool :=
-  !cs.isEmpty && cs.all fun c => '0' ≤ c && c ≤ '9'
-
-private def isAuxHelperName (deltaNames : Std.HashSet Name) (n : Name) : Bool :=
-  if n.hasMacroScopes || n == `_example then true
-  else
-    let userN := privateToUserName n
-    let underDelta := hasAncestorIn n deltaNames || hasAncestorIn userN deltaNames
-    if !underDelta then
-      match n with
-      | .str _ "_example" => true
-      | _ => false
-    else
-      n.isInternalDetail ||
-      match n with
-      | .str _ s =>
-        s == "_example" || s.startsWith "_aux" || s.startsWith "_proof_" ||
-        s.startsWith "_sunfold" || s.startsWith "_default" ||
-        s.startsWith "_closed_" || s.startsWith "_lambda_" ||
-        s == "eq_def" || s == "eq_unfold" || s == "splitter" || s == "congr_simp" ||
-        (s.startsWith "eq_" && isAllDigits (s.toList.drop 3)) ||
-        (s.startsWith "match_" && isAllDigits (s.toList.drop 6)) ||
-        s == "below" || s == "brecOn" || s == "binductionOn" ||
-        s == "noConfusion" || s == "noConfusionType" || s == "ctorIdx" || s == "ctorElim" ||
-        s == "ctorElimType" || s == "casesOn" || s == "recOn" || s == "sizeOf_spec"
-      | _ => false
+private def isStrictlyNestedInAny (ranges : Std.HashMap Name DeclarationRange)
+    (parents : Array (Name × DeclarationRange)) (n : Name) : Bool :=
+  match ranges[n]? with
+  | none => false
+  | some r => parents.any fun (pn, pr) => pn != n && rangeStrictlyInside r pr
 
 private def validateLockedDeltaDecl (allowOpaque : Bool) (c : Name) (ci : ConstantInfo) : Except String Unit := do
   if ci.isUnsafe then throw s!"locked_decl_unsafe:{c}"
@@ -183,26 +197,19 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
     | some (.axiomInfo _) => pure ()
     | _ => return mkErr s!"unknown_allowed_axiom:{ax}" rid?
 
-  let mut deltaNames : Std.HashSet Name := {}
-  let mut thmNames : Std.HashSet Name := {}
-  let mut thmBodyRefs : Std.HashSet Name := {}
-  for (n, ci) in deltaArr do
-    deltaNames := deltaNames.insert n
-    if let .thmInfo tv := ci then
-      thmNames := thmNames.insert n
-      for used in tv.value.getUsedConstants do
-        thmBodyRefs := thmBodyRefs.insert used
+  let mut sourceRanges : Std.HashMap Name DeclarationRange := {}
+  for (n, _) in deltaArr do
+    if !n.hasMacroScopes && !isExampleDeclName n then
+      if let some dr := Lean.declRangeExt.find? finalCmdState.env n then
+        sourceRanges := sourceRanges.insert n dr.range
+  let allSourceRanges := sourceRanges.toArray
 
   let mut targetSpecs : Array TargetDeclSpec := #[]
   let mut targetNameSet : Std.HashSet Name := {}
   if reqTargets.isEmpty then
     for (n, ci) in deltaArr do
       if let .thmInfo tv := ci then
-        let thmUsesSorry := tv.value.getUsedConstantsAsSet.contains ``sorryAx
-        -- Exclude only proof-body-hoisted helpers (e.g. `let rec go` inside a theorem's proof),
-        -- never standalone user-declared sub-theorems.
-        let hoistedProofHelper := !thmUsesSorry && hasAncestorIn n thmNames && thmBodyRefs.contains n
-        if !isAuxHelperName deltaNames n && !hoistedProofHelper then
+        if sourceRanges.contains n && !isStrictlyNestedInAny sourceRanges allSourceRanges n then
           targetSpecs := targetSpecs.push {
             name := n, kind := "thm", levelParams := tv.levelParams, type := tv.type, allowNegation := false
           }
@@ -215,6 +222,14 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
         | return mkErr s!"target_not_found_in_challenge:{tn}" rid?
       if constKindTag ci != kind then
         return mkErr s!"target_kind_mismatch:{tn}:expected={kind}:got={constKindTag ci}" rid?
+      if ci.isUnsafe then
+        return mkErr s!"target_unsafe_forbidden:{tn}" rid?
+      if ci.isPartial then
+        return mkErr s!"target_partial_forbidden:{tn}" rid?
+      if let .error err := validateTargetKindAdmissible allowOpaque tn kind then
+        return mkErr err rid?
+      if ci.type.getUsedConstantsAsSet.contains ``sorryAx then
+        return mkErr s!"target_type_uses_sorry:{tn}" rid?
       if kind == "defn" && isDirectSorryHole ci && !allowDefHoles then
         return mkErr s!"def_holes_not_allowed:{tn}" rid?
       targetSpecs := targetSpecs.push {
@@ -233,14 +248,21 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
         let prev := recsByInduct[indName]?.getD #[]
         recsByInduct := recsByInduct.insert indName (prev.push n)
 
+  let mut targetRanges : Array (Name × DeclarationRange) := #[]
+  for tn in targetNameSet.toList do
+    if let some r := sourceRanges[tn]? then
+      targetRanges := targetRanges.push (tn, r)
+
   let mut topHoleRoots : Std.HashSet Name := {}
   for (n, ci) in deltaArr do
-    if !targetNameSet.contains n && !isAuxHelperName deltaNames n && !hasAncestorIn n targetNameSet && isDirectSorryHole ci then
+    if !targetNameSet.contains n && sourceRanges.contains n
+        && !isStrictlyNestedInAny sourceRanges targetRanges n && isDirectSorryHole ci then
       topHoleRoots := topHoleRoots.insert n
 
-  let mut excludedRoots : Std.HashSet Name := targetNameSet
+  let mut excludedRanges : Array (Name × DeclarationRange) := targetRanges
   for h in topHoleRoots.toList do
-    excludedRoots := excludedRoots.insert h
+    if let some r := sourceRanges[h]? then
+      excludedRanges := excludedRanges.push (h, r)
 
   let mut worklist : Array Name := #[]
   for t in targetSpecs do
@@ -262,7 +284,7 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
       worklist := worklist.push h
     for (n, _) in deltaArr do
       if !targetNameSet.contains n && !topHoleRoots.contains n
-          && !isAuxHelperName deltaNames n && !hasAncestorIn n excludedRoots then
+          && sourceRanges.contains n && !isStrictlyNestedInAny sourceRanges excludedRanges n then
         worklist := worklist.push n
 
   let mut visited : Std.HashSet Name := {}
@@ -317,6 +339,7 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
   lockedDefs := lockedDefs.qsort fun a b => Name.quickLt a.name b.name
   openHoles := openHoles.qsort fun a b => Name.quickLt a.name b.name
 
+  let effOptsJson := optionsToJson opts
   let reg : RegisteredTarget := {
     problemId
     specDigest
@@ -326,6 +349,7 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
     allowedAxioms
     allowOpaque
     hasDefHoles := !openHoles.isEmpty
+    optionsJson := some effOptsJson
   }
   match encodeTargetSpec reg with
   | .error e => return mkErr s!"encode_target_spec_failed:{e}" rid?
@@ -340,12 +364,6 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
       ]
     let lockedNames := lockedDefs.map fun ld => Json.str (formatNameStrict ld.name)
     let holeNames := openHoles.map fun h => Json.str (formatNameStrict h.name)
-    let effectiveAutoImplicit := opts.getBool `autoImplicit false
-    let mut effOptsObj : List (String × Json) := [("autoImplicit", Json.bool effectiveAutoImplicit)]
-    if let some (.obj kvs) := optsJson? then
-      for (k, v) in kvs.toList do
-        if k != "autoImplicit" then
-          effOptsObj := effOptsObj ++ [(k, v)]
     return Json.mkObj ([
       ("ok", Json.bool true),
       ("op", Json.str "compile_target"),
@@ -356,21 +374,22 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
       ("has_def_holes", Json.bool (!openHoles.isEmpty)),
       ("allowed_axioms", Json.arr (allowedAxioms.map (Json.str ∘ formatNameStrict))),
       ("allow_opaque", Json.bool allowOpaque),
-      ("effective_options", Json.mkObj effOptsObj),
+      ("effective_options", effOptsJson),
       ("spec", specJson)
     ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
 
 private partial def loop (baseEnv : Environment) (baseImports : Array String)
+    (importedModNames : Array Name)
     (reader : BoundedLineReader) (out : IO.FS.Stream) : IO Unit := do
   match ← readLineBounded reader maxFrameBytes with
   | none => return ()
   | some (.error readErr) =>
     writeJsonLine out (mkErr readErr none)
-    loop baseEnv baseImports reader out
+    loop baseEnv baseImports importedModNames reader out
   | some (.ok line) =>
     let trimmed := line.trimAscii.toString
     if trimmed.isEmpty then
-      loop baseEnv baseImports reader out
+      loop baseEnv baseImports importedModNames reader out
     else
       let resp ← match Json.parse trimmed with
         | .error e => pure (mkErr s!"json_parse_error:{e}" (extractRidBestEffort trimmed))
@@ -379,16 +398,23 @@ private partial def loop (baseEnv : Environment) (baseImports : Array String)
           let op := (j.getObjValAs? String "op").toOption.getD ""
           match op with
           | "ping" =>
+            let wantPaths := (j.getObjValAs? Bool "include_olean_paths").toOption.getD false
+            let extraPaths ← if wantPaths then
+              pure [("olean_paths", ← collectImportedOLeanPathsJson importedModNames)]
+            else
+              pure []
             pure <| Json.mkObj ([
               ("ok", Json.bool true),
               ("op", Json.str "ping"),
-              ("base_imports", Json.arr (baseImports.map Json.str))
-            ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
+              ("base_imports", Json.arr (baseImports.map Json.str)),
+              ("lean_version", Json.str Lean.versionString),
+              ("lean_githash", Json.str Lean.githash)
+            ] ++ extraPaths ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
           | "compile_target" =>
             handleCompileTarget baseEnv j rid?
           | _ => pure (mkErr s!"unknown_op:{op}" rid?)
       writeJsonLine out resp
-      loop baseEnv baseImports reader out
+      loop baseEnv baseImports importedModNames reader out
 
 unsafe def runMain (args : List String) : IO Unit := do
   if args.contains "--capabilities" then
@@ -418,7 +444,7 @@ unsafe def runMain (args : List String) : IO Unit := do
 
   let reader ← mkBoundedLineReader (← IO.getStdin)
   let out ← IO.getStdout
-  loop baseEnv (imports.map fun i => i.module.toString) reader out
+  loop baseEnv (imports.map fun i => i.module.toString) baseEnv.header.moduleNames reader out
   IO.Process.exit 0
 
 end LeanRL.Register

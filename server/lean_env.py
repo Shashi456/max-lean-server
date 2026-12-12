@@ -180,15 +180,30 @@ def _files_match(src_path: str, cand_path: str) -> bool:
     return (d_src := _file_digest(src_path)) is not None and d_src == _file_digest(cand_path)
 
 
-def verify_hugetext_binary(bin_path: Path) -> bool:
+def _parse_hugetext_sidecar(sidecar: Path) -> tuple[str, str] | None:
+    try:
+        parts = sidecar.read_text(encoding="ascii").strip().lower().split()
+    except OSError:
+        return None
+    if len(parts) == 2 and all(len(p) == 32 and all(c in "0123456789abcdef" for c in p) for p in parts):
+        return parts[0], parts[1]
+    return None
+
+
+def verify_hugetext_binary(bin_path: Path, *, src_path: Path | None = None) -> bool:
     if not (bin_path.is_file() and os.access(bin_path, os.X_OK)):
         return False
     if (sidecar := bin_path.with_name(bin_path.name + ".src_b2b")).is_file():
-        try:
-            expected = sidecar.read_text(encoding="utf-8").strip().lower()
-            return bool(expected) and (d := _file_digest(bin_path)) is not None and d.hex() == expected
-        except OSError:
+        parsed = _parse_hugetext_sidecar(sidecar)
+        if parsed is None:
             return False
+        exp_src, exp_bin = parsed
+        if (d_bin := _file_digest(bin_path)) is None or d_bin.hex() != exp_bin:
+            return False
+        if src_path is not None and src_path.is_file():
+            if (d_src := _file_digest(src_path)) is None or d_src.hex() != exp_src:
+                return False
+        return True
     return True
 
 
@@ -224,11 +239,12 @@ def resolve_hugetext_path(source_path: str, hugetext_dir: str | None = None, *, 
         if _files_match(real_src, cand):
             return cand, True
         if (sidecar := Path(f"{cand}.src_b2b")).is_file():
-            try:
-                if (d_src := _file_digest(real_src)) is not None and sidecar.read_text(encoding="ascii").strip().lower() == d_src.hex():
+            parsed = _parse_hugetext_sidecar(sidecar)
+            if parsed is not None:
+                exp_src, exp_bin = parsed
+                d_src, d_cand = _file_digest(real_src), _file_digest(cand)
+                if d_src is not None and d_cand is not None and d_src.hex() == exp_src and d_cand.hex() == exp_bin:
                     return cand, True
-            except OSError:
-                pass
 
     auto_stage = os.environ.get("LEAN_SERVER_HUGETEXT_AUTO_STAGE", "1").strip().lower() not in _OFF_TOKENS
     if not (auto_stage and (hugetext_dir is not None or explicit_env is not None or _is_linux_tmpfs(hdir)) and os.access(hdir, os.W_OK)):
@@ -238,6 +254,7 @@ def resolve_hugetext_path(source_path: str, hugetext_dir: str | None = None, *, 
         shutil.copyfile(real_src, tmp_cand)
         os.chmod(tmp_cand, (os.stat(real_src).st_mode & 0o777) | (0o111 if require_exec else 0o444))
         os.replace(tmp_cand, cand)
+        Path(f"{cand}.src_b2b").unlink(missing_ok=True)
         if os.path.isfile(cand) and os.access(cand, mode_flag) and _files_match(real_src, cand):
             return cand, True
     except OSError:
