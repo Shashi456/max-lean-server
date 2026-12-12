@@ -91,6 +91,15 @@ class CpuTopologyPlan:
 
 
 @dataclass(frozen=True, slots=True)
+class CpuPlan:
+    allowed_cpus: tuple[int, ...]
+    orchestrator_cpu: int | None
+    worker_cpus: tuple[int, ...]
+    physical_worker_cpus: tuple[int, ...] = ()
+    smt_worker_cpus: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class ReplLaunchSpec:
     project_dir: str
     repl_bin: str
@@ -193,17 +202,20 @@ def _parse_hugetext_sidecar(sidecar: Path) -> tuple[str, str] | None:
 def verify_hugetext_binary(bin_path: Path, *, src_path: Path | None = None) -> bool:
     if not (bin_path.is_file() and os.access(bin_path, os.X_OK)):
         return False
-    if (sidecar := bin_path.with_name(bin_path.name + ".src_b2b")).is_file():
-        parsed = _parse_hugetext_sidecar(sidecar)
-        if parsed is None:
+    sidecar = bin_path.with_name(bin_path.name + ".src_b2b")
+    if not sidecar.is_file():
+        return False
+    parsed = _parse_hugetext_sidecar(sidecar)
+    if parsed is None:
+        return False
+    exp_src, exp_bin = parsed
+    if (d_bin := _file_digest(bin_path)) is None or d_bin.hex() != exp_bin:
+        return False
+    if src_path is not None:
+        if not src_path.is_file():
             return False
-        exp_src, exp_bin = parsed
-        if (d_bin := _file_digest(bin_path)) is None or d_bin.hex() != exp_bin:
+        if (d_src := _file_digest(src_path)) is None or d_src.hex() != exp_src:
             return False
-        if src_path is not None and src_path.is_file():
-            if (d_src := _file_digest(src_path)) is None or d_src.hex() != exp_src:
-                return False
-        return True
     return True
 
 
@@ -222,49 +234,72 @@ def _is_linux_tmpfs(dir_path: str) -> bool:
     return best_fs in ("tmpfs", "hugetlbfs")
 
 
+def _verify_staged_file_with_sidecar(cand_path: str, src_hex: str, *, require_exec: bool) -> bool:
+    mode_flag = os.R_OK | (os.X_OK if require_exec else 0)
+    if not (os.path.isfile(cand_path) and os.access(cand_path, mode_flag)):
+        return False
+    sidecar = Path(f"{cand_path}.src_b2b")
+    if not sidecar.is_file():
+        return False
+    parsed = _parse_hugetext_sidecar(sidecar)
+    if parsed is None:
+        return False
+    exp_src, exp_bin = parsed
+    if exp_src != src_hex:
+        return False
+    d_cand = _file_digest(cand_path)
+    return d_cand is not None and d_cand.hex() == exp_bin
+
+
 def resolve_hugetext_path(source_path: str, hugetext_dir: str | None = None, *, require_exec: bool = False) -> tuple[str, bool]:
     if require_exec and hugetext_dir is None and (explicit_bin := os.environ.get("LEAN_SERVER_HUGETEXT_REPL", "").strip()):
-        if explicit_bin.lower() not in _OFF_TOKENS and os.path.isfile(explicit_bin) and os.access(explicit_bin, os.R_OK | os.X_OK):
+        if explicit_bin.lower() not in _OFF_TOKENS and verify_hugetext_binary(Path(explicit_bin), src_path=Path(source_path) if os.path.isfile(source_path) else None):
             return os.path.realpath(explicit_bin), True
     explicit_env = os.environ.get("LEAN_SERVER_HUGETEXT_DIR")
     raw_dir = (explicit_env if explicit_env is not None else DEFAULT_HUGETEXT_DIR) if hugetext_dir is None else hugetext_dir
     if raw_dir.strip().lower() in _OFF_TOKENS or not os.path.isfile(source_path) or not os.path.isdir(hdir_raw := raw_dir.strip()):
         return source_path, False
     real_src, hdir = os.path.realpath(source_path), os.path.realpath(hdir_raw)
-    if os.path.dirname(real_src) == hdir:
-        return real_src, True
-    cand = os.path.join(hdir, os.path.basename(real_src))
-    mode_flag = os.R_OK | (os.X_OK if require_exec else 0)
-    if os.path.isfile(cand) and os.access(cand, mode_flag):
-        if _files_match(real_src, cand):
+    if os.path.dirname(real_src) == hdir or os.path.dirname(os.path.dirname(real_src)) == hdir:
+        return (real_src, True) if (not require_exec or verify_hugetext_binary(Path(real_src))) else (source_path, False)
+    d_src = _file_digest(real_src)
+    if d_src is None:
+        return source_path, False
+    src_hex = d_src.hex()
+    b2b16 = src_hex[:16]
+    fname = os.path.basename(real_src)
+    ns_dir = os.path.join(hdir, b2b16)
+    ns_cand = os.path.join(ns_dir, fname)
+    flat_cand = os.path.join(hdir, fname)
+
+    for cand in (ns_cand, flat_cand):
+        if _verify_staged_file_with_sidecar(cand, src_hex, require_exec=require_exec):
             return cand, True
-        if (sidecar := Path(f"{cand}.src_b2b")).is_file():
-            parsed = _parse_hugetext_sidecar(sidecar)
-            if parsed is not None:
-                exp_src, exp_bin = parsed
-                d_src, d_cand = _file_digest(real_src), _file_digest(cand)
-                if d_src is not None and d_cand is not None and d_src.hex() == exp_src and d_cand.hex() == exp_bin:
-                    return cand, True
 
     auto_stage = os.environ.get("LEAN_SERVER_HUGETEXT_AUTO_STAGE", "1").strip().lower() not in _OFF_TOKENS
     if not (auto_stage and (hugetext_dir is not None or explicit_env is not None or _is_linux_tmpfs(hdir)) and os.access(hdir, os.W_OK)):
         return source_path, False
-    tmp_cand = f"{cand}.{os.getpid()}.tmp"
+    tmp_cand = f"{ns_cand}.{os.getpid()}.tmp"
+    tmp_sidecar = f"{ns_cand}.src_b2b.{os.getpid()}.tmp"
     try:
+        os.makedirs(ns_dir, exist_ok=True)
         shutil.copyfile(real_src, tmp_cand)
         os.chmod(tmp_cand, (os.stat(real_src).st_mode & 0o777) | (0o111 if require_exec else 0o444))
-        os.replace(tmp_cand, cand)
-        Path(f"{cand}.src_b2b").unlink(missing_ok=True)
-        if os.path.isfile(cand) and os.access(cand, mode_flag) and _files_match(real_src, cand):
-            return cand, True
+        Path(tmp_sidecar).write_text(f"{src_hex} {src_hex}\n", encoding="ascii")
+        os.chmod(tmp_sidecar, 0o644)
+        os.replace(tmp_cand, ns_cand)
+        os.replace(tmp_sidecar, f"{ns_cand}.src_b2b")
+        if _verify_staged_file_with_sidecar(ns_cand, src_hex, require_exec=require_exec):
+            return ns_cand, True
     except OSError:
         pass
     finally:
-        if os.path.exists(tmp_cand):
-            try:
-                os.unlink(tmp_cand)
-            except OSError:
-                pass
+        for tp in (tmp_cand, tmp_sidecar):
+            if os.path.exists(tp):
+                try:
+                    os.unlink(tp)
+                except OSError:
+                    pass
     return source_path, False
 
 
@@ -318,6 +353,74 @@ def discover_cpu_topology(
     ordered = [sorted(v, key=lambda c: c[0]) for _, v in sorted(ccds.items())]
     striped = [b[i] for i in range(max(len(b) for b in ordered)) for b in ordered if i < len(b)]
     return CpuTopologyPlan(orch_cpu, hk_cpu, tuple(c[0] for c in striped), tuple(s for c in striped for s in c[1:]), len(ordered))
+
+
+def capture_initial_allowed_cpus(cpu_list_spec: str | None = None, *, fallback_cpu_count: int | None = None) -> tuple[int, ...]:
+    initial: list[int] = []
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            initial = sorted(os.sched_getaffinity(0))
+        except OSError:
+            initial = []
+    if spec := (cpu_list_spec or "").strip():
+        try:
+            parsed = parse_cpu_list(spec)
+            if parsed:
+                if initial:
+                    inter = [c for c in parsed if c in set(initial)]
+                    if inter:
+                        return tuple(inter)
+                return tuple(parsed)
+        except ValueError:
+            pass
+    if initial:
+        return tuple(initial)
+    cnt = max(1, fallback_cpu_count or os.cpu_count() or 1)
+    return tuple(range(cnt))
+
+
+def build_cpu_plan(
+    allowed_cpus: tuple[int, ...] | list[int] | set[int] | None,
+    launch_spec: Any | None = None,
+    *,
+    profile: str = "throughput",
+    sysfs_cpu_root: str = "/sys/devices/system/cpu",
+) -> CpuPlan:
+    topo = getattr(launch_spec, "topology", None) if launch_spec is not None else None
+    if allowed_cpus:
+        allowed_tuple = tuple(sorted(set(allowed_cpus)))
+    elif topo is not None and not hasattr(os, "sched_getaffinity"):
+        t_orch = getattr(topo, "orchestrator_cpu", None)
+        t_phys = tuple(getattr(topo, "physical_worker_cpus", None) or getattr(topo, "physical_cpus", ()) or ())
+        t_smt = tuple(getattr(topo, "smt_worker_cpus", None) or getattr(topo, "smt_cpus", ()) or ())
+        t_all = sorted({*([int(t_orch)] if isinstance(t_orch, int) else []), *t_phys, *t_smt})
+        allowed_tuple = tuple(t_all) if t_all else capture_initial_allowed_cpus()
+    else:
+        allowed_tuple = capture_initial_allowed_cpus()
+    if not allowed_tuple:
+        allowed_tuple = (0,)
+    allowed_set = set(allowed_tuple)
+    repro = str(profile).strip().lower() in REPRO_PROFILES
+    if topo is None:
+        topo = discover_cpu_topology(sysfs_cpu_root=sysfs_cpu_root, allowed_cpus=allowed_set, fallback_cpu_count=max(allowed_tuple) + 1)
+
+    raw_orch = getattr(topo, "orchestrator_cpu", None)
+    orch_cpu: int | None = int(raw_orch) if (isinstance(raw_orch, int) and raw_orch in allowed_set) else allowed_tuple[0]
+    raw_phys = tuple(getattr(topo, "physical_worker_cpus", None) or getattr(topo, "physical_cpus", ()) or ())
+    raw_smt = tuple(getattr(topo, "smt_worker_cpus", None) or getattr(topo, "smt_cpus", ()) or ())
+
+    phys = tuple(c for c in raw_phys if c in allowed_set and (len(allowed_tuple) == 1 or c != orch_cpu))
+    smt = () if repro else tuple(c for c in raw_smt if c in allowed_set and (len(allowed_tuple) == 1 or c != orch_cpu))
+    if not phys:
+        phys = tuple(c for c in allowed_tuple if len(allowed_tuple) == 1 or c != orch_cpu) or allowed_tuple
+    worker_cpus = tuple(dict.fromkeys(phys + smt)) or allowed_tuple
+    return CpuPlan(
+        allowed_cpus=allowed_tuple,
+        orchestrator_cpu=orch_cpu,
+        worker_cpus=worker_cpus,
+        physical_worker_cpus=phys,
+        smt_worker_cpus=smt,
+    )
 
 
 def set_process_tree_affinity(pid: int, cpus: set[int]) -> int:
@@ -594,6 +697,7 @@ def get_repl_launch_spec(
     project_dir: str, repl_bin: str, *, lean_num_threads: int | None = 1, lean_import_workers: int | None = None,
     mimalloc_env: dict[str, str] | None = None, prefer_ndjson: bool = True, probe_capabilities: bool = True,
     stream_limit: int = DEFAULT_STREAM_READER_LIMIT, base_env: dict[str, str] | None = None,
+    allowed_cpus: set[int] | None = None,
 ) -> ReplLaunchSpec:
     real_project = os.path.realpath(project_dir)
     real_repl = os.path.realpath(repl_bin) if os.path.exists(repl_bin) else repl_bin
@@ -646,6 +750,6 @@ def get_repl_launch_spec(
         project_dir=real_project, repl_bin=exec_repl, lean_toolchain=read_lean_toolchain(real_project),
         lean_sysroot=env.get("LEAN_SYSROOT", ""), workspace_fingerprint=fp, args=tuple(arg_list),
         env=env, protocol="ndjson" if use_ndjson else "pretty_double_newline", capabilities=caps,
-        topology=discover_cpu_topology(), stream_limit=min(max(stream_limit, 1024 * 1024), MAX_STREAM_READER_LIMIT),
+        topology=discover_cpu_topology(allowed_cpus=allowed_cpus), stream_limit=min(max(stream_limit, 1024 * 1024), MAX_STREAM_READER_LIMIT),
         extra={"hugetext_active": bool(repl_huge or any_lib_huge), "repl_hugetext_active": bool(repl_huge), "canonical_repl_bin": real_repl},
     )

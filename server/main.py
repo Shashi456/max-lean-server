@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import shutil
 import sys
 import time
 from typing import Any, AsyncGenerator
@@ -19,12 +20,21 @@ from pydantic.json_schema import GenerateJsonSchema
 
 from .cache_singleflight import SEMANTICS_VERSION, VerificationCacheSingleflight
 from .header_parser import parse_lakefile_lean_options
-from .lean_env import DEFAULT_MIMALLOC_ENV, get_repl_launch_spec, is_repro_profile, parse_cpu_list, read_manifest_mathlib_rev
+from .lean_env import (
+    DEFAULT_MIMALLOC_ENV,
+    CpuPlan,
+    build_cpu_plan,
+    capture_initial_allowed_cpus,
+    get_repl_launch_spec,
+    is_repro_profile,
+    parse_cpu_list,
+    read_manifest_mathlib_rev,
+)
 from .manager import Manager
 from .rl_workers import RLCheckerService
 from .routers.check import backward_router, router as check_router
 from .routers.rl import router as rl_router
-from .settings import BASE_DIR, ENV_OFF_TOKENS, HAS_ORJSON, Settings, __version__, dumps_bytes, fast_json_response, logger, require_key, settings
+from .settings import BASE_DIR, ENV_OFF_TOKENS, HAS_ORJSON, Settings, __version__, dumps_bytes, fast_json_response, get_env, logger, require_key, settings
 
 setattr(GenerateJsonSchema, "sort", lambda self, value, parent_key=None: value)
 health_router = APIRouter()
@@ -232,17 +242,33 @@ class AsyncJsonlTelemetrySink:
         return {"enabled": True, "path": str(self.path), "enqueued": self.enqueued_total, "flushed": self.flushed_total, "dropped": self.dropped_total, "queue_len": len(self._queue)}
 
 
+def _compute_sandbox_active(rl_svc: Any | None = None) -> bool:
+    if rl_svc is not None and getattr(rl_svc, "enabled", False):
+        return bool(getattr(rl_svc, "sandbox_active", False))
+    use_bwrap = (get_env("LEAN_SERVER_USE_BWRAP", "0") or "0").strip().lower() in ("1", "true", "yes", "on")
+    return bool(use_bwrap and shutil.which("bwrap") is not None)
+
+
 def _compute_lifecycle_state(mgr: Any | None, rl_svc: Any | None = None) -> tuple[str, str, int, list[str]]:
-    if mgr is None:
+    rl_only = bool(
+        mgr is not None
+        and not getattr(mgr, "repl_available", True)
+        and rl_svc is not None
+        and getattr(rl_svc, "enabled", False)
+    )
+    if mgr is None or rl_only:
+        if mgr is not None and (getattr(mgr, "_shutting_down", False) or getattr(mgr, "_draining", False)):
+            return "draining", "draining", 503, []
         st, state, code, reasons = "ok", "ready", 200, []
-    elif getattr(mgr, "_shutting_down", False):
+    elif getattr(mgr, "_shutting_down", False) or getattr(mgr, "_draining", False):
         return "draining", "draining", 503, []
     else:
         pool_ready = bool(mgr.pool_ready)
-        if not pool_ready and (mgr._tier1_bg_inflight + mgr._tier1_fg_inflight + mgr._standby_warming + mgr._tier2a_warming) > 0:
-            st, state, code, reasons = "starting", "starting", 503, []
-        elif not pool_ready and (mgr.tier1_min == 0 or mgr.prewarm_configured or mgr.metrics.warmup_failures_total > 0 or not mgr._tier1_free_ranks):
-            st, state, code, reasons = "unhealthy", "unhealthy", 503, ["tier1_unavailable"]
+        if not pool_ready:
+            if (mgr._tier1_bg_inflight + mgr._tier1_fg_inflight + mgr._standby_warming + mgr._tier2a_warming) > 0:
+                st, state, code, reasons = "starting", "starting", 503, []
+            else:
+                st, state, code, reasons = "unhealthy", "unhealthy", 503, ["tier1_unavailable"]
         else:
             degraded = [
                 *(["standby_empty"] if (mgr.standby_target > 0 and not mgr._standby_free and mgr.wave2_settled) else []),
@@ -278,7 +304,12 @@ async def get_health_ready(request: Request) -> Response:
     rl_svc = getattr(request.app.state, "rl_service", None)
     st, state, code, reasons = _compute_lifecycle_state(mgr, rl_svc)
     rl_ready = rl_svc.readiness_state()[0] if (rl_svc is not None and getattr(rl_svc, "enabled", False)) else None
-    payload: dict[str, Any] = {"status": st, "state": state, "degraded_reasons": reasons}
+    payload: dict[str, Any] = {
+        "status": st,
+        "state": state,
+        "degraded_reasons": reasons,
+        "sandbox_active": _compute_sandbox_active(rl_svc),
+    }
     if rl_ready is not None:
         payload["rl_ready"] = rl_ready
     return fast_json_response(payload, status_code=code, headers={"Retry-After": "1"} if code == 503 else None)
@@ -317,6 +348,7 @@ async def get_health(request: Request) -> Response:
         **pins, "status": status_str, "state": state,
         "profile": getattr(mgr, "profile", pins.get("profile", "throughput")),
         "smt_enabled": bool(getattr(mgr, "smt_cpus", ())) if mgr is not None else False,
+        "sandbox_active": _compute_sandbox_active(rl_svc),
         "degraded_reasons": degraded, "pool_ready": bool(mgr.pool_ready) if mgr is not None else True,
         "wave2_settled": bool(mgr.wave2_settled) if mgr is not None else True,
         "uptime_s": round(max(0.0, time.monotonic() - getattr(st, "started_at", time.monotonic())), 3),
@@ -366,9 +398,25 @@ def _render_prometheus(snap: dict[str, Any], pins: dict[str, Any]) -> str:
             emit(f"kimina_telemetry_{k}_total", tsink.get(k, 0), "counter")
     if isinstance(rl := snap.get("rl"), dict):
         emit("tier1_accepted_tier2_rejected_total", rl.get("tier1_accepted_tier2_rejected_total", 0), "counter", "Reward-hacking alarm: Tier-1 passes rejected by Tier-2 kernel checker")
-        for g_name, g_val in (("kimina_rl_enabled", int(bool(rl.get("enabled")))), ("kimina_rl_registered_targets", rl.get("registered_targets", 0)), ("kimina_rl_tier1_ready", rl.get("tier1_ready", 0)), ("kimina_rl_tier2_ready", rl.get("tier2_ready", 0))):
+        for g_name, g_val in (
+            ("kimina_rl_enabled", int(bool(rl.get("enabled")))),
+            ("kimina_rl_sandbox_active", int(bool(rl.get("sandbox_active")))),
+            ("kimina_rl_registered_targets", rl.get("registered_targets", 0)),
+            ("kimina_rl_tier1_ready", rl.get("tier1_ready", 0)),
+            ("kimina_rl_tier2_ready", rl.get("tier2_ready", 0)),
+            ("kimina_rl_queued_candidates", rl.get("queued_candidates", 0)),
+        ):
             emit(g_name, g_val)
-        for c_key in ("tier1_fast_rejects_total", "tier2_checks_total", "tier2_respawns_total", "protocol_violations_total"):
+        for c_key in (
+            "tier1_fast_rejects_total",
+            "tier2_checks_total",
+            "tier2_policy_rejects_total",
+            "tier1_tier2_soundness_disagreements_total",
+            "tier2_respawns_total",
+            "protocol_violations_total",
+            "backpressure_rejects_total",
+            "quarantined_total",
+        ):
             emit(f"kimina_rl_{c_key}", rl.get(c_key, 0), "counter")
         if outcomes := rl.get("outcomes"):
             lines.extend(("# HELP kimina_rl_checks_total RL verification outcomes by status", "# TYPE kimina_rl_checks_total counter"))
@@ -417,16 +465,26 @@ async def get_debug_requests(request: Request, limit: int = 50, slow_ms: float |
     return fast_json_response({"requests": ring.query(limit=limit, slow_ms=slow_ms, errors_only=errors_only) if ring is not None else []})
 
 
-def _apply_cpu_affinity(launch_spec: Any | None) -> None:
+def _apply_cpu_affinity(launch_spec: Any | None, cpu_plan: CpuPlan | None = None) -> None:
     if not hasattr(os, "sched_setaffinity"):
         return
-    if spec := os.environ.get("LEAN_SERVER_CPU_LIST", "").strip():
+    if spec := (get_env("LEAN_SERVER_CPU_LIST", "") or "").strip():
         try:
             if cpus := set(parse_cpu_list(spec)):
                 os.sched_setaffinity(0, cpus)
         except (ValueError, OSError) as exc:
             logger.warning("Failed to apply LEAN_SERVER_CPU_LIST={}: {}", spec, exc)
-    topo = getattr(launch_spec, "topology", None) if (launch_spec is not None and os.environ.get("LEAN_SERVER_PIN_ORCHESTRATOR", "1") != "0") else None
+    pin_orch = (get_env("LEAN_SERVER_PIN_ORCHESTRATOR", "1") or "1").strip() != "0"
+    if not pin_orch:
+        return
+    if cpu_plan is not None:
+        if len(cpu_plan.physical_worker_cpus) >= 4 and isinstance(cpu_plan.orchestrator_cpu, int):
+            try:
+                os.sched_setaffinity(0, {cpu_plan.orchestrator_cpu})
+            except OSError:
+                pass
+        return
+    topo = getattr(launch_spec, "topology", None) if launch_spec is not None else None
     if topo is not None and len(getattr(topo, "physical_worker_cpus", ())) >= 4 and isinstance(orch_cpu := getattr(topo, "orchestrator_cpu", None), int):
         try:
             os.sched_setaffinity(0, {orch_cpu})
@@ -434,18 +492,19 @@ def _apply_cpu_affinity(launch_spec: Any | None) -> None:
             pass
 
 
-def _build_launch_spec(cfg: Settings) -> Any | None:
-    if os.environ.get("LEAN_SERVER_SKIP_LAUNCH_SPEC") == "1" or not cfg.project_dir.exists() or not cfg.repl_path.exists():
+def _build_launch_spec(cfg: Settings, *, allowed_cpus: set[int] | None = None) -> Any | None:
+    if (get_env("LEAN_SERVER_SKIP_LAUNCH_SPEC") or "") == "1" or not cfg.project_dir.exists() or not cfg.repl_path.exists():
         return None
     mimalloc_env = {**DEFAULT_MIMALLOC_ENV, **{k: v for k, v in os.environ.items() if k.startswith("MIMALLOC_")}}
-    if preload := (os.environ.get("LEAN_WORKER_LD_PRELOAD") or os.environ.get("KIMINA_MIMALLOC_PRELOAD")):
+    if preload := (get_env("LEAN_WORKER_LD_PRELOAD") or get_env("KIMINA_MIMALLOC_PRELOAD")):
         mimalloc_env["LD_PRELOAD"] = preload
-    raw_nt, raw_iw = os.environ.get("LEAN_NUM_THREADS", "1"), os.environ.get("LEAN_IMPORT_WORKERS", "")
+    raw_nt, raw_iw = get_env("LEAN_NUM_THREADS", "1") or "1", get_env("LEAN_IMPORT_WORKERS", "") or ""
     try:
         return get_repl_launch_spec(
             project_dir=str(cfg.project_dir), repl_bin=str(cfg.repl_path),
             lean_num_threads=int(raw_nt) if raw_nt.lstrip("-").isdigit() else 1,
             lean_import_workers=int(raw_iw) if raw_iw.isdigit() else None, mimalloc_env=mimalloc_env,
+            allowed_cpus=allowed_cpus,
         )
     except Exception as exc:
         logger.warning("Launch spec resolution skipped: {}", exc)
@@ -462,61 +521,86 @@ def create_app(cfg: Settings, launch_spec_override: Any | None = None, rl_servic
         except (ValueError, OSError):
             pass
         started_at = time.monotonic()
-        if os.environ.get("LEAN_SERVER_CPU_LIST", "").strip():
-            _apply_cpu_affinity(None)
-        launch_spec = launch_spec_override if launch_spec_override is not None else _build_launch_spec(cfg)
-        _apply_cpu_affinity(launch_spec)
+        # Capture immutable deployment allowed_cpus BEFORE _apply_cpu_affinity narrows pid 0 to {orchestrator_cpu}.
+        cpu_list_spec = (get_env("LEAN_SERVER_CPU_LIST", "") or "").strip()
+        has_affinity_api = hasattr(os, "sched_getaffinity")
+        allowed_cpus = capture_initial_allowed_cpus(cpu_list_spec) if (has_affinity_api or cpu_list_spec) else ()
+        if cpu_list_spec and hasattr(os, "sched_setaffinity") and allowed_cpus:
+            try:
+                os.sched_setaffinity(0, set(allowed_cpus))
+            except OSError as exc:
+                logger.warning("Failed to apply LEAN_SERVER_CPU_LIST={}: {}", cpu_list_spec, exc)
+        launch_spec = (
+            launch_spec_override
+            if launch_spec_override is not None
+            else _build_launch_spec(cfg, allowed_cpus=set(allowed_cpus) if allowed_cpus else None)
+        )
+        profile_raw = get_env("LEAN_SERVER_PROFILE", "throughput") or "throughput"
+        cpu_plan = build_cpu_plan(allowed_cpus or None, launch_spec, profile=profile_raw)
+        _apply_cpu_affinity(launch_spec, cpu_plan)
 
         base_ws_fp = str(getattr(launch_spec, "workspace_fingerprint", None) or cfg.lean_version)
         caps = getattr(launch_spec, "capabilities", None)
-        nt_sha = str(getattr(caps, "native_tactics_sha", "") or "") if (bool(getattr(caps, "native_tactics", False)) and not is_repro_profile()) else ""
+        nt_sha = str(getattr(caps, "native_tactics_sha", "") or "") if (bool(getattr(caps, "native_tactics", False)) and not is_repro_profile(profile_raw)) else ""
         workspace_fp = f"{base_ws_fp}|nt={nt_sha}" if nt_sha else base_ws_fp
         cache = VerificationCacheSingleflight(
-            max_entries=int(os.environ.get("LEAN_SERVER_CACHE_MAX_ENTRIES", "65536")),
-            max_bytes=int(os.environ.get("LEAN_SERVER_CACHE_MAX_MB", "256")) * 1024 * 1024,
-            server_max_timeout=float(os.environ.get("LEAN_SERVER_HARD_MAX_TIMEOUT", "300")),
-            cache_enabled=os.environ.get("LEAN_SERVER_CACHE_ENABLED", "1").strip().lower() not in ENV_OFF_TOKENS,
-            singleflight_enabled=os.environ.get("LEAN_SERVER_SINGLEFLIGHT", "1").strip().lower() not in ENV_OFF_TOKENS,
+            max_entries=int(get_env("LEAN_SERVER_CACHE_MAX_ENTRIES", "65536") or "65536"),
+            max_bytes=int(get_env("LEAN_SERVER_CACHE_MAX_MB", "256") or "256") * 1024 * 1024,
+            server_max_timeout=float(get_env("LEAN_SERVER_HARD_MAX_TIMEOUT", "300") or "300"),
+            cache_enabled=(get_env("LEAN_SERVER_CACHE_ENABLED", "1") or "1").strip().lower() not in ENV_OFF_TOKENS,
+            singleflight_enabled=(get_env("LEAN_SERVER_SINGLEFLIGHT", "1") or "1").strip().lower() not in ENV_OFF_TOKENS,
         )
-        manager = Manager(max_repls=cfg.max_repls, max_repl_uses=cfg.max_repl_uses, max_repl_mem=cfg.max_repl_mem, init_repls=cfg.init_repls, max_wait=cfg.max_wait, launch_spec=launch_spec)
-        rl_enabled = os.environ.get("LEAN_RL_ENABLED", "1").strip().lower() not in ENV_OFF_TOKENS
-        rl_service: RLCheckerService | None = rl_service_override if rl_service_override is not None else (
-            RLCheckerService(
+        manager = Manager(
+            max_repls=cfg.max_repls, max_repl_uses=cfg.max_repl_uses, max_repl_mem=cfg.max_repl_mem,
+            init_repls=cfg.init_repls, max_wait=cfg.max_wait, launch_spec=launch_spec,
+            cpu_plan=cpu_plan, worker_cpus=cpu_plan.worker_cpus,
+        )
+        rl_enabled = (get_env("LEAN_RL_ENABLED", "1") or "1").strip().lower() not in ENV_OFF_TOKENS
+        if rl_service_override is not None:
+            rl_service: RLCheckerService | None = rl_service_override
+            if hasattr(rl_service, "apply_cpu_plan") and not getattr(rl_service, "_cpu_plan_explicit", False):
+                rl_service.apply_cpu_plan(cpu_plan)
+        elif rl_enabled:
+            rl_service = RLCheckerService(
                 repo_root=BASE_DIR, project_dir=cfg.project_dir, lean_version=cfg.lean_version,
                 launch_spec=launch_spec, mathlib_closure_modules=manager.mathlib_closure_modules,
                 closure_provider=lambda: manager.mathlib_closure_modules,
-            ) if rl_enabled else None
-        )
-        health_pins = resolve_static_health_pins(
-            project_dir=cfg.project_dir, repl_path=cfg.repl_path, configured_lean_version=cfg.lean_version,
-            workspace_fingerprint=workspace_fp, launch_spec=launch_spec, server_version=__version__,
-            default_options=manager.default_options, header_alias_mode=manager.header_alias_mode,
-            profile=manager.profile, cache_enabled=cache.cache_enabled, singleflight_enabled=cache.singleflight_enabled,
-            rl_env_id=(rl_service.env_id if (rl_service is not None and rl_service.enabled) else None),
-        )
+                cpu_plan=cpu_plan, worker_cpus=cpu_plan.worker_cpus,
+            )
+        else:
+            rl_service = None
+
+        def _refresh_health_pins() -> dict[str, Any]:
+            pins = resolve_static_health_pins(
+                project_dir=cfg.project_dir, repl_path=cfg.repl_path, configured_lean_version=cfg.lean_version,
+                workspace_fingerprint=workspace_fp, launch_spec=launch_spec, server_version=__version__,
+                default_options=manager.default_options, header_alias_mode=manager.header_alias_mode,
+                profile=manager.profile, cache_enabled=cache.cache_enabled, singleflight_enabled=cache.singleflight_enabled,
+                rl_env_id=(rl_service.env_id if (rl_service is not None and rl_service.enabled) else None),
+            )
+            app.state.health_pins = pins
+            return pins
+
+        health_pins = _refresh_health_pins()
         telemetry_sink: AsyncJsonlTelemetrySink | None = None
         try:
-            if telem_path := os.environ.get("LEAN_SERVER_TELEMETRY_LOG", "").strip():
+            if telem_path := (get_env("LEAN_SERVER_TELEMETRY_LOG", "") or "").strip():
                 telemetry_sink = AsyncJsonlTelemetrySink(telem_path)
                 telemetry_sink.start()
             app.state.manager, app.state.rl_service, app.state.cache = manager, rl_service, cache
+            app.state.cpu_plan = cpu_plan
             app.state.workspace_fingerprint, app.state.launch_spec = workspace_fp, launch_spec
             app.state.started_at, app.state.health_pins = started_at, health_pins
             app.state.trace_ring, app.state.telemetry_sink, app.state.api_key = RequestTraceRing(maxlen=16384), telemetry_sink, cfg.api_key
             await manager.initialize_repls()
             if rl_service is not None and rl_service.enabled:
                 rl_service.mathlib_closure_modules = frozenset(manager.mathlib_closure_modules)
-                await rl_service.start()
-                app.state.health_pins = resolve_static_health_pins(
-                    project_dir=cfg.project_dir, repl_path=cfg.repl_path, configured_lean_version=cfg.lean_version,
-                    workspace_fingerprint=workspace_fp, launch_spec=launch_spec, server_version=__version__,
-                    default_options=manager.default_options, header_alias_mode=manager.header_alias_mode,
-                    profile=manager.profile, cache_enabled=cache.cache_enabled, singleflight_enabled=cache.singleflight_enabled,
-                    rl_env_id=rl_service.env_id,
-                )
+                await rl_service.start(on_tcb_verified=_refresh_health_pins)
+                _refresh_health_pins()
             yield
         finally:
             if rl_service is not None:
+                await rl_service.begin_drain()
                 await rl_service.close()
             if telemetry_sink is not None:
                 await telemetry_sink.aclose()

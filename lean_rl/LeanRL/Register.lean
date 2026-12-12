@@ -6,6 +6,12 @@ namespace LeanRL.Register
 
 open Lean Elab
 
+@[extern "lean_rl_reset_kernel_heartbeat"]
+private opaque resetKernelHeartbeat : BaseIO Unit
+
+private def defaultRegisterMaxHeartbeats : Nat := 2000000
+private def maxRegisterHeartbeats : Nat := 10000000
+
 private def writeJsonLine (out : IO.FS.Stream) (j : Json) : IO Unit := do
   out.putStr (Json.compress j ++ "\n")
   out.flush
@@ -67,10 +73,21 @@ private def rangeStrictlyInside (inner outer : DeclarationRange) : Bool :=
   posLe inner.endPos outer.endPos &&
   (posLt outer.pos inner.pos || posLt inner.endPos outer.endPos)
 
-private def isExampleDeclName (n : Name) : Bool :=
+private def isExampleNameSuffix (n : Name) : Bool :=
   match n with
   | .str _ "_example" => true
   | _ => n == `_example
+
+private def isGenuineExampleDecl (code : String) (fm : FileMap) (n : Name) (dr : DeclarationRanges) : Bool :=
+  if n.hasMacroScopes then
+    true
+  else if !isExampleNameSuffix n then
+    false
+  else
+    let sPos := fm.ofPosition dr.selectionRange.pos
+    let ePos := fm.ofPosition dr.selectionRange.endPos
+    let sel := (sPos.extract code ePos).trimAscii.toString
+    sel == "example" || !(sel.endsWith "_example" || sel.endsWith "_example»")
 
 private def isStrictlyNestedInAny (ranges : Std.HashMap Name DeclarationRange)
     (parents : Array (Name × DeclarationRange)) (n : Name) : Bool :=
@@ -133,6 +150,76 @@ private def parseAllowedAxioms (j : Json) : Except String (Array Name) := do
     return out
   | .ok _ => throw "invalid_allowed_axioms_field"
 
+private def validateTargetConstant (baseKEnv : Kernel.Environment)
+    (allowOpaque allowDefHoles : Bool)
+    (tn : Name) (kind : String) (allowNeg : Bool) (ci : ConstantInfo) :
+    Except String TargetDeclSpec := do
+  if (baseKEnv.find? tn).isSome then
+    throw s!"target_collides_with_base:{tn}"
+  if constKindTag ci != kind then
+    throw s!"target_kind_mismatch:{tn}:expected={kind}:got={constKindTag ci}"
+  if ci.isUnsafe then
+    throw s!"target_unsafe_forbidden:{tn}"
+  if ci.isPartial then
+    throw s!"target_partial_forbidden:{tn}"
+  validateTargetKindAdmissible allowOpaque tn kind
+  if ci.type.getUsedConstantsAsSet.contains ``sorryAx then
+    throw s!"target_type_uses_sorry:{tn}"
+  if kind == "defn" && isDirectSorryHole ci && !allowDefHoles then
+    throw s!"def_holes_not_allowed:{tn}"
+  if allowNeg && kind != "thm" then
+    throw s!"allow_negation_forbidden_with_holes_or_def_target:{tn}"
+  return {
+    name := tn
+    kind
+    levelParams := ci.levelParams
+    type := ci.type
+    allowNegation := allowNeg
+  }
+
+private def validateMandatorySpecBaseClosure (baseKEnv : Kernel.Environment)
+    (allowedAxioms : Array Name)
+    (targets : Array TargetDeclSpec)
+    (openHoles : Array TargetDeclSpec)
+    (lockedDefs : Array ConstantInfo) : Except String Unit := do
+  let allowedSet : Std.HashSet Name := allowedAxioms.foldl (init := {}) fun s a => s.insert a
+  let mut work : Array Name := #[]
+  let mut visited : Std.HashSet Name := {}
+  let pushBase (c : Name) (w : Array Name) (v : Std.HashSet Name) : Except String (Array Name × Std.HashSet Name) := do
+    if c == ``Lean.reduceBool || c == ``Lean.reduceNat || isNeverAllowedAxiom c then
+      throw s!"spec_uses_forbidden_primitive:{c}"
+    if !v.contains c && (baseKEnv.find? c).isSome then
+      return (w.push c, v.insert c)
+    return (w, v)
+  for t in targets do
+    for dep in t.type.getUsedConstants do
+      let (w', v') ← pushBase dep work visited
+      work := w'; visited := v'
+  for oh in openHoles do
+    for dep in oh.type.getUsedConstants do
+      let (w', v') ← pushBase dep work visited
+      work := w'; visited := v'
+  for ld in lockedDefs do
+    for dep in collectConstantUsedNames ld do
+      let (w', v') ← pushBase dep work visited
+      work := w'; visited := v'
+  while !work.isEmpty do
+    let cur := work.back!
+    work := work.pop
+    if cur == ``Lean.reduceBool || cur == ``Lean.reduceNat || isNeverAllowedAxiom cur then
+      throw s!"spec_uses_forbidden_primitive:{cur}"
+    if let some ci := baseKEnv.find? cur then
+      if let .axiomInfo _ := ci then
+        if isNeverAllowedAxiom cur || !allowedSet.contains cur then
+          throw s!"spec_requires_disallowed_axiom:{cur}"
+      for dep in collectConstantUsedNames ci do
+        if !visited.contains dep then
+          if dep == ``Lean.reduceBool || dep == ``Lean.reduceNat || isNeverAllowedAxiom dep then
+            throw s!"spec_uses_forbidden_primitive:{dep}"
+          if (baseKEnv.find? dep).isSome then
+            visited := visited.insert dep
+            work := work.push dep
+
 private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Option String) : IO Json := do
   let problemId ← match j.getObjValAs? String "problem_id" with
     | .ok s => if s.isEmpty then return mkErr "empty_problem_id" rid? else pure s
@@ -143,6 +230,9 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
   let specDigest := (j.getObjValAs? String "spec_digest").toOption.getD ""
   let allowOpaque := (j.getObjValAs? Bool "allow_opaque").toOption.getD false
   let allowDefHoles := (j.getObjValAs? Bool "allow_def_holes").toOption.getD false
+  let topAllowNeg := (j.getObjValAs? Bool "allow_negation").toOption.getD false
+  let reqHbRaw := (j.getObjValAs? Nat "max_heartbeats").toOption.getD defaultRegisterMaxHeartbeats
+  let reqHb := if reqHbRaw == 0 then defaultRegisterMaxHeartbeats else Nat.min reqHbRaw maxRegisterHeartbeats
 
   let reqTargets ← match parseRequestedTargets j with
     | .ok ts => pure ts
@@ -157,13 +247,24 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
   let mut opts : Options := {}
   opts := opts.setBool `autoImplicit false
   let optsJson? := (j.getObjVal? "options").toOption
-  opts ← match applyOptionsJsonStrict opts optsJson? with
+  let hasExplicitMaxHb := match optsJson? with
+    | some (.obj kvs) => kvs.contains "maxHeartbeats"
+    | _ => false
+  opts ← match ← applyOptionsJsonStrictIO opts optsJson? with
     | .ok o => pure o
     | .error e => return mkErr e rid?
   opts := Elab.async.set opts false
   opts := opts.setBool `debug.skipKernelTC false
+  let candHb := opts.get `maxHeartbeats reqHb
+  let effectiveHb := if candHb == 0 then reqHb else Nat.min reqHb candHb
+  if hasExplicitMaxHb then
+    opts := opts.set `maxHeartbeats effectiveHb
+  let elabOpts := opts.set `maxHeartbeats effectiveHb
 
-  let baseCmdState := Command.mkState baseEnv {} opts
+  resetKernelHeartbeat
+  IO.setNumHeartbeats 0
+
+  let baseCmdState := Command.mkState baseEnv {} elabOpts
   let inputCtx := Parser.mkInputContext code "<challenge>"
   let elabRes : Except String Frontend.State ← try
     let (_, st) ← IO.FS.withIsolatedStreams (isolateStderr := true) do
@@ -187,8 +288,15 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
   let candKEnv := finalCmdState.env.checked.get
   let deltaArr := extractDeltaConstants baseKEnv candKEnv
   let mut deltaMap : Std.HashMap Name ConstantInfo := {}
+  let mut deltaNames : Std.HashSet Name := {}
   for (n, ci) in deltaArr do
     deltaMap := deltaMap.insert n ci
+    deltaNames := deltaNames.insert n
+
+  let forbiddenAttrs := detectForbiddenAttrs baseEnv finalCmdState.env deltaNames
+  if !forbiddenAttrs.isEmpty then
+    let a := forbiddenAttrs[0]!
+    return mkErr s!"challenge_forbidden_attr:{a.attr}:{a.name}" rid?
 
   for ax in allowedAxioms do
     if isNeverAllowedAxiom ax then
@@ -199,43 +307,35 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
 
   let mut sourceRanges : Std.HashMap Name DeclarationRange := {}
   for (n, _) in deltaArr do
-    if !n.hasMacroScopes && !isExampleDeclName n then
+    if !n.hasMacroScopes then
       if let some dr := Lean.declRangeExt.find? finalCmdState.env n then
-        sourceRanges := sourceRanges.insert n dr.range
+        if !isGenuineExampleDecl code inputCtx.fileMap n dr then
+          sourceRanges := sourceRanges.insert n dr.range
   let allSourceRanges := sourceRanges.toArray
 
   let mut targetSpecs : Array TargetDeclSpec := #[]
   let mut targetNameSet : Std.HashSet Name := {}
   if reqTargets.isEmpty then
     for (n, ci) in deltaArr do
-      if let .thmInfo tv := ci then
-        if sourceRanges.contains n && !isStrictlyNestedInAny sourceRanges allSourceRanges n then
-          targetSpecs := targetSpecs.push {
-            name := n, kind := "thm", levelParams := tv.levelParams, type := tv.type, allowNegation := false
-          }
-          targetNameSet := targetNameSet.insert n
+      if sourceRanges.contains n && !isStrictlyNestedInAny sourceRanges allSourceRanges n then
+        let tag := constKindTag ci
+        if tag == "thm" || (ci.isUnsafe && tag == "defn" && ci.type.getUsedConstantsAsSet.contains ``sorryAx) then
+          match validateTargetConstant baseKEnv allowOpaque allowDefHoles n "thm" topAllowNeg ci with
+          | .error err => return mkErr err rid?
+          | .ok tSpec =>
+            targetSpecs := targetSpecs.push tSpec
+            targetNameSet := targetNameSet.insert n
   else
     for (tn, kind, allowNeg) in reqTargets do
       if (baseKEnv.find? tn).isSome then
         return mkErr s!"target_collides_with_base:{tn}" rid?
       let some ci := deltaMap[tn]?
         | return mkErr s!"target_not_found_in_challenge:{tn}" rid?
-      if constKindTag ci != kind then
-        return mkErr s!"target_kind_mismatch:{tn}:expected={kind}:got={constKindTag ci}" rid?
-      if ci.isUnsafe then
-        return mkErr s!"target_unsafe_forbidden:{tn}" rid?
-      if ci.isPartial then
-        return mkErr s!"target_partial_forbidden:{tn}" rid?
-      if let .error err := validateTargetKindAdmissible allowOpaque tn kind then
-        return mkErr err rid?
-      if ci.type.getUsedConstantsAsSet.contains ``sorryAx then
-        return mkErr s!"target_type_uses_sorry:{tn}" rid?
-      if kind == "defn" && isDirectSorryHole ci && !allowDefHoles then
-        return mkErr s!"def_holes_not_allowed:{tn}" rid?
-      targetSpecs := targetSpecs.push {
-        name := tn, kind, levelParams := ci.levelParams, type := ci.type, allowNegation := allowNeg
-      }
-      targetNameSet := targetNameSet.insert tn
+      match validateTargetConstant baseKEnv allowOpaque allowDefHoles tn kind allowNeg ci with
+      | .error err => return mkErr err rid?
+      | .ok tSpec =>
+        targetSpecs := targetSpecs.push tSpec
+        targetNameSet := targetNameSet.insert tn
 
   if targetSpecs.isEmpty then
     return mkErr "no_targets_found_in_challenge" rid?
@@ -336,6 +436,9 @@ private def handleCompileTarget (baseEnv : Environment) (j : Json) (rid? : Optio
       if t.allowNegation then
         return mkErr s!"allow_negation_forbidden_with_holes_or_def_target:{t.name}" rid?
 
+  if let .error depErr := validateMandatorySpecBaseClosure baseKEnv allowedAxioms targetSpecs openHoles lockedDefs then
+    return mkErr depErr rid?
+
   lockedDefs := lockedDefs.qsort fun a b => Name.quickLt a.name b.name
   openHoles := openHoles.qsort fun a b => Name.quickLt a.name b.name
 
@@ -391,9 +494,12 @@ private partial def loop (baseEnv : Environment) (baseImports : Array String)
     if trimmed.isEmpty then
       loop baseEnv baseImports importedModNames reader out
     else
-      let resp ← match Json.parse trimmed with
-        | .error e => pure (mkErr s!"json_parse_error:{e}" (extractRidBestEffort trimmed))
-        | .ok j =>
+      let resp ← match precheckJsonLine trimmed maxFrameBytes maxJsonNesting with
+        | .error preErr => pure (mkErr preErr (extractRidBestEffort trimmed))
+        | .ok () =>
+          match Json.parse trimmed with
+          | .error e => pure (mkErr s!"json_parse_error:{e}" (extractRidBestEffort trimmed))
+          | .ok j =>
           let rid? := (j.getObjValAs? String "rid").toOption
           let op := (j.getObjValAs? String "op").toOption.getD ""
           match op with

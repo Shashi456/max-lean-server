@@ -6,7 +6,16 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-RLOutcome = Literal["accepted", "rejected", "invalid_export", "resource_limit", "cancelled", "infra_error"]
+RLOutcome = Literal[
+    "accepted",
+    "rejected",
+    "invalid_export",
+    "resource_limit",
+    "cancelled",
+    "infra_error",
+    "stale_spec",
+]
+RLLimitKind = Literal["heartbeats", "rec_depth", "wall_clock", "memory"]
 DEFAULT_ALLOWED_AXIOMS: tuple[str, ...] = ("propext", "Quot.sound", "Classical.choice")
 NameInput = str | list[str | int | dict[str, str]]
 
@@ -54,6 +63,7 @@ class RLTargetSummary(BaseModel):
 class RLRegisterResponse(BaseModel):
     problem_id: str
     spec_digest: str
+    revision: int = 1
     env_id: str = ""
     base_imports: list[str]
     targets: list[RLTargetSummary]
@@ -85,7 +95,7 @@ class RLCandidateIn(BaseModel):
 class RLCheckRequest(BaseModel):
     problem_id: str = Field(..., min_length=1, max_length=256)
     expected_spec_digest: str | None = None
-    candidates: list[RLCandidateIn] = Field(..., min_length=1, max_length=512)
+    candidates: list[RLCandidateIn] = Field(..., min_length=1, max_length=2048)
     timeout: float = Field(default=30.0, gt=0.0, le=300.0)
     tier2_timeout: float = Field(default=10.0, gt=0.0, le=120.0)
     max_heartbeats: int = Field(default=400000, ge=1, le=10000000)
@@ -108,15 +118,25 @@ class RLCheckItemResult(BaseModel):
     id: str
     status: RLOutcome
     verified: bool
-    reward: float
+    reward: float | None
+    reward_eligible: bool
+    retryable: bool
+    limit_kind: RLLimitKind | None = None
     stage: Literal["broker", "tier1", "tier2"]
     reasons: list[str] = Field(default_factory=list)
     axioms: list[str] = Field(default_factory=list)
+    matched_polarities: dict[str, str] = Field(default_factory=dict)
+    source_sha256: str | None = None
+    delta_sha256: str | None = None
     tier1_ms: float = 0.0
     tier2_ms: float = 0.0
     total_ms: float = 0.0
     heartbeats: int | None = None
+    tier1_actual_heartbeats: int | None = None
+    tier1_reused_heartbeats: int | None = None
+    tier2_heartbeats: int | None = None
     messages: list[dict[str, Any]] | None = None
+    receipt: dict[str, Any] | None = None
 
 
 class RLCheckResponse(BaseModel):

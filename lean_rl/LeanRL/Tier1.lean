@@ -8,11 +8,27 @@ open Lean Elab
 
 private def maxMessagesPerReply : Nat := 128
 private def maxMessageDataBytes : Nat := 4096
+private def maxPendingCancels : Nat := 32
+
+@[extern "lean_rl_reset_kernel_heartbeat"]
+private opaque resetKernelHeartbeat : BaseIO Unit
 
 inductive CancelSlot where
-  | idle
-  | running (rid? : Option String) (tk : IO.CancelToken)
-  | cancelled
+  | idle (pending : Array String := #[])
+  | running (rid? : Option String) (tk : IO.CancelToken) (pending : Array String := #[])
+  | cancelled (pending : Array String := #[])
+
+private def pushPendingCancel (arr : Array String) (r : String) : Array String :=
+  if r.isEmpty || arr.contains r then
+    arr
+  else
+    let base := if arr.size >= maxPendingCancels then arr.extract (arr.size + 1 - maxPendingCancels) arr.size else arr
+    base.push r
+
+private def erasePendingCancel (arr : Array String) (r? : Option String) : Array String :=
+  match r? with
+  | some r => arr.filter (· != r)
+  | none => arr
 
 abbrev ActiveCancelRef := IO.Ref CancelSlot
 
@@ -138,7 +154,8 @@ private def unsafeNeedles : Array String := #[
   "env_extension", "registerEnvExtension", "register_option",
   "register_simp_attr", "register_label_attr", "declare_aesop_rule_sets",
   "elab", "simproc", "dsimproc", "macro", "syntax",
-  "Elab.async", "cmdlineSnapshots", "trace.profiler", "getFileMap", "fileMap",
+  "Elab.async", "cmdlineSnapshots", "trace.profiler", "debug.skipKernelTC",
+  "warn.sorry", "maxHeartbeats", "maxRecDepth", "getFileMap", "fileMap",
   ".source", "inheritedTraceOptions", "lintersRef", "modifyEnv", "setEnv", "addDecl",
   "«"
 ]
@@ -146,21 +163,68 @@ private def unsafeNeedles : Array String := #[
 private def isUnsafeForPrefixReuse (input : String) : Bool :=
   unsafeNeedles.any (hasSubstr input ·)
 
+private def isTaintedOptionName (s : String) : Bool :=
+  s == "maxHeartbeats" || s == "maxRecDepth" ||
+  s == "synthInstance.maxHeartbeats" || s == "synthInstance.maxSize" ||
+  s == "debug.skipKernelTC" || s.startsWith "debug." ||
+  s == "warn.sorry" ||
+  s == "Elab.async" || s == "Elab.cmdlineSnapshots" ||
+  s == "trace.profiler" || s.startsWith "trace.profiler." || s.startsWith "profiler."
+
+private def isBlockedSoundnessOptionName (s : String) : Bool :=
+  s == "debug.skipKernelTC" || s.startsWith "debug." ||
+  s == "Elab.async" || s == "Elab.cmdlineSnapshots"
+
+private partial def hasSetOptionMatching (pred : String → Bool) (stx : Syntax) : Bool :=
+  match stx with
+  | .node _ kind args =>
+    if kind == `Lean.Parser.Command.set_option then
+      args.any fun a =>
+        match a with
+        | .ident _ _ val _ => pred val.toString
+        | _ => hasSetOptionMatching pred a
+    else
+      args.any (hasSetOptionMatching pred)
+  | _ => false
+
+private partial def findBlockedOptionInSyntax? (stx : Syntax) : Option String :=
+  match stx with
+  | .node _ kind args =>
+    if kind == `Lean.Parser.Command.set_option then
+      args.findSome? fun a =>
+        match a with
+        | .ident _ _ val _ =>
+          let s := val.toString
+          if isBlockedSoundnessOptionName s then some s else none
+        | _ => findBlockedOptionInSyntax? a
+    else
+      args.findSome? findBlockedOptionInSyntax?
+  | _ => none
+
 private def isTaintedKindName (k : Name) : Bool :=
-  let s := k.toString
-  hasSubstr s "eval" || hasSubstr s "runCmd" || hasSubstr s "runElab" ||
-  hasSubstr s "runMeta" || hasSubstr s "runTac" || hasSubstr s "byElab" ||
-  hasSubstr s "elab" || hasSubstr s "macro" || hasSubstr s "syntax" ||
-  hasSubstr s "initialize" || hasSubstr s "simproc" || hasSubstr s "dsimproc" ||
-  hasSubstr s "extern" || hasSubstr s "implementedBy" || hasSubstr s "csimp" ||
-  hasSubstr s "export" || hasSubstr s "delab" || hasSubstr s "register" ||
-  hasSubstr s "aesop" || hasSubstr s "initAttr" || hasSubstr s "unsafe"
+  let leaf := match k.eraseMacroScopes with
+    | .str _ seg => seg
+    | _ => ""
+  leaf == "eval" || leaf == "exit" || leaf == "unsafe" ||
+  leaf == "runCmd" || leaf == "run_cmd" ||
+  leaf == "runElab" || leaf == "run_elab" ||
+  leaf == "runMeta" || leaf == "run_meta" ||
+  leaf == "runTac" || leaf == "run_tac" ||
+  leaf == "byElab" || leaf == "by_elab" ||
+  leaf == "elab" || leaf == "elab_rules" || leaf == "builtin_elab" ||
+  leaf == "macro" || leaf == "macro_rules" || leaf == "builtin_macro" ||
+  leaf == "syntax" || leaf == "syntaxAbbrev" || leaf == "syntaxCat" || leaf == "declare_syntax_cat" ||
+  leaf == "initialize" || leaf == "builtin_initialize" ||
+  hasSubstr leaf "simproc" || hasSubstr leaf "dsimproc" ||
+  leaf == "extern" || leaf == "implementedBy" || leaf == "implemented_by" || leaf == "csimp" ||
+  leaf == "export" || leaf == "delab" || leaf == "initAttr" ||
+  leaf == "declare_aesop_rule_sets" || leaf.startsWith "register_" || leaf == "registerEnvExtension"
 
 private partial def isTaintedSyntax (stx : Syntax) : Bool :=
   match stx with
   | .node _ kind args =>
     if kind == `Lean.Parser.Command.set_option then
-      false
+      hasSetOptionMatching isTaintedOptionName stx || args.any isTaintedSyntax
     else if isTaintedKindName kind then
       true
     else
@@ -171,8 +235,114 @@ private partial def isTaintedSyntax (stx : Syntax) : Bool :=
     s == "implemented_by" || s == "csimp" || s == "export" ||
     s == "delab" || s == "norm_num" || s == "lintersRef" ||
     s == "modifyEnv" || s == "setEnv" || s == "addDecl" ||
-    s == "inheritedTraceOptions"
+    s == "inheritedTraceOptions" || s == "dsimproc_decl" || s == "simproc_decl" ||
+    s == "IO" || s == "BaseIO" || s == "EIO" || s == "System"
+  | .atom _ val =>
+    val == "dsimproc_decl" || val == "simproc_decl" || val == "dsimproc" || val == "simproc" ||
+    val == "#eval" || val == "run_elab" || val == "run_cmd" || val == "run_tac" ||
+    val == "run_meta" || val == "by_elab" || val == "initialize" || val == "builtin_initialize" ||
+    val == "register_option" || val == "register_simp_attr" || val == "register_label_attr" ||
+    val == "declare_aesop_rule_sets" || val == "unsafe"
   | _ => false
+
+private def isTaintedCodeWord (w : String) : Bool :=
+  w == "#eval" || w == "#exit" ||
+  w == "run_elab" || w == "run_cmd" || w == "run_tac" || w == "run_meta" || w == "by_elab" ||
+  w == "simproc" || w == "simproc_decl" || w == "dsimproc" || w == "dsimproc_decl" ||
+  w == "declare_aesop_rule_sets" || w == "register_simp_attr" ||
+  w == "register_label_attr" || w == "register_option" ||
+  w == "inheritedTraceOptions" || w == "lintersRef" ||
+  w == "elab" || w == "elab_rules" || w == "macro" || w == "macro_rules" || w == "syntax" ||
+  w == "initialize" || w == "builtin_initialize" || w == "unsafe" ||
+  w == "extern" || w == "implemented_by" || w == "csimp" ||
+  w == "modifyEnv" || w == "setEnv" || w == "addDecl" ||
+  w == "IO" || w == "BaseIO" || w == "EIO" || w == "System" ||
+  w == "debug.skipKernelTC" || w.startsWith "IO." || w.startsWith "System."
+
+private def isWordByte (b : UInt8) : Bool :=
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+  b == 95 || b == 39 || b == 46 || b == 35
+
+/-- Scan non-comment, non-string Lean source tokens so even parse-recovery-dropped tokens taint the worker,
+    while comments (`-- ...`, `/- ... -/`) and string/char literals never trigger false taint. -/
+private def hasTaintedNonCommentToken (code : String) : Bool := Id.run do
+  let bs := code.toUTF8
+  let n := bs.size
+  let mut i : Nat := 0
+  let mut blockDepth : Nat := 0
+  while i < n do
+    let b := bs[i]!
+    if blockDepth > 0 then
+      if i + 1 < n && b == 47 && bs[i + 1]! == 45 then
+        blockDepth := blockDepth + 1
+        i := i + 2
+      else if i + 1 < n && b == 45 && bs[i + 1]! == 47 then
+        blockDepth := blockDepth - 1
+        i := i + 2
+      else
+        i := i + 1
+    else if i + 1 < n && b == 47 && bs[i + 1]! == 45 then
+      blockDepth := 1
+      i := i + 2
+    else if i + 1 < n && b == 45 && bs[i + 1]! == 45 then
+      i := i + 2
+      while i < n && bs[i]! != 10 do
+        i := i + 1
+    else if b == 34 then
+      i := i + 1
+      while i < n do
+        let sb := bs[i]!
+        if sb == 92 then
+          i := Nat.min n (i + 2)
+        else if sb == 34 then
+          i := i + 1
+          break
+        else
+          i := i + 1
+    else if b == 114 && i + 1 < n && (bs[i + 1]! == 35 || bs[i + 1]! == 34) && (i == 0 || !isWordByte bs[i - 1]!) then
+      let mut hashes : Nat := 0
+      let mut j := i + 1
+      while j < n && bs[j]! == 35 do
+        hashes := hashes + 1
+        j := j + 1
+      if j < n && bs[j]! == 34 then
+        i := j + 1
+        let mut closed := false
+        while i < n && !closed do
+          if bs[i]! == 34 then
+            let mut k : Nat := 0
+            let mut ok := true
+            while k < hashes do
+              if i + 1 + k >= n || bs[i + 1 + k]! != 35 then
+                ok := false
+                break
+              k := k + 1
+            if ok then
+              i := i + 1 + hashes
+              closed := true
+            else
+              i := i + 1
+          else
+            i := i + 1
+      else
+        let start := i
+        i := i + 1
+        while i < n && isWordByte bs[i]! do
+          i := i + 1
+        let tok := (String.fromUTF8? (bs.extract start i)).getD ""
+        if isTaintedCodeWord tok then
+          return true
+    else if isWordByte b then
+      let start := i
+      i := i + 1
+      while i < n && isWordByte bs[i]! do
+        i := i + 1
+      let tok := (String.fromUTF8? (bs.extract start i)).getD ""
+      if isTaintedCodeWord tok then
+        return true
+    else
+      i := i + 1
+  return false
 
 private def clearPrefixCache (cacheRef : IO.Ref PrefixCacheState) : IO Unit :=
   cacheRef.modify fun st =>
@@ -185,6 +355,15 @@ private def drainPrefixGraveyard (cacheRef : IO.Ref PrefixCacheState) : IO Unit 
     else { st with graveyard := #[] }
 
 private def readAnonRssBytes? : IO (Option Nat) := do
+  try
+    let statusTxt ← IO.FS.readFile "/proc/self/status"
+    for ln in statusTxt.splitOn "\n" do
+      if ln.startsWith "RssAnon:" then
+        let rest := (ln.drop 8).trimAscii.toString
+        let parts := rest.splitOn " " |>.filter (!·.isEmpty)
+        if let some kb := parts[0]? >>= String.toNat? then
+          return some (kb * 1024)
+  catch _ => pure ()
   try
     let s ← IO.FS.readFile "/proc/self/statm"
     let parts := s.trimAscii.toString.splitOn " "
@@ -328,11 +507,26 @@ private def drainSnapshotTasks
   return .ok snapMsgs
 
 private structure SyncElabResult where
-  cmdState   : Command.State
-  messages   : MessageLog
-  heartbeats : Nat
-  astTainted : Bool
-  reusedCmds : Nat
+  cmdState         : Command.State
+  messages         : MessageLog
+  heartbeats       : Nat
+  actualHeartbeats : Nat
+  reusedHeartbeats : Nat
+  astTainted       : Bool
+  reusedCmds       : Nat
+
+private def clampProtectedScopes (scopes : List Command.Scope) (effectiveHb : Nat) : List Command.Scope :=
+  scopes.map fun sc =>
+    let curHb := sc.opts.get `maxHeartbeats effectiveHb
+    let clampedHb := if curHb == 0 then effectiveHb else Nat.min effectiveHb curHb
+    let curRec := sc.opts.get `maxRecDepth 2048
+    let clampedRec := if curRec == 0 then 2048 else Nat.max 64 (Nat.min 4096 curRec)
+    let o1 := sc.opts.set `maxHeartbeats clampedHb
+    let o2 := o1.set `maxRecDepth clampedRec
+    let o3 := o2.setBool `warn.sorry true
+    let o4 := o3.setBool `debug.skipKernelTC false
+    let o5 := Elab.async.set o4 false
+    { sc with opts := o5 }
 
 /-- Direct synchronous command loop with optional sound `stx.eqWithInfo` prefix reuse
     (no blind 2-command lookahead; always drains `snapshotTasks` under `Elab.async`). -/
@@ -345,7 +539,9 @@ private def processCommandsTier1Sync
     (prefixCacheRef : IO.Ref PrefixCacheState)
     (prefixCacheMax prefixRssLimitMb : Nat)
     (allowPrefix : Bool)
-    (cancelTk? : Option IO.CancelToken) :
+    (cancelTk? : Option IO.CancelToken)
+    (taintedRef : IO.Ref Bool)
+    (dirtyRef : IO.Ref Bool) :
     IO (Except Bool SyncElabResult) := do
   if let some tk := cancelTk? then
     if ← tk.isSet then
@@ -381,13 +577,14 @@ private def processCommandsTier1Sync
   let mut reusedCount : Nat := 0
   let mut canCache : Bool := usePrefix
   let mut astTainted : Bool := false
-  let mut totalHb : Nat := 0
+  let mut actualHb : Nat := 0
+  let mut reusedHb : Nat := 0
 
   repeat
     if let some tk := cancelTk? then
       if ← tk.isSet then
         clearPrefixCache prefixCacheRef
-        return .error false
+        return .error (← dirtyRef.get)
     let scope :: _ := cmdState.scopes
       | do
         clearPrefixCache prefixCacheRef
@@ -405,6 +602,7 @@ private def processCommandsTier1Sync
 
     if isTaintedSyntax stx then
       astTainted := true
+      taintedRef.set true
       stillMatching := false
       canCache := false
 
@@ -433,7 +631,7 @@ private def processCommandsTier1Sync
       pstate := nextPState
       cmdState := step.cmdState
       allMsgs := allMsgs ++ step.messages
-      totalHb := totalHb + step.heartbeats
+      reusedHb := reusedHb + step.heartbeats
       cmds := cmds.push step.stx
       newSteps := newSteps.push step
       reusedCount := reusedCount + 1
@@ -443,6 +641,24 @@ private def processCommandsTier1Sync
     stillMatching := false
     pstate := nextPState
     let mut stepMsgs : MessageLog := parseMsgs
+
+    if let some blockedOpt := findBlockedOptionInSyntax? stx then
+      astTainted := true
+      taintedRef.set true
+      canCache := false
+      stepMsgs := stepMsgs.add {
+        fileName := inputCtx.fileName
+        severity := MessageSeverity.error
+        pos      := inputCtx.fileMap.toPosition beginPos
+        data     := s!"forbidden_option:{blockedOpt}"
+      }
+      allMsgs := allMsgs ++ stepMsgs
+      cmds := cmds.push stx
+      if Parser.isTerminalCommand stx then
+        break
+      stepIdx := stepIdx + 1
+      continue
+
     let stepHb0 ← IO.getNumHeartbeats
 
     let cmdStateRef ← IO.mkRef { cmdState with
@@ -454,6 +670,7 @@ private def processCommandsTier1Sync
       snap?     := none
       cancelTk? := cancelTk?
     }
+    dirtyRef.set true
     let (output, _) ←
       IO.FS.withIsolatedStreams (isolateStderr := true) do
         EIO.toBaseIO do
@@ -461,13 +678,15 @@ private def processCommandsTier1Sync
             (getResetInfoTrees *> Command.elabCommandTopLevel stx cmds)
             cmdCtx cmdStateRef
     cmdState ← cmdStateRef.get
+    cmdState := { cmdState with scopes := clampProtectedScopes cmdState.scopes effectiveHb }
     let stepHb1 ← IO.getNumHeartbeats
     let stepHb := stepHb1 - stepHb0
-    totalHb := totalHb + stepHb
+    actualHb := actualHb + stepHb
 
     if let some tk := cancelTk? then
       if ← tk.isSet then
         let isDirty := !cmdState.snapshotTasks.isEmpty
+        dirtyRef.set isDirty
         if isDirty then
           for st in cmdState.snapshotTasks do
             st.cancelRec
@@ -486,9 +705,11 @@ private def processCommandsTier1Sync
 
     match ← drainSnapshotTasks cmdState cancelTk? with
     | .error isDirty =>
+      dirtyRef.set isDirty
       clearPrefixCache prefixCacheRef
       return .error isDirty
     | .ok snapMsgs =>
+      dirtyRef.set false
       stepMsgs := stepMsgs ++ snapMsgs
 
     allMsgs := allMsgs ++ stepMsgs
@@ -564,7 +785,9 @@ private def processCommandsTier1Sync
   return .ok {
     cmdState := finalState
     messages := allMsgs
-    heartbeats := totalHb
+    heartbeats := actualHb + reusedHb
+    actualHeartbeats := actualHb
+    reusedHeartbeats := reusedHb
     astTainted
     reusedCmds := reusedCount
   }
@@ -608,6 +831,7 @@ private def runElabExport
       ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
 
   let exportAlways := (j.getObjValAs? Bool "export_always").toOption.getD false
+  let allowOpaque := (j.getObjValAs? Bool "allow_opaque").toOption.getD false
   let allowPrefix := (j.getObjValAs? Bool "prefix_cache").toOption.getD true
   let scopeKey := (j.getObjValAs? String "scope_key").toOption.getD ""
   let reqHbRaw := (j.getObjValAs? Nat "max_heartbeats").toOption.getD 400000
@@ -618,17 +842,21 @@ private def runElabExport
   let optionsKey := match optsJson? with
     | some o => Json.compress o
     | none => "{}"
-  let mut opts ← match applyOptionsJsonStrict {} optsJson? with
+  let mut opts ← match ← applyOptionsJsonStrictIO {} optsJson? with
     | .ok o => pure o
     | .error e =>
       return Json.compress <| Json.mkObj ([
         ("ok", Json.bool true),
         ("op", Json.str "elab_export"),
         ("tier1_passed", Json.bool false),
+        ("tainted", Json.bool false),
+        ("dirty", Json.bool false),
         ("fast_reject_reason", Json.str e),
         ("resource_limit", Json.bool false),
         ("messages", Json.arr #[]),
         ("heartbeats", Json.num 0),
+        ("actual_heartbeats", Json.num 0),
+        ("reused_heartbeats", Json.num 0),
         ("tier1_ms", Json.num 0)
       ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
 
@@ -640,28 +868,76 @@ private def runElabExport
   opts := opts.setBool `debug.skipKernelTC false
   opts := Elab.async.set opts false
 
-  let cancelTk? ← activeCancelRef?.mapM fun ref => do
-    let tk ← IO.CancelToken.new
-    ref.set (.running rid? tk)
-    return tk
+  -- Reset C++ kernel thread-local heartbeat counter + Lean IO heartbeat counter per check.
+  resetKernelHeartbeat
+  IO.setNumHeartbeats 0
 
+  let (cancelTk?, preCancelled) ← match activeCancelRef? with
+    | none => pure (none, false)
+    | some ref => do
+      let tk ← IO.CancelToken.new
+      let hit ← ref.modifyGet fun
+        | .idle pend | .running _ _ pend | .cancelled pend =>
+          match rid? with
+          | some r =>
+            if pend.contains r then
+              (true, .idle (erasePendingCancel pend (some r)))
+            else
+              (false, .running rid? tk pend)
+          | none =>
+            (false, .running none tk pend)
+      if hit then
+        tk.set
+        pure (some tk, true)
+      else
+        pure (some tk, false)
+
+  if preCancelled then
+    clearPrefixCache prefixCacheRef
+    let elapsedMs := (← IO.monoMsNow) - t0
+    return Json.compress <| Json.mkObj ([
+      ("ok", Json.bool true),
+      ("op", Json.str "elab_export"),
+      ("tier1_passed", Json.bool false),
+      ("cancelled", Json.bool true),
+      ("tainted", Json.bool false),
+      ("dirty", Json.bool false),
+      ("fast_reject_reason", Json.str "cancelled"),
+      ("resource_limit", Json.bool false),
+      ("messages", Json.arr #[]),
+      ("heartbeats", Json.num 0),
+      ("actual_heartbeats", Json.num 0),
+      ("reused_heartbeats", Json.num 0),
+      ("tier1_ms", Json.num elapsedMs)
+    ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
+
+  let lexTainted := hasTaintedNonCommentToken code
+  let taintedRef ← IO.mkRef lexTainted
+  let dirtyRef ← IO.mkRef false
   let baseCmdState := Command.mkState baseEnv {} opts
   let inputCtx := Parser.mkInputContext code "<candidate>"
   let (elabRes, wasCancelled) ← try
     let res ← (processCommandsTier1Sync
       inputCtx baseCmdState wantInfo scopeKey optionsKey effectiveHb
-      prefixCacheRef prefixCacheMax prefixRssLimitMb allowPrefix cancelTk?).toBaseIO
+      prefixCacheRef prefixCacheMax prefixRssLimitMb allowPrefix cancelTk?
+      taintedRef dirtyRef).toBaseIO
     let cancelled ← match activeCancelRef? with
       | some ref => ref.modifyGet fun
-        | .cancelled => (true, .idle)
-        | _ => (false, .idle)
+        | .cancelled pend => (true, .idle (erasePendingCancel pend rid?))
+        | .running _ _ pend => (false, .idle (erasePendingCancel pend rid?))
+        | .idle pend => (false, .idle (erasePendingCancel pend rid?))
       | none => pure false
     pure (res, cancelled)
   finally
-    activeCancelRef?.forM (·.set .idle)
+    activeCancelRef?.forM fun ref =>
+      ref.modify fun
+        | .idle pend | .running _ _ pend | .cancelled pend =>
+          .idle (erasePendingCancel pend rid?)
 
   let t1 ← IO.monoMsNow
   let elapsedMs := t1 - t0
+  let obsTainted ← taintedRef.get
+  let obsDirty ← dirtyRef.get
 
   match elabRes with
   | .ok (.error isDirty) =>
@@ -671,11 +947,14 @@ private def runElabExport
       ("op", Json.str "elab_export"),
       ("tier1_passed", Json.bool false),
       ("cancelled", Json.bool true),
-      ("dirty", Json.bool isDirty),
+      ("tainted", Json.bool obsTainted),
+      ("dirty", Json.bool (isDirty || obsDirty)),
       ("fast_reject_reason", Json.str "cancelled"),
       ("resource_limit", Json.bool false),
       ("messages", Json.arr #[]),
       ("heartbeats", Json.num 0),
+      ("actual_heartbeats", Json.num 0),
+      ("reused_heartbeats", Json.num 0),
       ("tier1_ms", Json.num elapsedMs)
     ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
   | .error ex =>
@@ -687,11 +966,14 @@ private def runElabExport
         ("op", Json.str "elab_export"),
         ("tier1_passed", Json.bool false),
         ("cancelled", Json.bool true),
-        ("dirty", Json.bool false),
+        ("tainted", Json.bool obsTainted),
+        ("dirty", Json.bool true),
         ("fast_reject_reason", Json.str "cancelled"),
         ("resource_limit", Json.bool false),
         ("messages", Json.arr #[]),
         ("heartbeats", Json.num 0),
+        ("actual_heartbeats", Json.num 0),
+        ("reused_heartbeats", Json.num 0),
         ("tier1_ms", Json.num elapsedMs)
       ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
     let resLim := isResourceLimitMsg errStr
@@ -699,25 +981,34 @@ private def runElabExport
       ("ok", Json.bool true),
       ("op", Json.str "elab_export"),
       ("tier1_passed", Json.bool false),
+      ("tainted", Json.bool obsTainted),
+      ("dirty", Json.bool true),
       ("fast_reject_reason", Json.str (if resLim then "resource_limit" else "elab_exception")),
       ("resource_limit", Json.bool resLim),
       ("messages", Json.arr #[Json.mkObj [("severity", Json.str "error"), ("data", Json.str (truncateUtf8 errStr maxMessageDataBytes))]]),
       ("heartbeats", Json.num 0),
+      ("actual_heartbeats", Json.num 0),
+      ("reused_heartbeats", Json.num 0),
       ("tier1_ms", Json.num elapsedMs)
     ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
   | .ok (.ok syncRes) =>
+    let finalTainted := obsTainted || syncRes.astTainted
     if wasCancelled then
       clearPrefixCache prefixCacheRef
+      let cancelDirty := obsDirty || !syncRes.cmdState.snapshotTasks.isEmpty
       return Json.compress <| Json.mkObj ([
         ("ok", Json.bool true),
         ("op", Json.str "elab_export"),
         ("tier1_passed", Json.bool false),
         ("cancelled", Json.bool true),
-        ("dirty", Json.bool false),
+        ("tainted", Json.bool finalTainted),
+        ("dirty", Json.bool cancelDirty),
         ("fast_reject_reason", Json.str "cancelled"),
         ("resource_limit", Json.bool false),
         ("messages", Json.arr #[]),
         ("heartbeats", Json.num syncRes.heartbeats),
+        ("actual_heartbeats", Json.num syncRes.actualHeartbeats),
+        ("reused_heartbeats", Json.num syncRes.reusedHeartbeats),
         ("tier1_ms", Json.num elapsedMs)
       ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
 
@@ -751,12 +1042,46 @@ private def runElabExport
         missingTarget? := some tn
         break
 
-    let fastReject? : Option String :=
+    let mut fastReject? : Option String :=
       if hasResourceLimit then some "resource_limit"
       else if hasError then some "elab_error"
       else if hasSorry then some "sorry_detected"
       else if let some tn := missingTarget? then some s!"target_missing:{tn}"
       else none
+
+    -- Fast-reject candidate policy violations (forbidden attrs, axiom/unsafe/partial/opaque/ofReduceBool)
+    -- in Tier-1 before setting `tier1_passed: true` so expected policy rejects never trigger false Tier-2 alarms.
+    if fastReject?.isNone then
+      let deltaDecls := extractDeltaConstants baseKEnv candKEnv
+      let mut deltaNames : Std.HashSet Name := {}
+      for (n, _) in deltaDecls do
+        deltaNames := deltaNames.insert n
+      let forbidden := detectForbiddenAttrs baseEnv finalCmdState.env deltaNames
+      if !forbidden.isEmpty then
+        let a := forbidden[0]!
+        fastReject? := some s!"forbidden_attr:{a.attr}:{a.name}"
+      else
+        for (n, ci) in deltaDecls do
+          if fastReject?.isSome then break
+          if ci.isUnsafe then
+            fastReject? := some s!"unsafe_declaration_forbidden:{n}"
+          else if ci.isPartial then
+            fastReject? := some s!"partial_declaration_forbidden:{n}"
+          else
+            match ci with
+            | .axiomInfo _ =>
+              fastReject? := some s!"candidate_axiom_forbidden:{n}"
+            | .quotInfo _ =>
+              fastReject? := some s!"candidate_quot_forbidden:{n}"
+            | .opaqueInfo _ =>
+              if !allowOpaque then
+                fastReject? := some s!"opaque_declaration_forbidden:{n}"
+            | _ => pure ()
+          if fastReject?.isNone then
+            for used in collectConstantUsedNames ci do
+              if used == ``Lean.reduceBool || used == ``Lean.reduceNat || isNeverAllowedAxiom used then
+                fastReject? := some s!"forbidden_primitive_before_replay:{used}"
+                break
 
     let shouldExport := fastReject?.isNone || exportAlways
     let mut extra : List (String × Json) := []
@@ -769,12 +1094,17 @@ private def runElabExport
           tier1Passed := false
           extra := extra ++ [("export_error", Json.str "export_newline_violation")]
         else
+          if !forbidden.isEmpty && fastReject?.isNone then
+            let a := forbidden[0]!
+            fastReject? := some s!"forbidden_attr:{a.attr}:{a.name}"
+            tier1Passed := false
           extra := extra ++ [
             ("delta_decls", Json.num declCount),
             ("delta_exprs", Json.num exprCount),
             ("forbidden_attrs_count", Json.num forbidden.size)
           ]
-          splicedExport? := some expStr
+          if tier1Passed || exportAlways then
+            splicedExport? := some expStr
       | .error expErr =>
         tier1Passed := false
         extra := extra ++ [("export_error", Json.str expErr)]
@@ -784,10 +1114,13 @@ private def runElabExport
       ("op", Json.str "elab_export"),
       ("tier1_passed", Json.bool tier1Passed),
       ("resource_limit", Json.bool hasResourceLimit),
-      ("tainted", Json.bool syncRes.astTainted),
+      ("tainted", Json.bool finalTainted),
+      ("dirty", Json.bool false),
       ("prefix_reused_cmds", Json.num syncRes.reusedCmds),
       ("messages", Json.arr msgJsons),
       ("heartbeats", Json.num syncRes.heartbeats),
+      ("actual_heartbeats", Json.num syncRes.actualHeartbeats),
+      ("reused_heartbeats", Json.num syncRes.reusedHeartbeats),
       ("tier1_ms", Json.num elapsedMs)
     ]
     if let some r := fastReject? then
@@ -811,7 +1144,7 @@ private def watchCancelFd (fd : String) (resultFd? : Option String) : IO (Option
       if rfd.toNat? == some n then
         throw (IO.userError "cancel_fd collides with result_fd")
     let h ← IO.FS.Handle.mk s!"/proc/self/fd/{n}" .read <|> IO.FS.Handle.mk s!"/dev/fd/{n}" .read
-    let activeCancelRef : ActiveCancelRef ← IO.mkRef .idle
+    let activeCancelRef : ActiveCancelRef ← IO.mkRef (.idle #[])
     discard <| IO.asTask (prio := .dedicated) do
       try
         repeat
@@ -828,9 +1161,15 @@ private def watchCancelFd (fd : String) (resultFd? : Option String) : IO (Option
             | .error _ => none
           if let some tag := tag? then
             let tk? ← activeCancelRef.modifyGet fun
-              | .running rid? tk =>
-                if rid? == some tag then (some tk, .cancelled) else (none, .running rid? tk)
-              | other => (none, other)
+              | .running rid? tk pend =>
+                if rid? == some tag then
+                  (some tk, .cancelled pend)
+                else
+                  (none, .running rid? tk (pushPendingCancel pend tag))
+              | .idle pend =>
+                (none, .idle (pushPendingCancel pend tag))
+              | .cancelled pend =>
+                (none, .cancelled (pushPendingCancel pend tag))
             if let some tk := tk? then tk.set
       catch ex => IO.eprintln s!"warning: cancel fd {fd}: {ex}"
     return some activeCancelRef
@@ -862,14 +1201,22 @@ private partial def loop
     else
       deferredDropRef.set none
       drainPrefixGraveyard prefixCacheRef
-      let respStr ← match Json.parse trimmed with
-        | .error e =>
+      let respStr ← match precheckJsonLine trimmed maxFrameBytes maxJsonNesting with
+        | .error preErr =>
           let rid? := extractRidBestEffort trimmed
           pure <| Json.compress <| Json.mkObj ([
             ("ok", Json.bool false),
-            ("error", Json.str s!"json_parse_error:{e}")
+            ("error", Json.str preErr)
           ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
-        | .ok j =>
+        | .ok () =>
+          match Json.parse trimmed with
+          | .error e =>
+            let rid? := extractRidBestEffort trimmed
+            pure <| Json.compress <| Json.mkObj ([
+              ("ok", Json.bool false),
+              ("error", Json.str s!"json_parse_error:{e}")
+            ] ++ match rid? with | some r => [("rid", Json.str r)] | none => [])
+          | .ok j =>
           let rid? := (j.getObjValAs? String "rid").toOption
           let op := (j.getObjValAs? String "op").toOption.getD ""
           match op with

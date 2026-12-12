@@ -10,12 +10,16 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "server"))
 
 from lean_env import (
     DEFAULT_STREAM_READER_LIMIT,
     build_bwrap_prefix,
+    build_cpu_plan,
+    capture_initial_allowed_cpus,
     compute_workspace_fingerprint,
     discover_cpu_topology,
     parse_cpu_list,
@@ -68,6 +72,17 @@ def test_epyc_9b45_topology_striping() -> None:
         assert len(sub_plan.smt_worker_cpus) == 7
 
 
+def test_cpu_plan_preserves_workers_before_orchestrator_pin() -> None:
+    with patch("lean_env.os.sched_getaffinity", create=True, return_value={0, 1, 2, 3, 4, 5}):
+        allowed = capture_initial_allowed_cpus("")
+    assert allowed == (0, 1, 2, 3, 4, 5)
+    cplan = build_cpu_plan(allowed, None, profile="throughput")
+    assert cplan.orchestrator_cpu == 0
+    assert 0 not in cplan.worker_cpus
+    assert set(cplan.worker_cpus).issubset({1, 2, 3, 4, 5})
+    assert len(cplan.worker_cpus) >= 1
+
+
 def test_workspace_fingerprint_tracks_toolchain_and_artifacts() -> None:
     with tempfile.TemporaryDirectory() as td:
         base = Path(td)
@@ -100,27 +115,29 @@ def test_hugetext_sidecar_binds_src_and_bin_digests() -> None:
         src_b2b = hashlib.blake2b(src.read_bytes(), digest_size=16).hexdigest()
         bin_b2b = hashlib.blake2b(staged.read_bytes(), digest_size=16).hexdigest()
 
-        # Legacy single-token sidecar is rejected when bin differs from source
-        sidecar.write_text(f"{src_b2b}\n", encoding="ascii")
+        # Fail-closed when .src_b2b sidecar is missing (both with and without src_path)
+        assert not sidecar.exists()
         assert verify_hugetext_binary(staged, src_path=src) is False
-        resolved_legacy, ok_legacy = resolve_hugetext_path(str(src), str(hdir), require_exec=True)
-        # Auto-stage overwrites with exact copy unless disabled
+        assert verify_hugetext_binary(staged, src_path=None) is False
+
         old_auto = os.environ.get("LEAN_SERVER_HUGETEXT_AUTO_STAGE")
         os.environ["LEAN_SERVER_HUGETEXT_AUTO_STAGE"] = "0"
         try:
-            staged.write_bytes(b"BOLTED_V1")
+            # Legacy single-token sidecar is rejected
             sidecar.write_text(f"{src_b2b}\n", encoding="ascii")
+            assert verify_hugetext_binary(staged, src_path=src) is False
             _, ok_legacy = resolve_hugetext_path(str(src), str(hdir), require_exec=True)
             assert ok_legacy is False
 
             # Valid (src_b2b, bin_b2b) pair is accepted
             sidecar.write_text(f"{src_b2b} {bin_b2b}\n", encoding="ascii")
             assert verify_hugetext_binary(staged, src_path=src) is True
+            assert verify_hugetext_binary(staged, src_path=None) is True
             resolved_ok, ok_pair = resolve_hugetext_path(str(src), str(hdir), require_exec=True)
             assert ok_pair is True
             assert Path(resolved_ok).resolve() == staged
 
-            # Tampering staged binary invalidates sidecar (prevents A->B->A rollback mismatch)
+            # Tampering staged binary invalidates sidecar
             staged.write_bytes(b"BOLTED_V2_MISMATCH")
             assert verify_hugetext_binary(staged, src_path=src) is False
             _, ok_bad_bin = resolve_hugetext_path(str(src), str(hdir), require_exec=True)
@@ -132,6 +149,25 @@ def test_hugetext_sidecar_binds_src_and_bin_digests() -> None:
             assert verify_hugetext_binary(staged, src_path=src) is False
             _, ok_bad_src = resolve_hugetext_path(str(src), str(hdir), require_exec=True)
             assert ok_bad_src is False
+
+            # Multi-toolchain content-addressed staging (<hdir>/<b2b16>/<fname>) does not clobber
+            os.environ["LEAN_SERVER_HUGETEXT_AUTO_STAGE"] = "1"
+            src_a = base / "tc_a" / "repl"
+            src_b = base / "tc_b" / "repl"
+            src_a.parent.mkdir()
+            src_b.parent.mkdir()
+            src_a.write_bytes(b"TOOLCHAIN_434_BIN")
+            src_b.write_bytes(b"TOOLCHAIN_435_BIN")
+            os.chmod(src_a, 0o755)
+            os.chmod(src_b, 0o755)
+            res_a, ok_a = resolve_hugetext_path(str(src_a), str(hdir), require_exec=True)
+            res_b, ok_b = resolve_hugetext_path(str(src_b), str(hdir), require_exec=True)
+            assert ok_a is True and ok_b is True
+            assert res_a != res_b
+            assert Path(res_a).read_bytes() == b"TOOLCHAIN_434_BIN"
+            assert Path(res_b).read_bytes() == b"TOOLCHAIN_435_BIN"
+            assert verify_hugetext_binary(Path(res_a), src_path=src_a) is True
+            assert verify_hugetext_binary(Path(res_b), src_path=src_b) is True
         finally:
             if old_auto is None:
                 os.environ.pop("LEAN_SERVER_HUGETEXT_AUTO_STAGE", None)
@@ -295,14 +331,19 @@ def test_build_bwrap_prefix() -> None:
         assert "--unshare-pid" not in cmd_nopid
 
 
+class TestLeanEnv(unittest.TestCase):
+    def test_all_lean_env_invariants(self) -> None:
+        test_parse_cpu_list()
+        test_epyc_9b45_topology_striping()
+        test_cpu_plan_preserves_workers_before_orchestrator_pin()
+        test_workspace_fingerprint_tracks_toolchain_and_artifacts()
+        test_hugetext_sidecar_binds_src_and_bin_digests()
+        test_probe_does_not_hang_stock_repl()
+        test_probe_detects_patched_ndjson_two_exchange()
+        test_stream_limit_and_setup_os_script_hygiene()
+        test_probe_detects_rid_and_heartbeats_and_rejects_liar()
+        test_build_bwrap_prefix()
+
+
 if __name__ == "__main__":
-    test_parse_cpu_list()
-    test_epyc_9b45_topology_striping()
-    test_workspace_fingerprint_tracks_toolchain_and_artifacts()
-    test_hugetext_sidecar_binds_src_and_bin_digests()
-    test_probe_does_not_hang_stock_repl()
-    test_probe_detects_patched_ndjson_two_exchange()
-    test_stream_limit_and_setup_os_script_hygiene()
-    test_probe_detects_rid_and_heartbeats_and_rejects_liar()
-    test_build_bwrap_prefix()
-    print("ALL lean_env tests passed (9/9)")
+    unittest.main()

@@ -11,7 +11,7 @@ def maxExportBytes : Nat := 16 * 1024 * 1024
 def maxFrameBytes : Nat := maxExportBytes + 1048576
 def maxExprNodes : Nat := 250000
 def maxDecls : Nat := 4096
-def maxDepth : Nat := 512
+def maxDepth : Nat := 2048
 def maxNameNodes : Nat := 250000
 def maxLevelNodes : Nat := 65536
 def maxJsonNesting : Nat := 64
@@ -89,7 +89,7 @@ def precheckJsonBytes (bytes : ByteArray) (maxBytes : Nat := maxFrameBytes)
       if inNum then
         if 48 ≤ b && b ≤ 57 then
           numRun := numRun + 1
-          if numRun > 64 then
+          if numRun > maxJsonNumberLen then
             throw "json_number_too_long"
         else if b == 101 || b == 69 || b == 46 then
           throw "json_exponent_or_float_forbidden"
@@ -135,6 +135,8 @@ def readLineBounded (_lr : BoundedLineReader) (maxBytes : Nat := maxFrameBytes) 
     return none
   if tagged == "L" then
     return some (.error "export_too_large")
+  if tagged == "T" then
+    return some (.error "truncated_frame_eof")
   if tagged == "U" then
     return some (.error "invalid_utf8_frame")
   if tagged.startsWith "O" then
@@ -143,33 +145,83 @@ def readLineBounded (_lr : BoundedLineReader) (maxBytes : Nat := maxFrameBytes) 
 
 def extractRidBestEffort (s : String) : Option String := Id.run do
   let bytes := s.toUTF8
-  let lim := Nat.min bytes.size 4096
-  let pat : ByteArray := "\"rid\"".toUTF8
-  if lim < pat.size + 4 then
-    return none
+  let lim := Nat.min bytes.size 65536
   let mut i : Nat := 0
-  while i + pat.size < lim do
-    let mut matched := true
-    for j in [:pat.size] do
-      if bytes.get! (i + j) != pat.get! j then
-        matched := false
-        break
-    if matched then
-      let mut k := i + pat.size
-      while k < lim && (bytes.get! k == 32 || bytes.get! k == 9) do
-        k := k + 1
-      if k < lim && bytes.get! k == 58 then
-        k := k + 1
-        while k < lim && (bytes.get! k == 32 || bytes.get! k == 9) do
-          k := k + 1
-        if k < lim && bytes.get! k == 34 then
-          k := k + 1
-          let start := k
-          while k < lim && bytes.get! k != 34 && bytes.get! k != 92 && bytes.get! k >= 32 do
-            k := k + 1
-          if k < lim && bytes.get! k == 34 && k - start <= 128 then
-            return String.fromUTF8? (bytes.extract start k)
-    i := i + 1
+  let mut depth : Nat := 0
+  let mut expectingKey : Bool := false
+  while i < lim do
+    let b := bytes.get! i
+    if b == 32 || b == 9 || b == 13 || b == 10 then
+      i := i + 1
+    else if b == 123 then
+      depth := depth + 1
+      if depth == 1 then
+        expectingKey := true
+      i := i + 1
+    else if b == 91 then
+      depth := depth + 1
+      expectingKey := false
+      i := i + 1
+    else if b == 125 || b == 93 then
+      if depth == 0 then
+        return none
+      depth := depth - 1
+      expectingKey := false
+      i := i + 1
+    else if b == 44 then
+      if depth == 1 then
+        expectingKey := true
+      i := i + 1
+    else if b == 58 then
+      if depth == 1 then
+        expectingKey := false
+      i := i + 1
+    else if b == 34 then
+      let keyStart := i + 1
+      i := i + 1
+      let mut escaped := false
+      let mut hasEscape := false
+      while i < lim do
+        let cb := bytes.get! i
+        if escaped then
+          escaped := false
+          i := i + 1
+        else if cb == 92 then
+          escaped := true
+          hasEscape := true
+          i := i + 1
+        else if cb == 34 then
+          break
+        else
+          i := i + 1
+      if i >= lim then
+        return none
+      let keyEnd := i
+      i := i + 1
+      if depth == 1 && expectingKey then
+        expectingKey := false
+        let isRidKey :=
+          !hasEscape && keyEnd - keyStart == 3 &&
+          bytes.get! keyStart == 114 && bytes.get! (keyStart + 1) == 105 && bytes.get! (keyStart + 2) == 100
+        while i < lim && (bytes.get! i == 32 || bytes.get! i == 9 || bytes.get! i == 13 || bytes.get! i == 10) do
+          i := i + 1
+        if i < lim && bytes.get! i == 58 then
+          i := i + 1
+          if isRidKey then
+            while i < lim && (bytes.get! i == 32 || bytes.get! i == 9 || bytes.get! i == 13 || bytes.get! i == 10) do
+              i := i + 1
+            if i < lim && bytes.get! i == 34 then
+              i := i + 1
+              let valStart := i
+              while i < lim && bytes.get! i != 34 && bytes.get! i != 92 && bytes.get! i >= 32 do
+                i := i + 1
+              if i < lim && bytes.get! i == 34 && i - valStart <= 128 then
+                return String.fromUTF8? (bytes.extract valStart i)
+            return none
+    else
+      if depth == 1 then
+        expectingKey := false
+      i := i + 1
   return none
 
 private def parseDigitsNat? (s : String) : Option Nat := Id.run do
@@ -352,14 +404,20 @@ def stripMData (e : Expr) : Expr :=
   | .mdata _ inner => stripMData inner
   | other => other
 
-def exprStructEq (a b : Expr) : Bool := Id.run do
+inductive ComparisonResult where
+  | eq
+  | neq
+  | budgetExceeded
+  deriving Inhabited, BEq, DecidableEq
+
+def compareExprStruct (a b : Expr) (maxSteps : Nat := maxCompareSteps) : ComparisonResult := Id.run do
   let mut stack : Array (Expr × Expr) := #[(a, b)]
   let mut visited : Std.HashSet (ExprStructEq × ExprStructEq) := {}
   let mut steps : Nat := 0
   while !stack.isEmpty do
     steps := steps + 1
-    if steps > maxCompareSteps then
-      return false
+    if steps > maxSteps then
+      return .budgetExceeded
     let (e1Raw, e2Raw) := stack.back!
     stack := stack.pop
     let e1 := stripMData e1Raw
@@ -370,35 +428,38 @@ def exprStructEq (a b : Expr) : Bool := Id.run do
     visited := visited.insert key
     match e1, e2 with
     | .bvar i1, .bvar i2 =>
-      if i1 != i2 then return false
+      if i1 != i2 then return .neq
     | .sort u1, .sort u2 =>
-      if u1 != u2 then return false
+      if u1 != u2 then return .neq
     | .const n1 us1, .const n2 us2 =>
-      if n1 != n2 || us1 != us2 then return false
+      if n1 != n2 || us1 != us2 then return .neq
     | .app f1 a1, .app f2 a2 =>
       stack := stack.push (a1, a2)
       stack := stack.push (f1, f2)
     | .lam _ t1 b1 bi1, .lam _ t2 b2 bi2 =>
-      if bi1 != bi2 then return false
+      if bi1 != bi2 then return .neq
       stack := stack.push (b1, b2)
       stack := stack.push (t1, t2)
     | .forallE _ t1 b1 bi1, .forallE _ t2 b2 bi2 =>
-      if bi1 != bi2 then return false
+      if bi1 != bi2 then return .neq
       stack := stack.push (b1, b2)
       stack := stack.push (t1, t2)
     | .letE _ t1 v1 b1 nd1, .letE _ t2 v2 b2 nd2 =>
-      if nd1 != nd2 then return false
+      if nd1 != nd2 then return .neq
       stack := stack.push (b1, b2)
       stack := stack.push (v1, v2)
       stack := stack.push (t1, t2)
     | .lit l1, .lit l2 =>
-      if l1 != l2 then return false
+      if l1 != l2 then return .neq
     | .proj s1 i1 x1, .proj s2 i2 x2 =>
-      if s1 != s2 || i1 != i2 then return false
+      if s1 != s2 || i1 != i2 then return .neq
       stack := stack.push (x1, x2)
     | _, _ =>
-      return false
-  return true
+      return .neq
+  return .eq
+
+def exprStructEq (a b : Expr) : Bool :=
+  compareExprStruct a b == .eq
 
 def binderInfoToStr : BinderInfo → String
   | .default => "d"
@@ -471,7 +532,7 @@ abbrev EncodeM := StateT DagBuilder (Except String)
 
 partial def encodeName (n : Name) (curDepth : Nat := 1) : EncodeM Nat := do
   if curDepth > maxDepth then
-    throw "name_depth_exceeded"
+    throw "depth_limit_exceeded:name"
   if let some idx := (← get).nameMap[n]? then
     return idx
   let (node, depth) ← match n with
@@ -481,12 +542,12 @@ partial def encodeName (n : Name) (curDepth : Nat := 1) : EncodeM Nat := do
         throw "name_part_too_large"
       let pi ← encodeName p (curDepth + 1)
       let d := (← get).nameDepths[pi]! + 1
-      if d > maxDepth then throw "name_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:name"
       pure (Json.arr #[Json.str "s", Json.num pi, Json.str s], d)
     | .num p k =>
       let pi ← encodeName p (curDepth + 1)
       let d := (← get).nameDepths[pi]! + 1
-      if d > maxDepth then throw "name_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:name"
       pure (Json.arr #[Json.str "n", Json.num pi, Json.str (toString k)], d)
   let st ← get
   if st.names.size >= maxNameNodes then
@@ -501,7 +562,7 @@ partial def encodeName (n : Name) (curDepth : Nat := 1) : EncodeM Nat := do
 
 partial def encodeLevel (u : Level) (curDepth : Nat := 1) : EncodeM Nat := do
   if curDepth > maxDepth then
-    throw "level_depth_exceeded"
+    throw "depth_limit_exceeded:level"
   if let some idx := (← get).levelMap[u]? then
     return idx
   let (node, depth) ← match u with
@@ -509,19 +570,19 @@ partial def encodeLevel (u : Level) (curDepth : Nat := 1) : EncodeM Nat := do
     | .succ v =>
       let vi ← encodeLevel v (curDepth + 1)
       let d := (← get).levelDepths[vi]! + 1
-      if d > maxDepth then throw "level_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:level"
       pure (Json.arr #[Json.str "s", Json.num vi], d)
     | .max a b =>
       let ai ← encodeLevel a (curDepth + 1)
       let bi ← encodeLevel b (curDepth + 1)
       let d := Nat.max (← get).levelDepths[ai]! (← get).levelDepths[bi]! + 1
-      if d > maxDepth then throw "level_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:level"
       pure (Json.arr #[Json.str "m", Json.num ai, Json.num bi], d)
     | .imax a b =>
       let ai ← encodeLevel a (curDepth + 1)
       let bi ← encodeLevel b (curDepth + 1)
       let d := Nat.max (← get).levelDepths[ai]! (← get).levelDepths[bi]! + 1
-      if d > maxDepth then throw "level_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:level"
       pure (Json.arr #[Json.str "im", Json.num ai, Json.num bi], d)
     | .param n =>
       let ni ← encodeName n 1
@@ -541,13 +602,13 @@ partial def encodeLevel (u : Level) (curDepth : Nat := 1) : EncodeM Nat := do
 
 partial def encodeExpr (eRaw : Expr) (curDepth : Nat := 1) : EncodeM Nat := do
   if curDepth > maxDepth then
-    throw "expr_depth_exceeded"
+    throw "depth_limit_exceeded:expr"
   let e := stripMData eRaw
   let eKey : ExprStructEq := e
   if let some idx := (← get).exprMap[eKey]? then
     let st ← get
     if st.exprDepths[idx]! + curDepth - 1 > maxDepth then
-      throw "expr_depth_exceeded"
+      throw "depth_limit_exceeded:expr"
     return idx
   let (node, depth) ← match e with
     | .bvar i =>
@@ -567,21 +628,21 @@ partial def encodeExpr (eRaw : Expr) (curDepth : Nat := 1) : EncodeM Nat := do
       let fi ← encodeExpr f (curDepth + 1)
       let ai ← encodeExpr a (curDepth + 1)
       let d := Nat.max (← get).exprDepths[fi]! (← get).exprDepths[ai]! + 1
-      if d > maxDepth then throw "expr_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:expr"
       pure (Json.arr #[Json.str "ap", Json.num fi, Json.num ai], d)
     | .lam n t b bi =>
       let ni ← encodeName n 1
       let ti ← encodeExpr t (curDepth + 1)
       let biIdx ← encodeExpr b (curDepth + 1)
       let d := Nat.max (← get).exprDepths[ti]! (← get).exprDepths[biIdx]! + 1
-      if d > maxDepth then throw "expr_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:expr"
       pure (Json.arr #[Json.str "la", Json.num ni, Json.num ti, Json.num biIdx, Json.str (binderInfoToStr bi)], d)
     | .forallE n t b bi =>
       let ni ← encodeName n 1
       let ti ← encodeExpr t (curDepth + 1)
       let biIdx ← encodeExpr b (curDepth + 1)
       let d := Nat.max (← get).exprDepths[ti]! (← get).exprDepths[biIdx]! + 1
-      if d > maxDepth then throw "expr_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:expr"
       pure (Json.arr #[Json.str "fa", Json.num ni, Json.num ti, Json.num biIdx, Json.str (binderInfoToStr bi)], d)
     | .letE n t v b nd =>
       let ni ← encodeName n 1
@@ -590,7 +651,7 @@ partial def encodeExpr (eRaw : Expr) (curDepth : Nat := 1) : EncodeM Nat := do
       let biIdx ← encodeExpr b (curDepth + 1)
       let st ← get
       let d := Nat.max (Nat.max st.exprDepths[ti]! st.exprDepths[vi]!) st.exprDepths[biIdx]! + 1
-      if d > maxDepth then throw "expr_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:expr"
       pure (Json.arr #[Json.str "le", Json.num ni, Json.num ti, Json.num vi, Json.num biIdx, Json.bool nd], d)
     | .lit (.natVal n) =>
       let s := toString n
@@ -603,7 +664,7 @@ partial def encodeExpr (eRaw : Expr) (curDepth : Nat := 1) : EncodeM Nat := do
       let si ← encodeName s 1
       let xi ← encodeExpr x (curDepth + 1)
       let d := (← get).exprDepths[xi]! + 1
-      if d > maxDepth then throw "expr_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:expr"
       pure (Json.arr #[Json.str "pr", Json.num si, Json.num i, Json.num xi], d)
     | .mdata _ inner =>
       let ii ← encodeExpr inner (curDepth + 1)
@@ -818,7 +879,7 @@ private def decodeTables (j : Json) : Except String DecodedTables := do
       let part ← row[2]!.getStr?.mapError fun _ => "invalid_name_part"
       if part.utf8ByteSize > maxNamePartBytes then throw "name_part_too_large"
       let d := nameDepths[pi]! + 1
-      if d > maxDepth then throw "name_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:name"
       names := names.push (.str names[pi]! part)
       nameDepths := nameDepths.push d
     | "n" =>
@@ -829,7 +890,7 @@ private def decodeTables (j : Json) : Except String DecodedTables := do
         | .str s => parseNatStrict s
         | other => other.getNat?.mapError fun _ => "invalid_name_num_val"
       let d := nameDepths[pi]! + 1
-      if d > maxDepth then throw "name_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:name"
       names := names.push (.num names[pi]! num)
       nameDepths := nameDepths.push d
     | _ => throw s!"unknown_name_tag:{tag}"
@@ -852,7 +913,7 @@ private def decodeTables (j : Json) : Except String DecodedTables := do
       let ui ← row[1]!.getNat?.mapError fun _ => "invalid_level_ref"
       if ui >= i then throw "cyclic_or_oob_level_ref"
       let d := levelDepths[ui]! + 1
-      if d > maxDepth then throw "level_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:level"
       levels := levels.push (.succ levels[ui]!)
       levelDepths := levelDepths.push d
     | "m" =>
@@ -861,7 +922,7 @@ private def decodeTables (j : Json) : Except String DecodedTables := do
       let bi ← row[2]!.getNat?.mapError fun _ => "invalid_level_ref"
       if ai >= i || bi >= i then throw "cyclic_or_oob_level_ref"
       let d := Nat.max levelDepths[ai]! levelDepths[bi]! + 1
-      if d > maxDepth then throw "level_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:level"
       levels := levels.push (.max levels[ai]! levels[bi]!)
       levelDepths := levelDepths.push d
     | "im" =>
@@ -870,7 +931,7 @@ private def decodeTables (j : Json) : Except String DecodedTables := do
       let bi ← row[2]!.getNat?.mapError fun _ => "invalid_level_ref"
       if ai >= i || bi >= i then throw "cyclic_or_oob_level_ref"
       let d := Nat.max levelDepths[ai]! levelDepths[bi]! + 1
-      if d > maxDepth then throw "level_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:level"
       levels := levels.push (.imax levels[ai]! levels[bi]!)
       levelDepths := levelDepths.push d
     | "p" =>
@@ -921,7 +982,7 @@ private def decodeTables (j : Json) : Except String DecodedTables := do
       let ai ← row[2]!.getNat?.mapError fun _ => "invalid_expr_ref"
       if fi >= i || ai >= i then throw "cyclic_or_oob_expr_ref"
       let d := Nat.max exprDepths[fi]! exprDepths[ai]! + 1
-      if d > maxDepth then throw "expr_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:expr"
       exprs := exprs.push (.app exprs[fi]! exprs[ai]!)
       exprDepths := exprDepths.push d
     | "la" | "fa" =>
@@ -934,7 +995,7 @@ private def decodeTables (j : Json) : Except String DecodedTables := do
       if ni >= names.size then throw "oob_name_ref"
       if ti >= i || biIdx >= i then throw "cyclic_or_oob_expr_ref"
       let d := Nat.max exprDepths[ti]! exprDepths[biIdx]! + 1
-      if d > maxDepth then throw "expr_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:expr"
       let e := if tag == "la" then
         Expr.lam names[ni]! exprs[ti]! exprs[biIdx]! bi
       else
@@ -951,7 +1012,7 @@ private def decodeTables (j : Json) : Except String DecodedTables := do
       if ni >= names.size then throw "oob_name_ref"
       if ti >= i || vi >= i || biIdx >= i then throw "cyclic_or_oob_expr_ref"
       let d := Nat.max (Nat.max exprDepths[ti]! exprDepths[vi]!) exprDepths[biIdx]! + 1
-      if d > maxDepth then throw "expr_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:expr"
       exprs := exprs.push (.letE names[ni]! exprs[ti]! exprs[vi]! exprs[biIdx]! nd)
       exprDepths := exprDepths.push d
     | "ln" =>
@@ -974,7 +1035,7 @@ private def decodeTables (j : Json) : Except String DecodedTables := do
       if si >= names.size then throw "oob_name_ref"
       if xi >= i then throw "cyclic_or_oob_expr_ref"
       let d := exprDepths[xi]! + 1
-      if d > maxDepth then throw "expr_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:expr"
       exprs := exprs.push (.proj names[si]! fieldIdx exprs[xi]!)
       exprDepths := exprDepths.push d
     | "md" =>
@@ -982,7 +1043,7 @@ private def decodeTables (j : Json) : Except String DecodedTables := do
       let ii ← row[1]!.getNat?.mapError fun _ => "invalid_expr_ref"
       if ii >= i then throw "cyclic_or_oob_expr_ref"
       let d := exprDepths[ii]! + 1
-      if d > maxDepth then throw "expr_depth_exceeded"
+      if d > maxDepth then throw "depth_limit_exceeded:expr"
       exprs := exprs.push exprs[ii]!
       exprDepths := exprDepths.push d
     | _ => throw s!"unknown_expr_tag:{tag}"
@@ -1105,6 +1166,8 @@ def decodeDeltaExport (j : Json) : Except String DecodedDelta := do
     throw s!"unsupported_protocol:{proto}"
   let tables ← decodeTables j
   let declsRaw ← getArrField j "decls"
+  if declsRaw.isEmpty then
+    throw "empty_decls"
   if declsRaw.size > maxDecls then
     throw "max_decls_exceeded"
   let mut decls : Array (Name × ConstantInfo) := Array.mkEmpty declsRaw.size
@@ -1206,7 +1269,40 @@ def decodeTargetSpec (j : Json) : Except String RegisteredTarget := do
       if t.allowNegation then
         throw s!"allow_negation_forbidden_with_holes_or_def_target:{t.name}"
 
-  return { problemId, specDigest, targets, lockedDefs, openHoles, allowedAxioms, allowOpaque, hasDefHoles }
+  let optionsJson ← match j.getObjVal? "options" with
+    | .ok .null | .error _ => pure none
+    | .ok (.obj kvs) =>
+      for (k, v) in kvs.toList do
+        let _ ← parseOptionNameStrict k
+        let expectBool :=
+          k == "autoImplicit" || k == "relaxedAutoImplicit" ||
+          k == "Elab.async" || k == "debug.skipKernelTC" || k == "warn.sorry" ||
+          k.startsWith "linter."
+        let expectNat :=
+          k == "maxHeartbeats" || k == "maxRecDepth" ||
+          k == "synthInstance.maxHeartbeats" || k == "synthInstance.maxSize" ||
+          k == "pp.maxSteps" || k == "pp.maxDepth"
+        if expectBool then
+          match v with
+          | .bool _ => pure ()
+          | _ => throw s!"invalid_option_type:{k}:expected_bool"
+        else if expectNat then
+          match v with
+          | .num n =>
+            if !(n.exponent == 0 && n.mantissa >= 0) then
+              throw s!"invalid_option_type:{k}:expected_nat"
+          | _ => throw s!"invalid_option_type:{k}:expected_nat"
+        else
+          match v with
+          | .bool _ | .str _ => pure ()
+          | .num n =>
+            if !(n.exponent == 0 && n.mantissa >= 0) then
+              throw s!"invalid_option_value:{k}"
+          | _ => throw s!"invalid_option_value:{k}"
+      pure (some (.obj kvs))
+    | .ok _ => throw "invalid_options_object"
+
+  return { problemId, specDigest, targets, lockedDefs, openHoles, allowedAxioms, allowOpaque, hasDefHoles, optionsJson }
 
 def parseImportsCsv (csv : String) : Array Import :=
   let parts := csv.splitOn "," |>.map (fun s => s.trimAscii.toString) |>.filter (!·.isEmpty)
@@ -1219,22 +1315,85 @@ def getFlagValue (args : List String) (flag : String) : Option String :=
   | a :: b :: rest => if a == flag then some b else getFlagValue (b :: rest) flag
   | [_] => none
 
-def applyOptionsJsonStrict (baseOpts : Options) (optsJson? : Option Json) : Except String Options := do
+private def isBuiltinBoolOption (k : String) : Bool :=
+  k == "autoImplicit" || k == "relaxedAutoImplicit" ||
+  k == "Elab.async" || k == "debug.skipKernelTC" || k == "warn.sorry" ||
+  k.startsWith "linter."
+
+private def isBuiltinNatOption (k : String) : Bool :=
+  k == "maxHeartbeats" || k == "maxRecDepth" ||
+  k == "synthInstance.maxHeartbeats" || k == "synthInstance.maxSize" ||
+  k == "pp.maxSteps" || k == "pp.maxDepth"
+
+def applyOptionsJsonWithDeclsStrict (decls? : Option OptionDecls) (baseOpts : Options) (optsJson? : Option Json) :
+    Except String Options := do
   match optsJson? with
   | some (.obj kvs) =>
     kvs.foldlM (init := baseOpts) fun opts k v => do
       let nm ← parseOptionNameStrict k
-      match v with
-      | .bool b => pure (opts.setBool nm b)
-      | .num n =>
-        if n.exponent == 0 && n.mantissa >= 0 then
-          pure (opts.set nm n.mantissa.toNat)
-        else
-          throw s!"invalid_option_value:{k}"
-      | .str s => pure (opts.set nm s)
-      | _ => throw s!"invalid_option_value:{k}"
+      if let some decl := decls?.bind (·.find? nm) then
+        match decl.defValue with
+        | .ofBool _ =>
+          match v with
+          | .bool b => pure (opts.setBool nm b)
+          | _ => throw s!"invalid_option_type:{k}:expected_bool"
+        | .ofNat _ =>
+          match v with
+          | .num n =>
+            if n.exponent == 0 && n.mantissa >= 0 then
+              pure (opts.set nm n.mantissa.toNat)
+            else
+              throw s!"invalid_option_type:{k}:expected_nat"
+          | _ => throw s!"invalid_option_type:{k}:expected_nat"
+        | .ofInt _ =>
+          match v with
+          | .num n =>
+            if n.exponent == 0 then
+              pure (opts.insert nm (.ofInt n.mantissa))
+            else
+              throw s!"invalid_option_type:{k}:expected_int"
+          | _ => throw s!"invalid_option_type:{k}:expected_int"
+        | .ofString _ =>
+          match v with
+          | .str s => pure (opts.set nm s)
+          | _ => throw s!"invalid_option_type:{k}:expected_string"
+        | .ofName _ =>
+          match v with
+          | .str s => pure (opts.insert nm (.ofName (parseNameString s)))
+          | _ => throw s!"invalid_option_type:{k}:expected_name"
+        | .ofSyntax _ =>
+          throw s!"unsupported_option_type:{k}"
+      else if isBuiltinBoolOption k then
+        match v with
+        | .bool b => pure (opts.setBool nm b)
+        | _ => throw s!"invalid_option_type:{k}:expected_bool"
+      else if isBuiltinNatOption k then
+        match v with
+        | .num n =>
+          if n.exponent == 0 && n.mantissa >= 0 then
+            pure (opts.set nm n.mantissa.toNat)
+          else
+            throw s!"invalid_option_type:{k}:expected_nat"
+        | _ => throw s!"invalid_option_type:{k}:expected_nat"
+      else
+        match v with
+        | .bool b => pure (opts.setBool nm b)
+        | .num n =>
+          if n.exponent == 0 && n.mantissa >= 0 then
+            pure (opts.set nm n.mantissa.toNat)
+          else
+            throw s!"invalid_option_value:{k}"
+        | .str s => pure (opts.set nm s)
+        | _ => throw s!"invalid_option_value:{k}"
   | some .null | none => pure baseOpts
   | some _ => throw "invalid_options_object"
+
+def applyOptionsJsonStrict (baseOpts : Options) (optsJson? : Option Json) : Except String Options :=
+  applyOptionsJsonWithDeclsStrict none baseOpts optsJson?
+
+def applyOptionsJsonStrictIO (baseOpts : Options) (optsJson? : Option Json) : IO (Except String Options) := do
+  let decls ← getOptionDecls
+  return applyOptionsJsonWithDeclsStrict (some decls) baseOpts optsJson?
 
 def dataValueToJson : DataValue → Option Json
   | .ofString s => some (Json.str s)

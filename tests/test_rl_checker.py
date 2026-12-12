@@ -511,7 +511,8 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                 r_mj = await client.get("/metrics")
                 self.assertEqual(r_mj.status_code, 200)
                 mj = r_mj.json()
-                self.assertGreaterEqual(mj["tier1_accepted_tier2_rejected_total"], 5)
+                self.assertGreaterEqual(mj["tier1_accepted_tier2_rejected_total"], 2)
+                self.assertGreaterEqual(mj["rl"]["tier2_policy_rejects_total"], 4)
                 self.assertEqual(
                     mj["rl"]["tier1_accepted_tier2_rejected_total"],
                     mj["tier1_accepted_tier2_rejected_total"],
@@ -1040,7 +1041,14 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
                     )
                     by_id = {x["id"]: x for x in r_chk.json()["results"]}
                     self.assertEqual(by_id["heavy_1"]["status"], "resource_limit", by_id["heavy_1"])
+                    self.assertEqual(by_id["heavy_1"]["reward"], 0.0, by_id["heavy_1"])
+                    self.assertTrue(by_id["heavy_1"]["reward_eligible"], by_id["heavy_1"])
+                    self.assertFalse(by_id["heavy_1"]["retryable"], by_id["heavy_1"])
+                    self.assertIn(by_id["heavy_1"]["limit_kind"], ("wall_clock", "heartbeats"), by_id["heavy_1"])
                     self.assertEqual(by_id["heavy_2_queued"]["status"], "infra_error", by_id["heavy_2_queued"])
+                    self.assertIsNone(by_id["heavy_2_queued"]["reward"], by_id["heavy_2_queued"])
+                    self.assertFalse(by_id["heavy_2_queued"]["reward_eligible"], by_id["heavy_2_queued"])
+                    self.assertTrue(by_id["heavy_2_queued"]["retryable"], by_id["heavy_2_queued"])
                     self.assertEqual(by_id["heavy_2_queued"]["stage"], "broker", by_id["heavy_2_queued"])
         finally:
             os.environ.pop("LEAN_RL_QUEUE_TIMEOUT_S", None)
@@ -2426,6 +2434,567 @@ class TestRLCheckerLiveE2E(unittest.IsolatedAsyncioTestCase):
         t1_replacement = svc_aff._new_worker("tier1")
         self.assertEqual(t1_replacement.slot_id, 0)
         self.assertEqual(t1_replacement.cpu_affinity, (1,))
+
+    async def test_fsm_p0_p1_regressions_affinity_scoring_races_persistence_backpressure(self) -> None:
+        """Regression suite for P0/P1 state-machine, scoring, affinity, race, persistence, and receipt fixes."""
+        import asyncio
+        import json
+        import signal
+        from unittest.mock import patch
+
+        from server.lean_env import build_cpu_plan, capture_initial_allowed_cpus, verify_hugetext_binary
+        from server.main import _apply_cpu_affinity
+        from server.rl_models import RLCandidateIn, RLCheckRequest, RLRegisterRequest
+        from server.rl_registry import RegisteredProblem, verify_rl_receipt
+        from server.rl_workers import RLSubprocessWorker, _resolve_bwrap_policy
+
+        # 1. Linux CPU-0 collapse regression: capture allowed_cpus BEFORE _apply_cpu_affinity pins pid 0 to {0}
+        sim_affinity: dict[int, set[int]] = {0: {0, 1, 2, 3, 4, 5}}
+
+        def _fake_getaffinity(pid: int) -> set[int]:
+            return set(sim_affinity.get(pid, sim_affinity[0]))
+
+        def _fake_setaffinity(pid: int, mask: set[int]) -> None:
+            sim_affinity[pid] = set(mask)
+
+        os.environ["LEAN_SERVER_PIN_ORCHESTRATOR"] = "1"
+        try:
+            with (
+                patch("server.lean_env.os.sched_getaffinity", create=True, side_effect=_fake_getaffinity),
+                patch("server.main.os.sched_setaffinity", create=True, side_effect=_fake_setaffinity),
+                patch("server.rl_workers.os.sched_getaffinity", create=True, side_effect=_fake_getaffinity),
+                patch("server.rl_workers.os.sched_setaffinity", create=True, side_effect=_fake_setaffinity),
+            ):
+                allowed = capture_initial_allowed_cpus("")
+                cplan = build_cpu_plan(allowed, None, profile="throughput")
+                _apply_cpu_affinity(None, cplan)
+                # Orchestrator pid 0 is now pinned to {0}, yet RLCheckerService receives worker_cpus=(1,2,3,4,5)
+                self.assertEqual(sim_affinity[0], {0})
+                svc_cpu = RLCheckerService(
+                    repo_root=BASE_DIR,
+                    project_dir=self.tmp_path,
+                    lean_version="v4.34.0-rc1",
+                    base_imports=("Init",),
+                    tier1_workers=2,
+                    tier2_workers=1,
+                    cpu_plan=cplan,
+                    worker_cpus=cplan.worker_cpus,
+                )
+                self.assertEqual(cplan.orchestrator_cpu, 0)
+                self.assertNotIn(0, svc_cpu._worker_cpus)
+                self.assertEqual(svc_cpu._worker_cpus, (1, 2, 3, 4, 5))
+                w_pin = svc_cpu._new_worker("tier1")
+                self.assertEqual(w_pin.cpu_affinity, (1,))
+                snap_cpu = svc_cpu.stats_snapshot()
+                self.assertEqual(snap_cpu["orchestrator_cpu"], 0)
+                self.assertEqual(snap_cpu["worker_cpus"], [1, 2, 3, 4, 5])
+        finally:
+            os.environ["LEAN_SERVER_PIN_ORCHESTRATOR"] = "0"
+
+        # 2. Fail-closed Linux bwrap policy when bwrap missing unless LEAN_RL_INSECURE_NO_SANDBOX=1
+        saved_bw = os.environ.pop("LEAN_RL_BWRAP", None)
+        try:
+            with patch("server.rl_workers.sys.platform", "linux"), patch("server.rl_workers.shutil.which", return_value=None):
+                self.assertEqual(_resolve_bwrap_policy(), (True, True))
+                os.environ["LEAN_RL_INSECURE_NO_SANDBOX"] = "1"
+                try:
+                    self.assertEqual(_resolve_bwrap_policy(), (False, False))
+                finally:
+                    os.environ.pop("LEAN_RL_INSECURE_NO_SANDBOX", None)
+        finally:
+            if saved_bw is not None:
+                os.environ["LEAN_RL_BWRAP"] = saved_bw
+
+        # 3. verify_hugetext_binary fails closed when .src_b2b sidecar is missing
+        fake_bin = self.tmp_path / "unverified_huge_bin"
+        fake_bin.write_bytes(b"ELF_FAKE")
+        os.chmod(fake_bin, 0o755)
+        self.assertFalse(verify_hugetext_binary(fake_bin, src_path=None))
+        self.assertFalse(verify_hugetext_binary(fake_bin, src_path=fake_bin))
+
+        # 4. Tier-1 acquisition cancellation with dead worker present MUST NOT strand live worker
+        svc_lease = RLCheckerService(
+            repo_root=BASE_DIR,
+            project_dir=self.tmp_path,
+            lean_version="v4.34.0-rc1",
+            base_imports=("Init",),
+            tier1_workers=2,
+            tier2_workers=1,
+        )
+
+        class _DummyWorker(RLSubprocessWorker):
+            def __init__(self, wid: int, alive: bool) -> None:
+                super().__init__(role="tier1", bin_path=Path("/bin/true"), base_imports=("Init",), env={}, worker_id=wid, slot_id=wid)
+                self._alive_flag = alive
+
+            @property
+            def is_alive(self) -> bool:
+                return self._alive_flag and not self._closed
+
+            async def close(self) -> None:
+                await asyncio.sleep(0.05)
+                self._closed = True
+                self._alive_flag = False
+
+        w_dead = _DummyWorker(0, alive=False)
+        w_live = _DummyWorker(1, alive=True)
+        svc_lease._closing = True  # disable background replenish spawn
+        svc_lease._t1_all.update({w_dead, w_live})
+        svc_lease._t1_idle.extend([w_dead, w_live])
+        svc_lease._closing = False
+        svc_lease._draining = True  # prevent replenish of real subprocess during mock test
+        leased = await svc_lease._acquire_tier1(timeout=1.0, scope_key="p:s")
+        self.assertIs(leased, w_live)
+        # Dead worker retirement was scheduled synchronously into _cleanup_tasks without awaiting before lease return
+        self.assertGreaterEqual(len(svc_lease._cleanup_tasks), 1)
+        svc_lease._draining = False
+        await svc_lease._push_tier1_idle(leased)
+        leased2 = await svc_lease._acquire_tier1(timeout=1.0, scope_key="p:s")
+        self.assertIs(leased2, w_live)
+        await svc_lease.close()
+
+        # 5. Tier-2 spec-sync timeout -> infra_error (reward=None) vs replay timeout -> resource_limit (wall_clock)
+        #    and Tier-2 "infra_error" status preserved without false disagreement alarm
+        svc_t2 = RLCheckerService(
+            repo_root=BASE_DIR,
+            project_dir=self.tmp_path,
+            lean_version="v4.34.0-rc1",
+            base_imports=("Init",),
+            tier1_workers=1,
+            tier2_workers=1,
+        )
+        svc_t2.allow_raw_export = True
+        prob_t2 = svc_t2.registry.put(
+            RegisteredProblem(
+                problem_id="p_t2_modes",
+                spec_digest="b2b128:11111111111111111111111111111111",
+                base_imports=("Init",),
+                targets=({"name": "g", "kind": "thm"},),
+                locked_defs=(),
+                open_holes=(),
+                has_def_holes=False,
+                allowed_axioms=(),
+                allow_opaque=False,
+                spec_json={"protocol": "lean_rl_delta/1"},
+                options={},
+            )
+        )
+
+        class _ModeT2Worker(RLSubprocessWorker):
+            def __init__(self, mode: str) -> None:
+                super().__init__(role="tier2", bin_path=Path("/bin/true"), base_imports=("Init",), env={}, worker_id=0, slot_id=0)
+                self.mode = mode
+                self._alive_flag = True
+
+            @property
+            def is_alive(self) -> bool:
+                return self._alive_flag and not self._closed
+
+            async def request(self, payload: dict[str, Any], *, timeout: float, max_rss_kb: int = 0, expected_op: str | None = None) -> dict[str, Any]:
+                op = payload.get("op")
+                if op == "register_target":
+                    if self.mode == "sync_timeout":
+                        raise asyncio.TimeoutError("sync_timed_out")
+                    return {"ok": True, "op": "register_target"}
+                if op == "check_delta":
+                    if self.mode == "replay_timeout":
+                        raise asyncio.TimeoutError("replay_timed_out")
+                    if self.mode == "t2_infra_error":
+                        return {"ok": False, "op": "check_delta", "status": "infra_error", "reasons": ["target_not_registered:p_t2_modes"]}
+                return {"ok": True, "op": op}
+
+            async def close(self) -> None:
+                self._closed = True
+                self._alive_flag = False
+
+        svc_t2._draining = False
+        raw_req = RLCheckRequest(
+            problem_id="p_t2_modes",
+            candidates=[RLCandidateIn(id="c_mode", raw_export={"protocol": "lean_rl_delta/1"}, simulate_tier1_pass=True)],
+        )
+
+        # 5a: Spec-sync timeout -> infra_error (reward=None, reward_eligible=False, retryable=True)
+        w_sync_to1 = _ModeT2Worker("sync_timeout")
+        w_sync_to2 = _ModeT2Worker("sync_timeout")
+        spawn_q = [w_sync_to2]
+        await svc_t2._t2_idle.put(w_sync_to1)
+        svc_t2._t2_all.add(w_sync_to1)
+
+        async def _mock_spawn_t2(role: str, pool: Any, cap: int, lock: Any, start_to: float, *, is_burst: bool = False) -> Any:
+            if role == "tier2" and spawn_q:
+                nw = spawn_q.pop(0)
+                pool.add(nw)
+                return nw
+            return None
+
+        svc_t2._try_spawn_pool_worker = _mock_spawn_t2  # type: ignore[method-assign]
+        res_sync = await svc_t2.check_candidate(prob_t2, raw_req.candidates[0], raw_req)
+        self.assertEqual(res_sync.status, "infra_error", res_sync)
+        self.assertIsNone(res_sync.reward)
+        self.assertFalse(res_sync.reward_eligible)
+        self.assertTrue(res_sync.retryable)
+        self.assertTrue(any("tier2_sync_timeout" in r for r in res_sync.reasons), res_sync.reasons)
+
+        # 5b: Replay timeout -> resource_limit (limit_kind="wall_clock", reward=0.0, no retry)
+        w_rep_to = _ModeT2Worker("replay_timeout")
+        await svc_t2._t2_idle.put(w_rep_to)
+        svc_t2._t2_all.add(w_rep_to)
+        retries_before = svc_t2.metrics.tier2_retries_total
+        res_rep = await svc_t2.check_candidate(prob_t2, raw_req.candidates[0], raw_req)
+        self.assertEqual(res_rep.status, "resource_limit", res_rep)
+        self.assertEqual(res_rep.limit_kind, "wall_clock")
+        self.assertEqual(res_rep.reward, 0.0)
+        self.assertTrue(res_rep.reward_eligible)
+        self.assertFalse(res_rep.retryable)
+        self.assertEqual(svc_t2.metrics.tier2_retries_total, retries_before)
+
+        # 5c: Tier-2 JSON status="infra_error" -> preserved as infra_error, zero disagreement alarm
+        alarms_before = svc_t2.metrics.tier1_accepted_tier2_rejected_total
+        w_ie1 = _ModeT2Worker("t2_infra_error")
+        w_ie2 = _ModeT2Worker("t2_infra_error")
+        await svc_t2._t2_idle.put(w_ie1)
+        await svc_t2._t2_idle.put(w_ie2)
+        svc_t2._t2_all.update({w_ie1, w_ie2})
+        res_ie = await svc_t2.check_candidate(prob_t2, raw_req.candidates[0], raw_req)
+        self.assertEqual(res_ie.status, "infra_error", res_ie)
+        self.assertIsNone(res_ie.reward)
+        self.assertFalse(res_ie.reward_eligible)
+        self.assertEqual(svc_t2.metrics.tier1_accepted_tier2_rejected_total, alarms_before)
+        await svc_t2.close()
+
+        # 6. Live E2E: crash->infra_error, delete_problem vs check race->stale_spec, LEAN_RL_REGISTRY_DIR,
+        #    429 backpressure, receipts, X-Idempotency-Key, allow_negation (P -> False), strict option typing,
+        #    comment taint immunity, transitive Lean.reduceBool rejection, _example theorem, quarantine!
+        reg_dir = self.tmp_path / "persisted_registry"
+        quar_dir = self.tmp_path / "disagreement_quarantine"
+        os.environ["LEAN_RL_REGISTRY_DIR"] = str(reg_dir)
+        os.environ["LEAN_RL_RECEIPT_KEY"] = "test-hmac-receipt-secret-key"
+        os.environ["LEAN_RL_QUARANTINE_DIR"] = str(quar_dir)
+        try:
+            app1 = self._make_app()
+            async with app1.router.lifespan_context(app1):
+                svc1: RLCheckerService = app1.state.rl_service
+                transport1 = httpx.ASGITransport(app=app1)
+                async with httpx.AsyncClient(transport=transport1, base_url="http://test") as client:
+                    # 6a. /health and /health/ready report sandbox_active boolean
+                    rh1 = await client.get("/health/ready")
+                    self.assertEqual(rh1.status_code, 200)
+                    self.assertIn("sandbox_active", rh1.json())
+                    self.assertIsInstance(rh1.json()["sandbox_active"], bool)
+
+                    # 6b. Strict option typing rejects string "false" for Bool option autoImplicit
+                    r_bad_opt = await client.post(
+                        "/rl/register",
+                        json={
+                            "problem_id": "p_bad_opt_type",
+                            "challenge_code": "theorem t : True := trivial\n",
+                            "options": {"autoImplicit": "false"},
+                        },
+                    )
+                    self.assertEqual(r_bad_opt.status_code, 422, r_bad_opt.text)
+
+                    # 6c. User theorem literally named `_example` is NOT skipped by Register.lean!
+                    r_ex_name = await client.post(
+                        "/rl/register",
+                        json={
+                            "problem_id": "p_lit_example",
+                            "challenge_code": "theorem _example : 1 + 1 = 2 := by sorry\n",
+                        },
+                    )
+                    self.assertEqual(r_ex_name.status_code, 200, r_ex_name.text)
+                    self.assertEqual([t["name"] for t in r_ex_name.json()["targets"]], ["_example"])
+
+                    # 6d. allow_negation accepts `P -> False` AND returns matched_polarities + cryptographic HMAC receipt
+                    r_neg = await client.post(
+                        "/rl/register",
+                        json={
+                            "problem_id": "p_neg_imp",
+                            "challenge_code": "theorem false_claim : 0 = 1 := by sorry\n",
+                            "target_name": "false_claim",
+                            "allow_negation": True,
+                        },
+                    )
+                    self.assertEqual(r_neg.status_code, 200, r_neg.text)
+                    r_neg_chk = await client.post(
+                        "/rl/check",
+                        headers={"X-Idempotency-Key": "idem-neg-1"},
+                        json={
+                            "problem_id": "p_neg_imp",
+                            "candidates": [
+                                {
+                                    "id": "disproof_arrow",
+                                    "code": "theorem false_claim : (0 = 1) → False := fun h => Nat.noConfusion h\n",
+                                }
+                            ],
+                        },
+                    )
+                    self.assertEqual(r_neg_chk.status_code, 200, r_neg_chk.text)
+                    neg_item = r_neg_chk.json()["results"][0]
+                    self.assertEqual(neg_item["status"], "accepted", neg_item)
+                    self.assertEqual(neg_item["reward"], 1.0)
+                    self.assertTrue(neg_item["reward_eligible"])
+                    self.assertFalse(neg_item["retryable"])
+                    self.assertEqual(neg_item["matched_polarities"], {"false_claim": "negative"})
+                    self.assertIsNotNone(neg_item["source_sha256"])
+                    self.assertIsNotNone(neg_item["delta_sha256"])
+                    self.assertIsInstance(neg_item["tier1_actual_heartbeats"], int)
+                    self.assertIsInstance(neg_item["tier2_heartbeats"], int)
+                    self.assertTrue(verify_rl_receipt(neg_item["receipt"], "test-hmac-receipt-secret-key"))
+
+                    # 6e. X-Idempotency-Key replay returns cached response; differing payload returns 409
+                    r_idem_hit = await client.post(
+                        "/rl/check",
+                        headers={"X-Idempotency-Key": "idem-neg-1"},
+                        json={
+                            "problem_id": "p_neg_imp",
+                            "candidates": [
+                                {
+                                    "id": "disproof_arrow",
+                                    "code": "theorem false_claim : (0 = 1) → False := fun h => Nat.noConfusion h\n",
+                                }
+                            ],
+                        },
+                    )
+                    self.assertEqual(r_idem_hit.status_code, 200)
+                    self.assertEqual(r_idem_hit.headers.get("x-idempotency-replayed"), "true")
+                    r_idem_conflict = await client.post(
+                        "/rl/check",
+                        headers={"X-Idempotency-Key": "idem-neg-1"},
+                        json={
+                            "problem_id": "p_neg_imp",
+                            "candidates": [{"id": "different", "code": "theorem false_claim : True := trivial\n"}],
+                        },
+                    )
+                    self.assertEqual(r_idem_conflict.status_code, 409)
+
+                    # 6f. Comment containing `-- #eval unsafe IO debug.skipKernelTC` does NOT retire Tier-1 worker
+                    kills_pre_comment = svc1.metrics.tier1_kills_total
+                    r_comment = await client.post(
+                        "/rl/check",
+                        json={
+                            "problem_id": "p_lit_example",
+                            "candidates": [
+                                {
+                                    "id": "clean_with_scary_comment",
+                                    "code": "-- do not use #eval or unsafe or IO or debug.skipKernelTC\ntheorem _example : 1 + 1 = 2 := rfl\n",
+                                }
+                            ],
+                        },
+                    )
+                    self.assertEqual(r_comment.json()["results"][0]["status"], "accepted", r_comment.text)
+                    self.assertEqual(svc1.metrics.tier1_kills_total, kills_pre_comment)
+
+                    # 6g. Tier-1 worker crash (SIGTERM mid-flight) -> status="infra_error", reward=None (NEVER rejected!)
+                    w_victim = await svc1._acquire_tier1(timeout=10.0)
+                    assert w_victim.pid is not None
+                    orig_req = w_victim.request
+
+                    async def _crash_mid_elab(payload: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+                        if payload.get("op") == "elab_export":
+                            asyncio.get_running_loop().call_later(0.03, os.kill, w_victim.pid, signal.SIGTERM)
+                        return await orig_req(payload, **kwargs)
+
+                    w_victim.request = _crash_mid_elab  # type: ignore[method-assign]
+                    parked: list[RLSubprocessWorker] = []
+                    async with svc1._t1_cond:
+                        parked.extend(svc1._t1_idle)
+                        svc1._t1_idle = [w_victim]
+                    try:
+                        r_crash = await client.post(
+                            "/rl/check",
+                            json={
+                                "problem_id": "p_lit_example",
+                                "candidates": [
+                                    {
+                                        "id": "crash_item",
+                                        "code": "#eval IO.sleep 5000\ntheorem _example : 1 + 1 = 2 := rfl\n",
+                                    }
+                                ],
+                            },
+                        )
+                    finally:
+                        for pw in parked:
+                            await svc1._push_tier1_idle(pw)
+                    crash_res = r_crash.json()["results"][0]
+                    self.assertEqual(crash_res["status"], "infra_error", crash_res)
+                    self.assertIsNone(crash_res["reward"], crash_res)
+                    self.assertFalse(crash_res["reward_eligible"], crash_res)
+                    self.assertTrue(crash_res["retryable"], crash_res)
+
+                    # 6h. Soundness disagreement writes quarantine bundle & increments quarantined_total
+                    q_before = svc1.metrics.quarantined_total
+                    r_quar = await client.post(
+                        "/rl/check",
+                        json={
+                            "problem_id": "p_lit_example",
+                            "candidates": [
+                                {
+                                    "id": "forged_disagreement",
+                                    "simulate_tier1_pass": True,
+                                    "raw_export": {
+                                        "protocol": "lean_rl_delta/1",
+                                        "names": [["a"], ["s", 0, "_example"], ["s", 0, "False"], ["s", 0, "True"], ["s", 3, "intro"]],
+                                        "levels": [],
+                                        "exprs": [["co", 2, []], ["co", 4, []]],
+                                        "decls": [{"key": 1, "name": 1, "kind": "thm", "lparams": [], "type": 0, "value": 1, "all": [1]}],
+                                    },
+                                }
+                            ],
+                        },
+                    )
+                    self.assertEqual(r_quar.json()["results"][0]["status"], "rejected")
+                    self.assertEqual(svc1.metrics.quarantined_total, q_before + 1)
+                    q_files = list(quar_dir.glob("disagreement_*.json"))
+                    self.assertGreaterEqual(len(q_files), 1)
+                    q_doc = json.loads(q_files[0].read_text(encoding="utf-8"))
+                    self.assertEqual(q_doc["candidate_id"], "forged_disagreement")
+
+                    # 6i. delete_problem vs concurrent in-flight check race -> stale_spec (never re-installs deleted target!)
+                    r_race_reg = await client.post(
+                        "/rl/register",
+                        json={"problem_id": "p_del_race", "challenge_code": "theorem tr : True := by sorry\n"},
+                    )
+                    self.assertEqual(r_race_reg.status_code, 200)
+                    stale_prob_snapshot = svc1.registry.get("p_del_race")
+                    assert stale_prob_snapshot is not None
+                    r_race_del = await client.delete("/rl/targets/p_del_race")
+                    self.assertEqual(r_race_del.status_code, 200)
+                    stale_res = await svc1.check_candidate(
+                        stale_prob_snapshot,
+                        RLCandidateIn(id="in_flight_stale", code="theorem tr : True := trivial\n"),
+                        RLCheckRequest(
+                            problem_id="p_del_race",
+                            candidates=[RLCandidateIn(id="in_flight_stale", code="theorem tr : True := trivial\n")],
+                        ),
+                    )
+                    self.assertEqual(stale_res.status, "stale_spec", stale_res)
+                    self.assertIsNone(stale_res.reward)
+                    self.assertFalse(stale_res.reward_eligible)
+                    self.assertFalse(stale_res.retryable)
+
+                    # 6j. Global 429 backpressure + Retry-After
+                    saved_max_q = svc1.max_queued_candidates
+                    svc1.max_queued_candidates = 1
+                    try:
+                        r_429 = await client.post(
+                            "/rl/check",
+                            json={
+                                "problem_id": "p_lit_example",
+                                "candidates": [
+                                    {"id": "bp1", "code": "theorem _example : 1 + 1 = 2 := rfl\n"},
+                                    {"id": "bp2", "code": "theorem _example : 1 + 1 = 2 := rfl\n"},
+                                ],
+                            },
+                        )
+                        self.assertEqual(r_429.status_code, 429, r_429.text)
+                        self.assertIsNotNone(r_429.headers.get("retry-after"))
+                    finally:
+                        svc1.max_queued_candidates = saved_max_q
+
+                    # Confirm persisted files exist for p_lit_example and NOT for deleted p_del_race
+                    self.assertTrue((reg_dir / "p_lit_example.json").is_file())
+                    self.assertFalse((reg_dir / "p_del_race.json").is_file())
+
+            # 6k. Boot a brand-new app2 against the same LEAN_RL_REGISTRY_DIR:
+            #     p_lit_example is hydrated on boot without re-registering, and deleted p_del_race stays 404!
+            app2 = self._make_app()
+            async with app2.router.lifespan_context(app2):
+                svc2: RLCheckerService = app2.state.rl_service
+                transport2 = httpx.ASGITransport(app=app2)
+                async with httpx.AsyncClient(transport=transport2, base_url="http://test") as client2:
+                    r_get_hyd = await client2.get("/rl/targets/p_lit_example")
+                    self.assertEqual(r_get_hyd.status_code, 200, r_get_hyd.text)
+                    r_get_del = await client2.get("/rl/targets/p_del_race")
+                    self.assertEqual(r_get_del.status_code, 404)
+                    r_chk_hyd = await client2.post(
+                        "/rl/check",
+                        json={
+                            "problem_id": "p_lit_example",
+                            "candidates": [{"id": "after_reboot", "code": "theorem _example : 1 + 1 = 2 := rfl\n"}],
+                        },
+                    )
+                    self.assertEqual(r_chk_hyd.status_code, 200, r_chk_hyd.text)
+                    self.assertEqual(r_chk_hyd.json()["results"][0]["status"], "accepted")
+
+                    # Graceful drain flips /health/ready and /rl/check to 503
+                    await svc2.begin_drain(timeout=1.0)
+                    r_dr_rdy = await client2.get("/health/ready")
+                    self.assertEqual(r_dr_rdy.status_code, 503)
+                    self.assertEqual(r_dr_rdy.json()["state"], "draining")
+                    r_dr_chk = await client2.post(
+                        "/rl/check",
+                        json={
+                            "problem_id": "p_lit_example",
+                            "candidates": [{"id": "during_drain", "code": "theorem _example : 1 + 1 = 2 := rfl\n"}],
+                        },
+                    )
+                    self.assertEqual(r_dr_chk.status_code, 503)
+
+            # 7. Transitive base reference to Lean.reduceBool caught by Tier2 computeBaseReachableAxiomsCore!
+            lean_sysroot = svc1.stock_env.get("LEAN_SYSROOT", "")
+            lean_exe = Path(lean_sysroot) / "bin" / "lean" if lean_sysroot else Path("lean")
+            if lean_exe.is_file():
+                import subprocess
+
+                with tempfile.TemporaryDirectory() as rb_td:
+                    rb_dir = Path(rb_td)
+                    (rb_dir / "TransReduceBase.lean").write_text(
+                        "def hiddenNative (b : Bool) : Bool := Lean.reduceBool b\n",
+                        encoding="utf-8",
+                    )
+                    proc = subprocess.run(
+                        [
+                            str(lean_exe),
+                            "-R",
+                            str(rb_dir),
+                            "-o",
+                            str(rb_dir / "TransReduceBase.olean"),
+                            str(rb_dir / "TransReduceBase.lean"),
+                        ],
+                        env=svc1.stock_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    svc_rb = RLCheckerService(
+                        repo_root=BASE_DIR,
+                        project_dir=rb_dir,
+                        lean_version="v4.34.0-rc1",
+                        base_imports=("TransReduceBase",),
+                        tier1_workers=1,
+                        tier2_workers=1,
+                        persist_dir="",
+                    )
+                    svc_rb.allow_raw_export = True
+                    svc_rb.stock_env["LEAN_PATH"] = f"{rb_dir}:{svc_rb.stock_env.get('LEAN_PATH', '')}".rstrip(":")
+                    svc_rb.tier1_env["LEAN_PATH"] = svc_rb.stock_env["LEAN_PATH"]
+                    try:
+                        await svc_rb.start()
+                        await svc_rb.register_problem(
+                            RLRegisterRequest(problem_id="p_trans_rb", challenge_code="theorem g : True := trivial\n")
+                        )
+                        _, res_rb_list = await svc_rb.check_batch(
+                            RLCheckRequest(
+                                problem_id="p_trans_rb",
+                                candidates=[
+                                    RLCandidateIn(
+                                        id="trans_rb",
+                                        code="def sneaky : Bool := hiddenNative true\ntheorem g : True := trivial\n",
+                                    )
+                                ],
+                            )
+                        )
+                        self.assertEqual(res_rb_list[0].status, "rejected", res_rb_list[0])
+                        self.assertTrue(
+                            any("forbidden_primitive_before_replay" in r for r in res_rb_list[0].reasons),
+                            res_rb_list[0].reasons,
+                        )
+                    finally:
+                        await svc_rb.close()
+        finally:
+            for k in ("LEAN_RL_REGISTRY_DIR", "LEAN_RL_RECEIPT_KEY", "LEAN_RL_QUARANTINE_DIR"):
+                os.environ.pop(k, None)
 
 
 if __name__ == "__main__":

@@ -67,6 +67,52 @@ HAS_ORJSON_FRAGMENT: bool = _orjson is not None and hasattr(_orjson, "Fragment")
 ENV_OFF_TOKENS = frozenset({"", "0", "off", "false", "no", "none"})
 _auth_header = APIKeyHeader(name="Authorization", auto_error=False)
 _admin_header = APIKeyHeader(name="X-RL-Admin-Key", auto_error=False)
+_DOTENV_CACHE: dict[str, tuple[int, int, dict[str, str]]] = {}
+
+
+def _parse_dotenv_file(path: Path) -> dict[str, str]:
+    try:
+        real_key = os.path.realpath(path)
+        st = os.stat(real_key)
+    except OSError:
+        return {}
+    cached = _DOTENV_CACHE.get(real_key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    parsed: dict[str, str] = {}
+    try:
+        raw_txt = Path(real_key).read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    for raw_ln in raw_txt.splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        if ln.startswith("export ") and "=" in ln[7:]:
+            ln = ln[7:].strip()
+        if "=" not in ln:
+            continue
+        k, v = ln.split("=", 1)
+        k = k.strip()
+        if not k:
+            continue
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        elif " #" in v:
+            v = v.split(" #", 1)[0].rstrip()
+        parsed[k] = v
+    _DOTENV_CACHE[real_key] = (st.st_mtime_ns, st.st_size, parsed)
+    return parsed
+
+
+def get_env(key: str, default: str | None = None) -> str | None:
+    if (val := os.environ.get(key)) is not None:
+        return val
+    for cand in (Path(".env"), BASE_DIR / ".env"):
+        if cand.is_file() and (val := _parse_dotenv_file(cand).get(key)) is not None:
+            return val
+    return default
 
 
 def is_valid_env_id(val: Any) -> bool:
@@ -157,7 +203,7 @@ async def require_key(request: Request, auth: str | None = Depends(_auth_header)
 async def require_rl_admin_key(
     request: Request, auth: str | None = Depends(_auth_header), admin_hdr: str | None = Depends(_admin_header)
 ) -> str | None:
-    if admin_expected := getattr(request.app.state, "rl_admin_key", os.environ.get("LEAN_RL_ADMIN_KEY")):
+    if admin_expected := getattr(request.app.state, "rl_admin_key", get_env("LEAN_RL_ADMIN_KEY")):
         return _verify_token(admin_hdr or auth, str(admin_expected), "RL admin key")
     return await require_key(request, auth)
 

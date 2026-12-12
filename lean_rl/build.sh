@@ -15,8 +15,54 @@ else
   exit 1
 fi
 
+resolve_host_cc() {
+  if [ "$(uname -s)" = "Darwin" ] && [ -x /usr/bin/clang ]; then
+    echo "/usr/bin/clang"
+  elif command -v cc >/dev/null 2>&1; then
+    echo "cc"
+  elif command -v clang >/dev/null 2>&1; then
+    echo "clang"
+  elif [ -x "$SYS/bin/clang" ]; then
+    echo "$SYS/bin/clang"
+  else
+    echo "gcc"
+  fi
+}
+
+verify_c_abi_prototypes() {
+  local host_cc="$1"
+  shift
+  local host_flags=("$@")
+  local ir_files=()
+  for mod in Protocol Tier1 Tier2 Register; do
+    if [ -f ".lake/build/ir/LeanRL/${mod}.c" ]; then
+      ir_files+=(".lake/build/ir/LeanRL/${mod}.c")
+    fi
+  done
+  if [ "${#ir_files[@]}" -eq 0 ]; then
+    echo "Missing generated Lean C IR files under .lake/build/ir/LeanRL/" >&2
+    exit 1
+  fi
+  local protos
+  protos="$(grep -h -E '^lean_object\* lean_rl_(reset_kernel_heartbeat|read_stdin_line_bounded)\(' "${ir_files[@]}" | sort -u)"
+  if [ -z "$protos" ]; then
+    echo "Failed to extract lean_rl_* extern prototypes from generated Lean C IR" >&2
+    exit 1
+  fi
+  "$host_cc" "${host_flags[@]}" -Wall -Wextra -Werror -fsyntax-only -xc - <<EOF
+#include <lean/lean.h>
+$protos
+#include "c/kernel_hb_reset.c"
+EOF
+}
+
 if [ "$(uname -s)" = "Linux" ] && [ "${LEAN_RL_FORCE_DIRECT_BUILD:-0}" != "1" ]; then
+  LINUX_ABI_CC="$(resolve_host_cc)"
+  LINUX_ABI_FLAGS=(-I "$SYS/include" -O2 -DNDEBUG)
+  "$LINUX_ABI_CC" "${LINUX_ABI_FLAGS[@]}" -Wall -Wextra -Werror -fsyntax-only "c/kernel_hb_reset.c"
   "$SYS/bin/lake" build leancheck_tier1 leancheck_tier2 leancheck_register
+  verify_c_abi_prototypes "$LINUX_ABI_CC" "${LINUX_ABI_FLAGS[@]}"
+  ls -lh .lake/build/bin/leancheck_tier1 .lake/build/bin/leancheck_tier2 .lake/build/bin/leancheck_register
   exit 0
 fi
 
@@ -98,11 +144,7 @@ for mod in Protocol Exporter Tier1 Tier2 Register; do
 done
 
 # Verify C shim prototypes match Lean's generated C declarations for this toolchain
-"$HOST_CC" "${C_HOST_FLAGS[@]}" -Wall -Wextra -Werror -fsyntax-only -xc - <<EOF
-#include <lean/lean.h>
-$(grep -E '^lean_object\* lean_rl_(reset_kernel_heartbeat|read_stdin_line_bounded)\(' .lake/build/ir/LeanRL/Protocol.c .lake/build/ir/LeanRL/Tier2.c | sed 's/^[^:]*://')
-#include "c/kernel_hb_reset.c"
-EOF
+verify_c_abi_prototypes "$HOST_CC" "${C_HOST_FLAGS[@]}"
 
 "$HOST_CC" "${C_HOST_FLAGS[@]}" -Wall -Wextra -Werror -c "c/kernel_hb_reset.c" -o ".lake/build/obj/kernel_hb_reset.o"
 "$CXX" -O2 -DNDEBUG -Wno-unused-command-line-argument -c "c/kernel_hb_reset_cpp.cpp" -o ".lake/build/obj/kernel_hb_reset_cpp.o"

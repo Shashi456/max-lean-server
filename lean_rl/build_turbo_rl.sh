@@ -53,8 +53,17 @@ fi
 [ -x "$STOCK_SYS/bin/lake" ] || { echo "Missing stock lake at $STOCK_SYS/bin/lake" >&2; exit 1; }
 [ -x "$TIER1_SYS/bin/lake" ] || { echo "Missing Tier-1 lake at $TIER1_SYS/bin/lake" >&2; exit 1; }
 
-STOCK_GITHASH="$("$STOCK_SYS/bin/lean" --githash)"
-TIER1_GITHASH="$("$TIER1_SYS/bin/lean" --githash)"
+STOCK_GITHASH="$("$STOCK_SYS/bin/lean" --githash | tr -d '[:space:]')"
+TIER1_GITHASH="$("$TIER1_SYS/bin/lean" --githash | tr -d '[:space:]')"
+[ -n "$STOCK_GITHASH" ] || { echo "Empty stock lean --githash from $STOCK_SYS/bin/lean" >&2; exit 1; }
+if [ -n "${LEAN_RL_EXPECTED_STOCK_GITHASH:-}" ] && [ "$STOCK_GITHASH" != "$LEAN_RL_EXPECTED_STOCK_GITHASH" ]; then
+  echo "Stock githash mismatch: expected=$LEAN_RL_EXPECTED_STOCK_GITHASH got=$STOCK_GITHASH" >&2
+  exit 1
+fi
+if [ "$TIER1_GITHASH" != "$STOCK_GITHASH" ] && [ "${LEAN_RL_ALLOW_TIER1_GITHASH_DRIFT:-0}" != "1" ]; then
+  echo "Tier-1 githash ($TIER1_GITHASH) differs from stock githash ($STOCK_GITHASH); set LEAN_RL_ALLOW_TIER1_GITHASH_DRIFT=1 only if intentional" >&2
+  exit 1
+fi
 echo "[build_turbo_rl] stock_sysroot=$STOCK_SYS (githash=$STOCK_GITHASH)"
 echo "[build_turbo_rl] tier1_sysroot=$TIER1_SYS (githash=$TIER1_GITHASH)"
 
@@ -162,19 +171,24 @@ PY
   TURBO_T1="$WORK_ROOT/leancheck_tier1.bolt"
 fi
 
-echo "=== [3/4] Mandatory Stock-vs-Turbo Tier-1 export byte-parity & Stock Tier-2 acceptance gate ==="
-python3 - "$DIR" "$STOCK_T1" "$TURBO_T1" "$STOCK_T2" "$STOCK_REG" <<'PY'
+echo "=== [3/4] Mandatory Stock-vs-Turbo Tier-1 export byte-parity & Stock Tier-2 positive/negative gate ==="
+python3 - "$DIR" "$STOCK_T1" "$TURBO_T1" "$STOCK_T2" "$STOCK_REG" "$STOCK_GITHASH" <<'PY'
 import json, pathlib, select, subprocess, sys, time
 
 repo_root = pathlib.Path(sys.argv[1]).resolve().parent
 sys.path.insert(0, str(repo_root))
 from server.rl_registry import compute_spec_digest, normalize_effective_options
 
-stock_t1, turbo_t1, stock_t2, stock_reg = sys.argv[2:6]
+stock_t1, turbo_t1, stock_t2, stock_reg, expected_githash = sys.argv[2:7]
 
 def fail(msg):
     sys.stderr.write(f"PARITY GATE FAILED: {msg}\n")
     sys.exit(1)
+
+t2_caps_raw = subprocess.check_output([stock_t2, "--capabilities"], text=True, timeout=10).strip()
+t2_caps = json.loads(t2_caps_raw)
+if t2_caps.get("support_interpreter") is not False or t2_caps.get("initializers_off") is not True or t2_caps.get("load_exts") is not False:
+    fail(f"Tier-2 TCB capabilities violated: {t2_caps}")
 
 def rpc(bin_path, reqs, timeout_s=30.0):
     p = subprocess.Popen(
@@ -246,16 +260,42 @@ for idx in range(3):
 if t_res[3].get("prefix_cache_hits", 0) < 1:
     fail(f"Expected >= 1 prefix cache hit on repeated candidate, got {t_res[3]}")
 
+for role_name, role_bin in (("stock_tier2", stock_t2), ("stock_register", stock_reg)):
+    ping_out = rpc(role_bin, [{"rid": "p0", "op": "ping"}])[0]
+    if not ping_out.get("ok") or ping_out.get("lean_githash") != expected_githash:
+        fail(f"{role_name} githash verification failed: expected={expected_githash} got={ping_out}")
+
+forged_kernel_export = {
+    "protocol": "lean_rl_delta/1",
+    "names": [["a"], ["s", 0, "g"], ["s", 0, "False"], ["s", 0, "True"], ["s", 3, "intro"]],
+    "levels": [],
+    "exprs": [["co", 2, []], ["co", 4, []]],
+    "decls": [{"key": 1, "name": 1, "kind": "thm", "lparams": [], "type": 0, "value": 1, "all": [1]}],
+}
+malformed_cyclic_export = {
+    "protocol": "lean_rl_delta/1",
+    "names": [["a"]],
+    "levels": [],
+    "exprs": [["ap", 0, 0]],
+    "decls": [{"key": 0, "name": 0, "kind": "thm", "lparams": [], "type": 0, "value": 0, "all": [0]}],
+}
+
 t2_res = rpc(stock_t2, [
     {"rid": "t0", "op": "register_target", "spec": spec, "replace": True},
     {"rid": "t1", "op": "check_delta", "problem_id": "gate", "spec_digest": digest, "export": t_res[0]["export"]},
+    {"rid": "t_neg_forged", "op": "check_delta", "problem_id": "gate", "spec_digest": digest, "export": forged_kernel_export},
+    {"rid": "t_neg_cyclic", "op": "check_delta", "problem_id": "gate", "spec_digest": digest, "export": malformed_cyclic_export},
     {"rid": "t2", "op": "check_delta", "problem_id": "gate", "spec_digest": digest, "export": t_res[1]["export"]},
 ])
 if not t2_res[0].get("ok"):
     fail(f"Tier-2 register_target failed: {t2_res[0]}")
-if t2_res[1].get("status") != "accepted" or t2_res[2].get("status") != "accepted":
-    fail(f"Tier-2 acceptance failed: {t2_res[1:]}")
-print("PARITY GATE PASSED: stock Tier-1 == turbo Tier-1 (cold & prefix-warm) && stock Tier-2 accepted")
+if t2_res[1].get("status") != "accepted" or t2_res[4].get("status") != "accepted":
+    fail(f"Tier-2 positive acceptance failed: {t2_res}")
+if t2_res[2].get("ok") is not False or t2_res[2].get("status") != "rejected":
+    fail(f"Tier-2 negative forged-proof gate failed (MUST reject!): {t2_res[2]}")
+if t2_res[3].get("ok") is not False or t2_res[3].get("status") != "invalid_export":
+    fail(f"Tier-2 negative malformed-export gate failed (MUST invalid_export!): {t2_res[3]}")
+print("PARITY GATE PASSED: stock githash verified, stock Tier-1 == turbo Tier-1, forged exports rejected, valid exports accepted")
 PY
 
 echo "=== [4/4] Atomically stage binaries + .src_b2b / .sha256 manifests into $STAGE_DIR ==="
@@ -265,34 +305,44 @@ if [ ! -d "$STAGE_DIR" ]; then
 elif [ ! -w "$STAGE_DIR" ]; then
   SUDO_STAGE="sudo"
 fi
-stage_one() {
-  local bin_src="$1" name="$2" orig_src="$3"
-  local tmp="$STAGE_DIR/${name}.tmp.$$"
+stage_into_dir() {
+  local target_dir="$1" bin_src="$2" name="$3" src_b2b="$4"
+  local tmp="$target_dir/${name}.tmp.$$"
   if [ -n "$SUDO_STAGE" ]; then
+    sudo mkdir -p "$target_dir"
     sudo install -o root -g root -m 0555 "$bin_src" "$tmp"
-    sudo mv -f "$tmp" "$STAGE_DIR/$name"
+    sudo mv -f "$tmp" "$target_dir/$name"
   else
+    mkdir -p "$target_dir"
     cp "$bin_src" "$tmp"
     chmod 0555 "$tmp"
-    mv -f "$tmp" "$STAGE_DIR/$name"
+    mv -f "$tmp" "$target_dir/$name"
   fi
-  local src_b2b bin_b2b sha_val
-  src_b2b="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.blake2b(pathlib.Path(sys.argv[1]).read_bytes(), digest_size=16).hexdigest())' "$orig_src")"
-  bin_b2b="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.blake2b(pathlib.Path(sys.argv[1]).read_bytes(), digest_size=16).hexdigest())' "$STAGE_DIR/$name")"
-  sha_val="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$STAGE_DIR/$name")"
+  local bin_b2b sha_val
+  bin_b2b="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.blake2b(pathlib.Path(sys.argv[1]).read_bytes(), digest_size=16).hexdigest())' "$target_dir/$name")"
+  sha_val="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$target_dir/$name")"
   if [ -n "$SUDO_STAGE" ]; then
-    printf '%s %s\n' "$src_b2b" "$bin_b2b" | sudo tee "$STAGE_DIR/${name}.src_b2b.tmp.$$" >/dev/null
-    printf '%s  %s\n' "$sha_val" "$STAGE_DIR/$name" | sudo tee "$STAGE_DIR/${name}.sha256.tmp.$$" >/dev/null
-    sudo chown root:root "$STAGE_DIR/${name}.src_b2b.tmp.$$" "$STAGE_DIR/${name}.sha256.tmp.$$"
-    sudo chmod 0644 "$STAGE_DIR/${name}.src_b2b.tmp.$$" "$STAGE_DIR/${name}.sha256.tmp.$$"
-    sudo mv -f "$STAGE_DIR/${name}.src_b2b.tmp.$$" "$STAGE_DIR/${name}.src_b2b"
-    sudo mv -f "$STAGE_DIR/${name}.sha256.tmp.$$" "$STAGE_DIR/${name}.sha256"
+    printf '%s %s\n' "$src_b2b" "$bin_b2b" | sudo tee "$target_dir/${name}.src_b2b.tmp.$$" >/dev/null
+    printf '%s  %s\n' "$sha_val" "$target_dir/$name" | sudo tee "$target_dir/${name}.sha256.tmp.$$" >/dev/null
+    sudo chown root:root "$target_dir/${name}.src_b2b.tmp.$$" "$target_dir/${name}.sha256.tmp.$$"
+    sudo chmod 0644 "$target_dir/${name}.src_b2b.tmp.$$" "$target_dir/${name}.sha256.tmp.$$"
+    sudo mv -f "$target_dir/${name}.src_b2b.tmp.$$" "$target_dir/${name}.src_b2b"
+    sudo mv -f "$target_dir/${name}.sha256.tmp.$$" "$target_dir/${name}.sha256"
   else
-    printf '%s %s\n' "$src_b2b" "$bin_b2b" > "$STAGE_DIR/${name}.src_b2b.tmp.$$"
-    printf '%s  %s\n' "$sha_val" "$STAGE_DIR/$name" > "$STAGE_DIR/${name}.sha256.tmp.$$"
-    mv -f "$STAGE_DIR/${name}.src_b2b.tmp.$$" "$STAGE_DIR/${name}.src_b2b"
-    mv -f "$STAGE_DIR/${name}.sha256.tmp.$$" "$STAGE_DIR/${name}.sha256"
+    printf '%s %s\n' "$src_b2b" "$bin_b2b" > "$target_dir/${name}.src_b2b.tmp.$$"
+    printf '%s  %s\n' "$sha_val" "$target_dir/$name" > "$target_dir/${name}.sha256.tmp.$$"
+    mv -f "$target_dir/${name}.src_b2b.tmp.$$" "$target_dir/${name}.src_b2b"
+    mv -f "$target_dir/${name}.sha256.tmp.$$" "$target_dir/${name}.sha256"
   fi
+}
+
+stage_one() {
+  local bin_src="$1" name="$2" orig_src="$3"
+  local src_b2b b2b16
+  src_b2b="$(python3 -c 'import hashlib,pathlib,sys; print(hashlib.blake2b(pathlib.Path(sys.argv[1]).read_bytes(), digest_size=16).hexdigest())' "$orig_src")"
+  b2b16="${src_b2b:0:16}"
+  stage_into_dir "$STAGE_DIR/$b2b16" "$bin_src" "$name" "$src_b2b"
+  stage_into_dir "$STAGE_DIR" "$bin_src" "$name" "$src_b2b"
 }
 
 stage_one "$TURBO_T1" "leancheck_tier1" "$TURBO_T1_SRC"

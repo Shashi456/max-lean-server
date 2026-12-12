@@ -71,13 +71,49 @@ async def _verify_linux_proc_quiescent(pid: int | None, window_s: float = 0.04) 
     return True
 
 
+def _repl_descendant_pids(root_pid: int) -> list[int]:
+    pids, seen, stack = [root_pid], {root_pid}, [root_pid]
+    while stack:
+        if not (task_dir := Path(f"/proc/{stack.pop()}/task")).is_dir():
+            continue
+        try:
+            for tid_entry in task_dir.iterdir():
+                try:
+                    raw = (tid_entry / "children").read_text(encoding="ascii")
+                except OSError:
+                    continue
+                for tok in raw.split():
+                    if tok.isdigit() and (cpid := int(tok)) not in seen:
+                        seen.add(cpid)
+                        pids.append(cpid)
+                        stack.append(cpid)
+        except OSError:
+            continue
+    return pids
+
+
 def sample_proc_anon_rss_kb(pid: int) -> int:
     if sys.platform == "linux":
-        try:
-            if len(parts := Path(f"/proc/{pid}/statm").read_bytes().split()) > 2:
-                return (max(0, int(parts[1]) - int(parts[2])) * _PAGE_SIZE) // 1024
-        except (OSError, ValueError):
-            pass
+        total_kb = 0
+        for p in _repl_descendant_pids(pid):
+            read_status = False
+            try:
+                for ln in Path(f"/proc/{p}/status").read_text(encoding="ascii", errors="ignore").splitlines():
+                    if ln.startswith("RssAnon:"):
+                        parts = ln[8:].strip().split()
+                        if parts and parts[0].isdigit():
+                            total_kb += int(parts[0])
+                            read_status = True
+                        break
+            except OSError:
+                pass
+            if not read_status:
+                try:
+                    if len(parts_b := Path(f"/proc/{p}/statm").read_bytes().split()) > 2:
+                        total_kb += (max(0, int(parts_b[1]) - int(parts_b[2])) * _PAGE_SIZE) // 1024
+                except (OSError, ValueError):
+                    pass
+        return total_kb
     return 0
 
 
@@ -165,6 +201,7 @@ class Repl:
         self.pid = self._cancel_w_fd = self._inflight_rid = None
         self._stdin = self._stdout = self._stderr = self._inflight_read_task = self._stderr_task = None
         self._closed = self.retire_requested = self.protocol_violation = self.base_initialized = False
+        self.retire_reason: str | None = None
         self._inflight_ephemeral_user = self._inflight_soft_safe = False
         self._stderr_chunks: deque[bytes] = deque(maxlen=32)
 
@@ -204,6 +241,8 @@ class Repl:
             self.last_anon_rss_kb = anon_kb
             if self.anon_rss_max_kb > 0 and anon_kb > self.anon_rss_max_kb:
                 self.retire_requested = True
+                if self.retire_reason is None:
+                    self.retire_reason = "rss"
 
     def can_attempt_soft_cancel(self) -> bool:
         t = self._inflight_read_task

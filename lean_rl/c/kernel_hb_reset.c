@@ -49,13 +49,17 @@ LEAN_EXPORT lean_obj_res lean_rl_read_stdin_line_bounded(size_t max_bytes) {
     int oversized = 0;
     int invalid = 0;
     int saw_any = 0;
+    int saw_newline = 0;
 
     flockfile(stdin);
     for (;;) {
         int ch = getc_unlocked(stdin);
         if (ch == EOF) break;
         saw_any = 1;
-        if (ch == '\n') break;
+        if (ch == '\n') {
+            saw_newline = 1;
+            break;
+        }
         if (ch == '\0') {
             invalid = 1;
             continue;
@@ -88,6 +92,10 @@ LEAN_EXPORT lean_obj_res lean_rl_read_stdin_line_bounded(size_t max_bytes) {
     if (oversized) {
         free(buf);
         return lean_io_result_mk_ok(lean_mk_string("L"));
+    }
+    if (!saw_newline) {
+        free(buf);
+        return lean_io_result_mk_ok(lean_mk_string("T"));
     }
     if (invalid || !is_valid_utf8((const unsigned char *)(buf + 1), len - 1)) {
         free(buf);
