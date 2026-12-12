@@ -482,10 +482,10 @@ class Manager:
         t.add_done_callback(self._cleanup_tasks.discard)
         return t
 
-    def _retry_after(self, delay_s: float, fn: Callable[[], None]) -> None:
+    def _retry_after(self, delay_s: float, fn: Callable[[], None], *, allow_during_drain: bool = False) -> None:
         async def _delayed() -> None:
             await asyncio.sleep(delay_s)
-            if self._can_spawn():
+            if (not self._shutting_down) if allow_during_drain else self._can_spawn():
                 fn()
 
         self._spawn_bg(_delayed())
@@ -500,8 +500,8 @@ class Manager:
         self._enqueue_bg_warm_tier1_rank(rank, startup_phase=False, is_elastic_scale_up=elastic)
         return False
 
-    def _maybe_spawn_bg_2a(self, *, startup: bool = False) -> None:
-        if self._can_spawn() and self._tier2a_total() < self.tier2a_max:
+    def _maybe_spawn_bg_2a(self, *, startup: bool = False, allow_during_drain: bool = False) -> None:
+        if ((not self._shutting_down) if allow_during_drain else self._can_spawn()) and self._tier2a_total() < self.tier2a_max:
             self._tier2a_warming += 1
             self._spawn_bg(self._bg_warm_tier2a(startup_phase=startup))
 
@@ -643,7 +643,10 @@ class Manager:
 
                 async def _warm_2b(hdr: str = h) -> None:
                     if (repl := await self._warm_aux(hdr, hdr, WorkerRole.FALLBACK, 120.0, "_tier2b_warming")) is not None and not self._wake_next_tier2b_waiter(repl):
-                        self._park_tier2b_idle(repl)
+                        if self._draining:
+                            await repl.close()
+                        else:
+                            self._park_tier2b_idle(repl)
 
                 self._spawn_bg(_warm_2b())
 
@@ -664,7 +667,7 @@ class Manager:
             repl, fail = None, None
         finally:
             setattr(self, counter_attr, max(0, getattr(self, counter_attr) - 1))
-        if not self._can_spawn() or repl is None or fail is not None:
+        if self._shutting_down or repl is None or fail is not None:
             if repl is not None:
                 await repl.close()
             return None
@@ -672,7 +675,7 @@ class Manager:
 
     async def _run_warmup_probe(self, repl: Repl, tag: str, code: str, timeout: float) -> Any:
         try:
-            resp = (await repl.send_raw_dict(f"{tag}-{repl.uuid.hex[:8]}", code, timeout))[0]
+            resp = (await repl.send_raw_dict(f"{tag}-{repl.uuid.hex[:8]}", code, timeout, _internal_probe=True))[0]
         except BaseException as exc:
             await repl.close()
             if isinstance(exc, asyncio.CancelledError):
@@ -753,11 +756,12 @@ class Manager:
         async def _warm_sb() -> None:
             if (repl := await self._warm_aux(CANONICAL_MATHLIB_HEADER, CANONICAL_MATHLIB_HEADER, WorkerRole.STANDBY, 120.0, "_standby_warming")) is None:
                 return
-            if not self._can_spawn():
+            self._prune_done_tier1_waiters()
+            if self._shutting_down:
                 self._spawn_cleanup(repl.close())
             elif self._tier1_waiter_heap and self._tier1_free_ranks and self._planned_tier1_count() < self.tier1_min:
                 self._promote_standby(repl, heapq.heappop(self._tier1_free_ranks), as_busy=False)
-            elif len(self._standby_free) < self.standby_target:
+            elif self._can_spawn() and len(self._standby_free) < self.standby_target:
                 self._standby_free.append(repl)
             else:
                 self._spawn_cleanup(repl.close())
@@ -780,7 +784,7 @@ class Manager:
         return self._spawn_bg(self._bg_warm_tier1_rank(rank, trigger_wave2=trigger_wave2, startup_phase=startup_phase, is_elastic_scale_up=is_elastic_scale_up))
 
     def _dispatch_tier1_waiters_after_spawn_release(self, *, failed: bool = False) -> None:
-        if not self._can_spawn():
+        if self._shutting_down:
             return
         self._prune_done_tier1_waiters()
         if not self._tier1_waiter_heap:
@@ -793,7 +797,7 @@ class Manager:
         if not (self._tier1_free_ranks and (planned_t1 == 0 or (not failed and planned_t1 < self.tier1_min and len(self._tier1_waiter_heap) > self._tier1_bg_inflight + self._tier1_fg_inflight))):
             return
         if failed:
-            self._retry_after(min(1.0, 0.15 * max(1, self._consecutive_tier1_spawn_failures)), lambda: (self._prune_done_tier1_waiters(), self._fill_tier1_rank(heapq.heappop(self._tier1_free_ranks)) if (self._tier1_waiter_heap and self._planned_tier1_count() == 0 and self._tier1_free_ranks) else None))
+            self._retry_after(min(1.0, 0.15 * max(1, self._consecutive_tier1_spawn_failures)), lambda: (self._prune_done_tier1_waiters(), self._fill_tier1_rank(heapq.heappop(self._tier1_free_ranks)) if (self._tier1_waiter_heap and self._planned_tier1_count() == 0 and self._tier1_free_ranks) else None), allow_during_drain=True)
         else:
             self._fill_tier1_rank(heapq.heappop(self._tier1_free_ranks))
 
@@ -811,8 +815,8 @@ class Manager:
             self._tier1_bg_inflight = max(0, self._tier1_bg_inflight - 1)
             if cancelled_exc:
                 self._dispatch_tier1_waiters_after_spawn_release(failed=False)
-        if not self._can_spawn():
-            self._set_slot_state(rank, WorkerSlotState.VACANT)
+        if self._shutting_down:
+            self._vacate_rank(rank)
             if repl is not None:
                 await repl.close()
             return
@@ -823,13 +827,19 @@ class Manager:
                 self.metrics.scale_up_failures_total += 1
                 self._scale_up_backoff_s = min(30.0, self._scale_up_backoff_s * 2.0) if self._scale_up_backoff_s > 0 else 5.0
                 self._scale_up_backoff_until = monotonic() + self._scale_up_backoff_s
-            if trigger_wave2 and self._wave2_pending and not self._wave2_started:
+            if trigger_wave2 and self._wave2_pending and not self._wave2_started and self._can_spawn():
                 if self._consecutive_tier1_spawn_failures < 3 and self._tier1_free_ranks:
                     self._retry_after(min(1.0, 0.2 * max(1, self._consecutive_tier1_spawn_failures)), lambda: self._enqueue_bg_warm_tier1_rank(heapq.heappop(self._tier1_free_ranks), trigger_wave2=True, startup_phase=True) if (self._wave2_pending and not self._wave2_started and self._tier1_free_ranks) else None)
                 else:
                     self._wave2_pending = False
             self._dispatch_tier1_waiters_after_spawn_release(failed=True)
             return
+        if self._draining:
+            self._prune_done_tier1_waiters()
+            if not self._tier1_waiter_heap:
+                self._vacate_rank(rank)
+                await repl.close()
+                return
         self._consecutive_tier1_spawn_failures = 0
         if is_elastic_scale_up:
             self._scale_up_backoff_s = self._scale_up_backoff_until = 0.0
@@ -921,7 +931,7 @@ class Manager:
         if can_use_free and (hit := pop_free()) is not None:
             return hit, None
 
-        if self._tier1_free_ranks and not self._draining:
+        if self._tier1_free_ranks and not self._shutting_down:
             planned_t1 = self._planned_tier1_count()
             if planned_t1 == 0 or (not self.prewarm_configured and planned_t1 < self.tier1_min):
                 rank = heapq.heappop(self._tier1_free_ranks)
@@ -952,6 +962,10 @@ class Manager:
                         self._dispatch_tier1_waiters_after_spawn_release(failed=spawn_failed)
                 if repl is None or fail is not None:
                     return None, fail
+                if self._shutting_down:
+                    self._vacate_rank(rank)
+                    await repl.close()
+                    raise ServerDrainingError("Server shutting down")
                 self._consecutive_tier1_spawn_failures = 0
                 self._ensure_standby_replenished()
                 return self._mark_t1_busy(repl, is_heavy=is_heavy), None
@@ -979,9 +993,13 @@ class Manager:
     async def _bg_warm_tier2a(self, *, startup_phase: bool = False) -> None:
         if (repl := await self._warm_aux("", self._tier2a_init_command(), WorkerRole.INIT, 30.0, "_tier2a_warming", startup_phase=startup_phase)) is not None:
             self._tier2a_consecutive_failures = 0
+            self._prune_waiter_deques()
+            if self._draining and not self._tier2a_waiters:
+                await repl.close()
+                return
             self._hand_off_or_park_tier2a(repl)
             return
-        if not self._can_spawn():
+        if self._shutting_down:
             return
         self._prune_waiter_deques()
         if self._tier2a_waiters and self._tier2a_total() == 0:
@@ -989,7 +1007,7 @@ class Manager:
             if self._tier2a_consecutive_failures >= 3:
                 _fail_futures([self._tier2a_waiters.popleft() for _ in range(len(self._tier2a_waiters))], NoAvailableReplError("Tier-2a Init REPL failed to start after 3 consecutive attempts"))
             else:
-                self._maybe_spawn_bg_2a()
+                self._maybe_spawn_bg_2a(allow_during_drain=True)
 
     def _hand_off_or_park_tier2a(self, repl: Repl) -> None:
         if self._shutting_down:
@@ -1010,7 +1028,7 @@ class Manager:
                 return repl, None
             self._spawn_cleanup(repl.close())
         self._prune_waiter_deques()
-        if not self._draining and len(self._tier2a_waiters) >= self._tier2a_warming and self._tier2a_total() < self.tier2a_max:
+        if not self._shutting_down and len(self._tier2a_waiters) >= self._tier2a_warming and self._tier2a_total() < self.tier2a_max:
             self._tier2a_warming, ok_2a = self._tier2a_warming + 1, False
             try:
                 repl, fail = await self._create_and_prep_worker(header="", init_code=self._tier2a_init_command(), tier=WorkerRole.INIT, timeout=max(0.05, deadline - monotonic()), debug=debug)
@@ -1018,10 +1036,13 @@ class Manager:
             finally:
                 self._tier2a_warming = max(0, self._tier2a_warming - 1)
                 self._prune_waiter_deques()
-                if not ok_2a and self._can_spawn() and self._tier2a_waiters:
-                    self._maybe_spawn_bg_2a()
+                if not ok_2a and not self._shutting_down and self._tier2a_waiters:
+                    self._maybe_spawn_bg_2a(allow_during_drain=True)
             if repl is None or fail is not None:
                 return None, fail
+            if self._shutting_down:
+                await repl.close()
+                raise ServerDrainingError("Server shutting down")
             self._tier2a_consecutive_failures = 0
             self._tier2a_busy.add(repl)
             return repl, None
@@ -1113,18 +1134,29 @@ class Manager:
         self._tier2b_busy.add(repl)
         return repl, None
 
-    async def run_whole_file_fresh(self, *, snippet_id: str, code: str, timeout: float, infotree: Any | None = None, debug: bool = False, include_decls: bool = False, max_heartbeats: int | None = None, queue_timeout: float | None = None, on_exec_start: Callable[[], None] | None = None) -> tuple[Any, float, Any]:
+    async def run_whole_file_fresh(self, *, snippet_id: str, code: str, timeout: float, infotree: Any | None = None, debug: bool = False, include_decls: bool = False, max_heartbeats: int | None = None, queue_timeout: float | None = None, wall_deadline: float | None = None, on_exec_start: Callable[[], None] | None = None) -> tuple[Any, float, Any]:
         q_wait, _ = self._begin_acquire(timeout, queue_timeout)
         assert self._oneshot_sem is not None
+        if wall_deadline is not None:
+            if (rem_q := wall_deadline - monotonic()) <= 0.0:
+                raise QueueTimeoutError("Request deadline expired while waiting for oneshot slot")
+            q_wait = min(q_wait, rem_q)
         await _acquire_sem(self._oneshot_sem, q_wait, "oneshot slot")
         try:
+            if wall_deadline is not None and (wall_deadline - monotonic()) <= 0.0:
+                raise QueueTimeoutError("Request deadline expired before Lean execution")
             if on_exec_start is not None:
                 on_exec_start()
             repl = Repl(header="", max_repl_uses=1, launch_spec=self.launch_spec, tier=WorkerRole.ONESHOT, anon_rss_max_kb=self.anon_rss_max_kb, hard_rss_max_kb=self.hard_rss_max_kb)
             try:
                 await repl.start()
                 self.metrics.direct_spawns_total += 1
-                return await repl.send_raw_dict(snippet_id, code, float(timeout), infotree=infotree, debug=debug, force_no_env=True, include_decls=include_decls, max_heartbeats=max_heartbeats)
+                eff_to = float(timeout)
+                if wall_deadline is not None:
+                    if (rem_exec := wall_deadline - monotonic()) <= 0.0:
+                        raise QueueTimeoutError("Request deadline expired before Lean execution")
+                    eff_to = min(eff_to, rem_exec)
+                return await repl.send_raw_dict(snippet_id, code, eff_to, infotree=infotree, debug=debug, force_no_env=True, include_decls=include_decls, max_heartbeats=max_heartbeats)
             finally:
                 await repl.close()
         finally:
@@ -1171,13 +1203,17 @@ class Manager:
         if repl.tier == WorkerRole.TIER1 and was_active and repl.core_rank is not None:
             rank, repl.core_rank = repl.core_rank, None
             self._vacate_rank(rank, push_free=False)
-            self._fill_tier1_rank(rank) if (self._can_spawn() and (bool(self._tier1_waiter_heap) or (self.prewarm_configured and self._planned_tier1_count() < self.tier1_min))) else heapq.heappush(self._tier1_free_ranks, rank)
+            self._prune_done_tier1_waiters()
+            if ((not self._shutting_down) and bool(self._tier1_waiter_heap)) or (self._can_spawn() and self.prewarm_configured and self._planned_tier1_count() < self.tier1_min):
+                self._fill_tier1_rank(rank)
+            else:
+                heapq.heappush(self._tier1_free_ranks, rank)
         elif repl.tier == WorkerRole.BURST:
             self._ensure_standby_replenished()
         elif repl.tier == WorkerRole.INIT:
             self._prune_waiter_deques()
-            if self._can_spawn() and (self._tier2a_waiters or (self.prewarm_configured and self._tier2a_total() == 0)):
-                self._maybe_spawn_bg_2a()
+            if ((not self._shutting_down) and bool(self._tier2a_waiters)) or (self._can_spawn() and self.prewarm_configured and self._tier2a_total() == 0):
+                self._maybe_spawn_bg_2a(allow_during_drain=bool(self._tier2a_waiters))
         elif repl.tier == WorkerRole.FALLBACK:
             self._unlink_tier2b_idle(repl)
             if not self._shutting_down:

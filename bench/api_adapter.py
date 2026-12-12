@@ -133,7 +133,7 @@ class _ThreadLocalConnPool:
 
 
 _NON_ERROR_SEVERITIES = frozenset({"info", "information", "warning", "trace"})
-_SORRY_WARN_SNIPPETS = ("declaration uses 'sorry'", "declaration uses `sorry`", "using '#exit' to interrupt Lean", "using 'exit' to interrupt Lean")
+_SORRY_WARN_SNIPPETS = ("uses 'sorry'", "uses `sorry`", "uses \u2018sorry\u2019", "using '#exit' to interrupt Lean", "using 'exit' to interrupt Lean")
 _SERVER_OUTCOME_KINDS = frozenset({"queue_timeout", "overloaded", "worker_crash", "protocol_error", "shutting_down", "cancelled"})
 _is_num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
 
@@ -159,6 +159,9 @@ def classify_response_item(item: dict[str, Any] | None, http_status: int, http_e
     if outcome_kind == "lean_timeout":
         detail = str(item.get("error") or "Lean execution timed out")
         return OUTCOME_TIMEOUT, False, [detail], srv_ms, detail
+    if outcome_kind == "lean_error" and item.get("response") is None and (top_err := item.get("error")) is not None and str(top_err).strip():
+        detail = str(top_err)
+        return OUTCOME_INVALID, False, [detail], srv_ms, detail
     if (top_err := item.get("error")) is not None and str(top_err).strip():
         err_s, low = str(top_err), str(top_err).lower()
         is_to = (not any(t in low for t in ("waiting for", "queue", "draining", "saturated", "overloaded", "shutting down"))) and any(t in low for t in ("timeout", "timed out", "time out", "deadline"))
@@ -193,7 +196,7 @@ def classify_response_item(item: dict[str, Any] | None, http_status: int, http_e
             error_msgs.append(data)
         elif sev not in _NON_ERROR_SEVERITIES:
             return OUTCOME_SERVER_ERROR, False, [data], srv_ms, f"Unknown message severity: {sev!r}"
-        elif sev == "warning" and ("sorry" in data.lower() or any(w in data for w in _SORRY_WARN_SNIPPETS)):
+        elif sev == "warning" and any(w in data for w in _SORRY_WARN_SNIPPETS):
             has_sorry = True
     if error_msgs or outcome_kind in ("lean_error", "heartbeat_limit"):
         detail = error_msgs[0] if error_msgs else str(outcome_kind)
@@ -266,6 +269,15 @@ class KiminaClient:
     def verify_batch(self, snippets: Sequence[ProofSnippet], timeout_s: float | None = None, bypass_cache: bool = True) -> BatchCallResult:
         if not snippets:
             return BatchCallResult([], 200, 0.0)
+        seen_ids: set[str] = set()
+        dup_ids: set[str] = set()
+        for s in snippets:
+            sid = str(s.snippet_id)
+            if sid in seen_ids:
+                dup_ids.add(sid)
+            seen_ids.add(sid)
+        if dup_ids:
+            raise ValueError(f"Duplicate outgoing snippet/custom_id(s) in batch: {sorted(dup_ids)}")
         eff_to = timeout_s if timeout_s is not None else max(s.timeout_s for s in snippets)
         mode, ep = ("kimina_v2" if self.api_mode == "auto" else self.api_mode), ("/api/check" if self.endpoint == "auto" else self.endpoint)
         st, hdrs, data, ms, err = self.pool.request_json("POST", ep, self._build_payload(snippets, mode, eff_to, bypass_cache), self._headers(bypass_cache), eff_to + self.config.http_timeout_buffer_s)
@@ -280,10 +292,26 @@ class KiminaClient:
                 raw_results = [data]
             else:
                 return err_batch(OUTCOME_SERVER_ERROR, f"Unexpected response shape (missing 'results'): keys={list(data)}", [])
-        by_id = {str(it.get("id") or it.get("custom_id")): it for it in raw_results if isinstance(it, dict) and (it.get("id") or it.get("custom_id")) is not None}
+        if len(raw_results) != len(snippets):
+            return err_batch(OUTCOME_SERVER_ERROR, f"Response count mismatch: sent {len(snippets)}, got {len(raw_results)}", [])
+        by_id: dict[str, dict[str, Any]] = {}
+        missing_id = 0
+        for it in raw_results:
+            if not isinstance(it, dict):
+                return err_batch(OUTCOME_SERVER_ERROR, f"Non-dict result item: {it!r}", [])
+            raw_id = it["id"] if ("id" in it and it["id"] is not None) else it.get("custom_id")
+            if raw_id is None:
+                missing_id += 1
+                continue
+            rid = str(raw_id)
+            if rid in by_id:
+                return err_batch(OUTCOME_SERVER_ERROR, f"Duplicate id/custom_id in server response: {rid!r}", [])
+            by_id[rid] = it
+        if by_id and (missing_id or set(by_id) != seen_ids):
+            return err_batch(OUTCOME_SERVER_ERROR, f"Response ID bijection mismatch: missing={sorted(seen_ids - set(by_id))}, extra={sorted(set(by_id) - seen_ids)}", [])
         parsed = []
         for idx, s in enumerate(snippets):
-            item = by_id.get(s.snippet_id) or (raw_results[idx] if idx < len(raw_results) and isinstance(raw_results[idx], dict) else None)
+            item = by_id[str(s.snippet_id)] if by_id else raw_results[idx]
             oc, has_sorry, msgs, srv_ms, det = classify_response_item(item, st, None)
             parsed.append(VerificationResult(s.snippet_id, s.expected_outcome, oc, oc == s.expected_outcome, st, ms, srv_ms, det, has_sorry, msgs, item))
         return BatchCallResult(parsed, st, ms, None, cache_hdr)

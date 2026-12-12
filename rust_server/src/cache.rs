@@ -87,7 +87,7 @@ impl OutcomeKind {
     }
 
     pub fn is_retryable(self) -> bool {
-        matches!(self, Self::QueueTimeout | Self::Overloaded | Self::WorkerCrash | Self::ProtocolError | Self::Cancelled | Self::ShuttingDown)
+        matches!(self, Self::QueueTimeout | Self::Overloaded | Self::WorkerCrash | Self::ProtocolError | Self::ShuttingDown)
     }
 }
 
@@ -275,6 +275,7 @@ pub struct FlightOutcome {
     pub cancelled: bool,
     pub cancelled_by: Option<String>,
     pub failure_goals_truncated: bool,
+    pub tainted: bool,
 }
 
 impl FlightOutcome {
@@ -610,7 +611,7 @@ impl VerificationCacheSingleflight {
     }
 
     pub fn store_l1(&self, key: CacheKey, outcome: &FlightOutcome) {
-        if !self.cache_enabled || !outcome.cacheable || outcome.cancelled
+        if !self.cache_enabled || !outcome.cacheable || outcome.cancelled || outcome.tainted
             || outcome.error.is_some() || outcome.failure_goals_truncated
         {
             return;
@@ -674,7 +675,7 @@ impl VerificationCacheSingleflight {
         }
         let mut st = leader_guard.flight.state.lock();
         if !matches!(st.phase, FlightPhase::Abandoned) {
-            let ok = outcome.error.is_none() && !outcome.cancelled && outcome.cacheable;
+            let ok = outcome.error.is_none() && !outcome.cancelled && !outcome.tainted && outcome.cacheable;
             st.phase = if ok { FlightPhase::Done(outcome) } else { FlightPhase::Failed(outcome) };
             leader_guard.flight.bump_gen();
         }
@@ -924,5 +925,24 @@ mod tests {
         bad_ring.flush_and_shutdown();
         assert!(bad_ring.stats().write_errors_total >= 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cancelled_not_retryable_and_tainted_vetoes_l1() {
+        assert!(!OutcomeKind::Cancelled.is_retryable());
+        assert!(OutcomeKind::QueueTimeout.is_retryable());
+        assert!(OutcomeKind::WorkerCrash.is_retryable());
+        assert!(!OutcomeKind::LeanTimeout.is_retryable());
+        assert!(!OutcomeKind::LeanError.is_retryable());
+
+        let cache = VerificationCacheSingleflight::new(16, 65_536, true, true);
+        let key = [11u8; 16];
+        let tainted_out = FlightOutcome {
+            raw_response: Some(Arc::new(br#"{"env":0,"messages":[]}"#.to_vec())),
+            summary: PayloadSummary { has_env: true, ..Default::default() },
+            exec_s: 0.1, cacheable: true, tainted: true, ..Default::default()
+        };
+        cache.store_l1(key, &tainted_out);
+        assert!(cache.get_l1(&key).is_none());
     }
 }

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import shutil
 import sys
 import time
 from typing import Any, AsyncGenerator
@@ -20,7 +21,7 @@ from pydantic.json_schema import GenerateJsonSchema
 
 from .cache_singleflight import SEMANTICS_VERSION, VerificationCacheSingleflight
 from .header_parser import parse_lakefile_lean_options
-from .lean_env import DEFAULT_MIMALLOC_ENV, ENV_OFF_TOKENS, get_repl_launch_spec, is_repro_profile, parse_cpu_list, read_git_head_sha, read_manifest_mathlib_rev
+from .lean_env import DEFAULT_MIMALLOC_ENV, ENV_OFF_TOKENS, get_repl_launch_spec, is_bwrap_requested, is_repro_profile, parse_cpu_list, read_git_head_sha, read_manifest_mathlib_rev
 from .manager import Manager, PoolLifecycle
 from .routers.check import backward_router, router as check_router
 from .settings import HAS_ORJSON, Settings, __version__, dumps_bytes, fast_json_response, get_env, load_dotenv_cached, require_key, settings
@@ -339,8 +340,15 @@ def create_app(cfg: Settings, launch_spec_override: Any | None = None) -> FastAP
             try:
                 launch_spec = get_repl_launch_spec(project_dir=str(cfg.project_dir), repl_bin=str(cfg.repl_path), lean_num_threads=int(raw_nt) if raw_nt.lstrip("-").isdigit() else 1, lean_import_workers=int(raw_iw) if raw_iw.isdigit() else None, mimalloc_env=mimalloc_env)
             except Exception as exc:
+                if is_bwrap_requested():
+                    raise RuntimeError(f"bwrap sandbox requested, but launch_spec resolution failed: {exc}") from exc
                 logger.warning("Launch spec resolution skipped: {}", exc)
                 launch_spec = None
+        if is_bwrap_requested():
+            if launch_spec is None:
+                raise RuntimeError("bwrap sandbox requested, but launch_spec is missing")
+            if not shutil.which("bwrap"):
+                raise RuntimeError("bwrap sandbox requested, but 'bwrap' binary is unavailable")
         _apply_cpu_affinity(launch_spec)
 
         base_ws_fp = str(getattr(launch_spec, "workspace_fingerprint", None) or cfg.lean_version)

@@ -946,9 +946,14 @@ impl PoolManager {
     fn prewarm_on(&self) -> bool { !self.settings.disable_prewarm }
     fn anon_rss_max_kb(&self) -> usize { self.settings.anon_rss_max_mb * 1024 }
     fn cancel_grace(&self) -> Duration { Duration::from_millis(self.settings.cancel_grace_ms.max(50)) }
-    fn wait_deadline(&self, timeout_s: f64) -> (f64, Instant) {
+    fn wait_deadline(&self, timeout_s: f64, wall_deadline: Option<Instant>) -> (f64, Instant) {
+        let now = Instant::now();
         let q = self.settings.max_wait_s.max(timeout_s);
-        (q, Instant::now() + Duration::from_secs_f64(q))
+        let base = now + Duration::from_secs_f64(q);
+        match wall_deadline {
+            Some(wd) if wd < base => (wd.saturating_duration_since(now).as_secs_f64(), wd),
+            _ => (q, base),
+        }
     }
     fn scope_guard<F: FnOnce(Arc<Self>)>(self: &Arc<Self>, f: F) -> ScopeGuard<impl FnOnce()> {
         let m = Arc::clone(self);
@@ -1211,11 +1216,11 @@ impl PoolManager {
 
         let existing = g.phases.remove(&key);
         let (phase, wave, rx, prior_winner, prior_is_active) = match existing {
-            Some(GroupPhase::Open { wave, active_snippets, cancel_tx }) if !bypass_cache => {
+            Some(GroupPhase::Open { wave, active_snippets, cancel_tx }) => {
                 let rx = cancel_tx.subscribe();
                 (GroupPhase::Open { wave, active_snippets: active_snippets.saturating_add(n_snips), cancel_tx }, wave, rx, None, false)
             }
-            Some(GroupPhase::Won { wave, active_snippets, win, cancel_tx, won_at }) if !bypass_cache => {
+            Some(GroupPhase::Won { wave, active_snippets, win, cancel_tx, won_at }) => {
                 let rx = cancel_tx.subscribe();
                 let next = GroupPhase::Won {
                     wave, active_snippets: active_snippets.saturating_add(n_snips), win: win.clone(), cancel_tx, won_at,
@@ -1227,15 +1232,9 @@ impl PoolManager {
                 g.phases.insert(key.clone(), GroupPhase::Closed { wave, win: win.clone(), expires });
                 return GroupTicket::new(self, key, wave, 0, rx, Some(win), false);
             }
-            other => {
+            _ => {
                 let wave = g.alloc_wave();
                 let (cancel_tx, rx) = watch::channel(None);
-                if bypass_cache {
-                    if let Some(prev @ (GroupPhase::Open { .. } | GroupPhase::Won { .. })) = other {
-                        g.phases.insert(key.clone(), prev);
-                        return GroupTicket::new(self, key, wave, 0, rx, None, false);
-                    }
-                }
                 (GroupPhase::Open { wave, active_snippets: n_snips, cancel_tx }, wave, rx, None, false)
             }
         };
@@ -1624,8 +1623,12 @@ impl PoolManager {
 
     pub async fn acquire_mathlib_repl(
         self: &Arc<Self>, timeout_s: f64, is_fast_lane: bool, cost_offset_s: f64, preamble: PreambleHashes,
+        wall_deadline: Option<Instant>,
     ) -> Result<Box<ReplWorker>, PrepFailure> {
-        let (q_wait, deadline) = self.wait_deadline(timeout_s);
+        if wall_deadline.map_or(false, |wd| Instant::now() >= wd) {
+            return Err(PrepFailure::queue_timeout("Request wall_timeout exceeded while waiting for a Mathlib REPL", 0.0));
+        }
+        let (q_wait, deadline) = self.wait_deadline(timeout_s, wall_deadline);
         let (mut dead, mut fg_rank, mut bg_rank, mut waiter_guard) = (Vec::new(), None, None, None);
 
         {
@@ -1710,8 +1713,18 @@ impl PoolManager {
 
         if let Some(rank) = fg_rank {
             let mut guard = self.scope_guard(move |m| m.release_tier1_rank_and_reconcile(rank, false));
-            let rem_s = deadline.saturating_duration_since(Instant::now()).as_secs_f64().max(1.0);
-            let res = self.create_mathlib_worker(WorkerRole::Mathlib, rem_s, Some(rank), false).await;
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if wall_deadline.is_some() && rem.is_zero() {
+                return Err(PrepFailure::queue_timeout("Request wall_timeout exceeded while waiting for a Mathlib REPL", q_wait));
+            }
+            let rem_s = rem.as_secs_f64().max(if wall_deadline.is_some() { 0.05 } else { 1.0 });
+            let res = match wall_deadline {
+                Some(_) => match tokio::time::timeout(rem, self.create_mathlib_worker(WorkerRole::Mathlib, rem_s, Some(rank), false)).await {
+                    Ok(r) => r,
+                    Err(_) => return Err(PrepFailure::queue_timeout("Request wall_timeout exceeded while waiting for a Mathlib REPL", q_wait)),
+                },
+                None => self.create_mathlib_worker(WorkerRole::Mathlib, rem_s, Some(rank), false).await,
+            };
             guard.disarm();
             return match res {
                 Ok(mut w) => {
@@ -1732,8 +1745,11 @@ impl PoolManager {
         self.await_waiter(guard, deadline, q_wait, "a Mathlib REPL").await
     }
 
-    pub async fn acquire_init_repl(self: &Arc<Self>, timeout_s: f64) -> Result<Box<ReplWorker>, PrepFailure> {
-        let (q_wait, deadline) = self.wait_deadline(timeout_s);
+    pub async fn acquire_init_repl(self: &Arc<Self>, timeout_s: f64, wall_deadline: Option<Instant>) -> Result<Box<ReplWorker>, PrepFailure> {
+        if wall_deadline.map_or(false, |wd| Instant::now() >= wd) {
+            return Err(PrepFailure::queue_timeout("Request wall_timeout exceeded while waiting for Init REPL", 0.0));
+        }
+        let (q_wait, deadline) = self.wait_deadline(timeout_s, wall_deadline);
         let (mut dead, mut spawn_fg, mut waiter_guard) = (Vec::new(), false, None);
 
         {
@@ -1757,8 +1773,18 @@ impl PoolManager {
 
         if spawn_fg {
             let mut guard = self.scope_guard(|m| m.release_tier2a_warming_and_reconcile(false));
-            let rem_s = deadline.saturating_duration_since(Instant::now()).as_secs_f64().max(1.0);
-            let res = self.create_and_prep_worker("", &self.tier2a_init_command(), WorkerRole::Init, rem_s, None, None, false).await;
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if wall_deadline.is_some() && rem.is_zero() {
+                return Err(PrepFailure::queue_timeout("Request wall_timeout exceeded while waiting for Init REPL", q_wait));
+            }
+            let rem_s = rem.as_secs_f64().max(if wall_deadline.is_some() { 0.05 } else { 1.0 });
+            let res = match wall_deadline {
+                Some(_) => match tokio::time::timeout(rem, self.create_and_prep_worker("", &self.tier2a_init_command(), WorkerRole::Init, rem_s, None, None, false)).await {
+                    Ok(r) => r,
+                    Err(_) => return Err(PrepFailure::queue_timeout("Request wall_timeout exceeded while waiting for Init REPL", q_wait)),
+                },
+                None => self.create_and_prep_worker("", &self.tier2a_init_command(), WorkerRole::Init, rem_s, None, None, false).await,
+            };
             guard.disarm();
             return match res {
                 Ok(mut w) => {
@@ -1814,8 +1840,11 @@ impl PoolManager {
         self.track_close_batch(dead);
     }
 
-    pub async fn acquire_fallback_repl(self: &Arc<Self>, canonical_header: &str, timeout_s: f64) -> Result<Box<ReplWorker>, PrepFailure> {
-        let (q_wait, deadline) = self.wait_deadline(timeout_s);
+    pub async fn acquire_fallback_repl(self: &Arc<Self>, canonical_header: &str, timeout_s: f64, wall_deadline: Option<Instant>) -> Result<Box<ReplWorker>, PrepFailure> {
+        if wall_deadline.map_or(false, |wd| Instant::now() >= wd) {
+            return Err(PrepFailure::queue_timeout("Request wall_timeout exceeded while waiting for fallback REPL", 0.0));
+        }
+        let (q_wait, deadline) = self.wait_deadline(timeout_s, wall_deadline);
         let orphan_t2b = |m: Arc<PoolManager>| move |opt: Option<Box<ReplWorker>>| {
             let mut dead_o = Vec::new();
             {
@@ -1910,11 +1939,15 @@ impl PoolManager {
 
     pub async fn run_whole_file_fresh(
         self: &Arc<Self>, code: &str, timeout_s: f64, cmd_opts: ReplCmdOpts<'_>, flight: Option<&InflightFlight>,
+        wall_deadline: Option<Instant>,
     ) -> Result<ReplCommandOutput, (ReplError, OutcomeKind)> {
         if self.state.lock().lifecycle.is_stopped() {
             return Err((ReplError::Io("Server is shutting down".to_string()), OutcomeKind::ShuttingDown));
         }
-        let (q_wait, deadline) = self.wait_deadline(timeout_s);
+        if wall_deadline.map_or(false, |wd| Instant::now() >= wd) {
+            return Err((ReplError::Timeout("Request wall_timeout exceeded before execution".to_string()), OutcomeKind::QueueTimeout));
+        }
+        let (q_wait, deadline) = self.wait_deadline(timeout_s, wall_deadline);
         let _oneshot = acq_sem(&self.oneshot_sem, deadline, q_wait, "oneshot").await?;
         let _exec = acq_sem(&self.exec_sem, deadline, q_wait, "exec").await?;
 
@@ -1924,8 +1957,19 @@ impl PoolManager {
         let mut guard = WholeFileWorkerGuard::new(worker, Arc::clone(self));
         guard.worker_mut().start().await.map_err(|e| (e, OutcomeKind::WorkerCrash))?;
         self.state.lock().counters.direct_spawns_total += 1;
+        let send_timeout_s = match wall_deadline {
+            Some(wd) => {
+                let rem = wd.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    guard.finish().await;
+                    return Err((ReplError::Timeout("Request wall_timeout exceeded before execution".to_string()), OutcomeKind::QueueTimeout));
+                }
+                rem.as_secs_f64().min(timeout_s)
+            }
+            None => timeout_s,
+        };
         if let Some(f) = flight { f.mark_exec_started(); }
-        let res = guard.worker_mut().send_command(code, timeout_s, ReplCmdOpts { force_no_env: true, is_user_query: true, ..cmd_opts }).await;
+        let res = guard.worker_mut().send_command(code, send_timeout_s, ReplCmdOpts { force_no_env: true, is_user_query: true, ..cmd_opts }).await;
         let has_unread = guard.worker_mut().has_unread_stdout_bytes();
         guard.finish().await;
         match res {
@@ -2551,5 +2595,53 @@ mod tests {
         *p.closure_state.write() = ClosureProbeState::Probing;
         { let _guard = p.closure_probe_guard(); }
         assert!(matches!(*p.closure_state.read(), ClosureProbeState::Unprobed));
+    }
+
+    #[tokio::test]
+    async fn test_group_phase_concurrent_bypass_cache_shares_open_wave() {
+        let p = test_pool(Some(0), Some(1), true);
+        let t1 = p.register_group_member("local", "GB", false, true, 2);
+        let t2 = p.register_group_member("local", "GB", false, true, 3);
+        assert_eq!(t1.wave, t2.wave);
+        assert!(t1.prior_winner.is_none() && t2.prior_winner.is_none());
+
+        let cancelled = p.cancel_group("local", "GB", "win_a", Some(10), Some("theorem ok : True := trivial".to_string()), Some(t1.wave), false);
+        assert_eq!(cancelled, 4);
+        assert_eq!(t2.rx.borrow().as_ref().map(|w| w.display_id.as_str()), Some("win_a"));
+
+        // Concurrent bypass_cache arrival while wave is still active (Won) also joins active wave.
+        let t3 = p.register_group_member("local", "GB", false, true, 1);
+        assert_eq!(t3.wave, t1.wave);
+        assert!(t3.prior_is_active);
+        assert_eq!(t3.rx.borrow().as_ref().map(|w| w.display_id.as_str()), Some("win_a"));
+
+        drop((t1, t2, t3));
+
+        // After wave closes, group_join=true + bypass_cache=false sees Closed history, while bypass_cache=true opens fresh wave.
+        let joined = p.register_group_member("local", "GB", true, false, 1);
+        assert!(!joined.prior_is_active && joined.prior_winner.as_ref().map(|w| w.display_id.as_str()) == Some("win_a"));
+        drop(joined);
+
+        let bypassed = p.register_group_member("local", "GB", true, true, 1);
+        assert!(bypassed.prior_winner.is_none() && bypassed.rx.borrow().is_none());
+        drop(bypassed);
+    }
+
+    #[tokio::test]
+    async fn test_acquire_respects_expired_wall_deadline() {
+        let p = test_pool(Some(0), Some(1), true);
+        let expired = Some(Instant::now() - Duration::from_millis(1));
+        assert_eq!(
+            p.acquire_mathlib_repl(30.0, false, 0.0, PreambleHashes::default(), expired).await.err().unwrap().kind,
+            PrepFailureKind::QueueTimeout,
+        );
+        assert_eq!(
+            p.acquire_init_repl(30.0, expired).await.err().unwrap().kind,
+            PrepFailureKind::QueueTimeout,
+        );
+        assert_eq!(
+            p.acquire_fallback_repl("import Std", 30.0, expired).await.err().unwrap().kind,
+            PrepFailureKind::QueueTimeout,
+        );
     }
 }

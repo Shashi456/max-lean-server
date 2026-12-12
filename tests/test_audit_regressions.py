@@ -18,8 +18,9 @@ import _shims
 _shims.bootstrap_paths_and_shims()
 
 import httpx  # noqa: E402
-from kimina_client import AsyncKiminaClient, KiminaClient, OutcomeKind, ReplResponse, Snippet, SnippetStatus, VerifyResponse  # noqa: E402
-from kimina_client.models import CheckResponse, is_valid  # noqa: E402
+from unittest import mock
+from kimina_client import AsyncKiminaClient, Diagnostics, KiminaClient, OutcomeKind, ReplResponse, Snippet, SnippetStatus, VerifyResponse  # noqa: E402
+from kimina_client.models import CheckResponse, has_sorry, is_valid  # noqa: E402
 from server.cache_singleflight import (  # noqa: E402
     FlightMeta,
     InflightFlight,
@@ -28,6 +29,7 @@ from server.cache_singleflight import (  # noqa: E402
     has_command_side_effects,
     is_deterministic_for_cache,
     make_cache_key,
+    summarize_lean_payload,
 )
 from server.header_parser import (  # noqa: E402
     inject_options_into_aligned_body,
@@ -40,12 +42,20 @@ from server.lean_env import build_bwrap_prefix, compute_workspace_fingerprint, r
 from server.main import create_app  # noqa: E402
 from server.manager import Manager, PoolLifecycle, WorkerSlotState  # noqa: E402
 from server.repl import Repl, ReplState, project_failure_goals_from_infotree  # noqa: E402
-from server.routers.check import _is_clean_verified_pass, _normalize_repl_command_response  # noqa: E402
+from server.routers.check import (  # noqa: E402
+    _classify_lean_payload_outcome,
+    _classify_raw_cached_outcome,
+    _is_clean_verified_pass,
+    _normalize_repl_command_response,
+)
 from server.settings import (  # noqa: E402
     Environment,
+    LeanError,
     LeanExecTimeoutError,
     QueueTimeoutError,
+    ReplError,
     Settings,
+    dumps_bytes,
     loads_bytes_strict_repl,
 )
 
@@ -926,6 +936,200 @@ class TestServerLifecycleAndRouterRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(mgr0._tier1_free_heap), 0)
         self.assertIn(0, mgr0._tier1_free_ranks)
         await mgr0.cleanup()
+
+    async def test_final_ship_readiness_polish_regressions(self) -> None:
+        # 1. Warmup closure probe passes _internal_probe=True so tainted=true on #eval does NOT retire worker
+        taint_mock = self.root / "taint_mock.py"
+        taint_src = _shims.MOCK_REPL_SCRIPT.format(python=sys.executable).replace(
+            'resp = {"env": assigned, "messages": msgs, "heartbeats": 900}',
+            'resp = {"env": assigned, "messages": msgs, "heartbeats": 900}\n'
+            '    if "#eval" in cmd:\n'
+            '        resp["tainted"] = True',
+        )
+        taint_mock.write_text(taint_src, encoding="utf-8")
+        os.chmod(taint_mock, 0o755)
+        os.environ.update({"LEAN_SERVER_PREWARM_WAVE1": "0", "LEAN_SERVER_TIER1_MIN": "2", "LEAN_SERVER_TIER1_MAX": "2"})
+        app_t = self._make_app(max_repls=2, repl_bin=taint_mock)
+        async with app_t.router.lifespan_context(app_t):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_t), base_url="http://test") as client:
+                r_ok = await client.post("/api/check", json={"snippets": [{"id": "w_ok", "code": "import Mathlib\ntheorem t : 1 = 1 := rfl"}], "timeout": 5})
+                self.assertEqual(r_ok.status_code, 200)
+                self.assertEqual(r_ok.json()["results"][0]["outcome_kind"], "valid")
+                self.assertIn("Aesop", app_t.state.manager.mathlib_closure_modules)
+                self.assertEqual(app_t.state.manager._live_tier1_count(), 1)
+                self.assertFalse(app_t.state.manager._tier1_free_heap[0][2].retire_requested)
+
+                # 6. Inline skipKernelTC blocked per-item (lean_error, retryable=False), while comment/string passes
+                r_sk = await client.post("/api/check", headers={"X-Bypass-Cache": "1"}, json={
+                    "snippets": [
+                        {"id": "sk_bad", "code": "import Mathlib\nset_option debug.skipKernelTC true\ntheorem cheat : False := sorry"},
+                        {"id": "sk_ok", "code": 'import Mathlib\n-- skipKernelTC\n#check "skipKernelTC"\ntheorem ok : 1 = 1 := rfl'},
+                    ],
+                    "timeout": 5,
+                })
+                self.assertEqual(r_sk.status_code, 200)
+                by_id = {x["id"]: x for x in r_sk.json()["results"]}
+                self.assertEqual((by_id["sk_bad"]["outcome_kind"], by_id["sk_bad"]["retryable"]), ("lean_error", False))
+                self.assertIn("skipKernelTC", by_id["sk_bad"]["error"])
+                self.assertEqual(ReplResponse.model_validate(by_id["sk_bad"]).analyze().status, SnippetStatus.lean_error)
+                self.assertEqual(by_id["sk_ok"]["outcome_kind"], "valid")
+
+                # 7a. Stock REPL lacking declarations refuses stop_on_first_pass winner when allowed_axioms is passed
+                r_ax = await client.post("/api/check", headers={"X-Bypass-Cache": "1"}, json={
+                    "group_id": "stock_ax_grp", "stop_on_first_pass": True, "allowed_axioms": ["propext"], "timeout": 5,
+                    "snippets": [
+                        {"id": "fast_p", "code": "import Mathlib\ntheorem p1 : 1 = 1 := rfl"},
+                        {"id": "slow_p", "code": "import Mathlib\ntheorem p2 : 1 = 1 := SLEEP_140MS"},
+                    ],
+                })
+                self.assertEqual(r_ax.status_code, 200)
+                ax_by_id = {x["id"]: x for x in r_ax.json()["results"]}
+                self.assertEqual(ax_by_id["fast_p"]["outcome_kind"], "valid")
+                self.assertEqual(ax_by_id["slow_p"]["outcome_kind"], "valid")
+                self.assertFalse(_is_clean_verified_pass({"response": {"env": 0, "messages": []}, "outcome_kind": "valid"}, parse_lean_snippet("import Mathlib\ntheorem t : 1 = 1 := rfl"), allowed_axioms=["propext"]))
+
+                # 7b. Stock REPL lacking supports_max_heartbeats fails cleanly (422 at API, LeanError at Repl)
+                r_hb422 = await client.post("/api/check", json={"snippets": [{"id": "hb1", "code": "import Mathlib\ntheorem h : 1 = 1 := rfl"}], "max_heartbeats": 100000})
+                self.assertEqual(r_hb422.status_code, 422)
+                free_repl = app_t.state.manager._tier1_free_heap[0][2]
+                with self.assertRaises(LeanError):
+                    await free_repl.send_raw_dict("hb_direct", "theorem h : 1 = 1 := rfl", 5.0, max_heartbeats=100000)
+
+                # 3. Singleflight overflow preserves caller timeout & wall_deadline (NOT server_max_timeout)
+                app_t.state.cache.max_waiters_per_key = 1
+                app_t.state.cache.server_max_timeout = 30.0
+                slow_snip = "import Mathlib\ntheorem sf_ov : True := COOP_SLEEP_2S"
+                t_lead = asyncio.create_task(client.post("/api/check", json={"snippets": [{"id": "sf_lead", "code": slow_snip}], "timeout": 5.0}))
+                await asyncio.sleep(0.05)
+                t_ov0 = time.monotonic()
+                r_ov = await client.post("/api/check", json={"snippets": [{"id": "sf_over", "code": slow_snip}], "timeout": 0.12})
+                ov_dt = time.monotonic() - t_ov0
+                self.assertEqual(r_ov.status_code, 200)
+                self.assertEqual(r_ov.json()["results"][0]["outcome_kind"], "lean_timeout")
+                self.assertLess(ov_dt, 1.0)
+                t_lead.cancel()
+                await asyncio.gather(t_lead, return_exceptions=True)
+
+                # 3b. run_whole_file_fresh enforces wall_deadline across oneshot semaphore wait
+                mgr_wf = app_t.state.manager
+                mgr_wf._ensure_primitives()
+                assert mgr_wf._oneshot_sem is not None
+                held = 0
+                while not mgr_wf._oneshot_sem.locked():
+                    await mgr_wf._oneshot_sem.acquire()
+                    held += 1
+                try:
+                    t_wf0 = time.monotonic()
+                    with self.assertRaises(QueueTimeoutError):
+                        await mgr_wf.run_whole_file_fresh(snippet_id="wf_dl", code="#check Nat", timeout=10.0, wall_deadline=time.monotonic() + 0.08)
+                    self.assertLess(time.monotonic() - t_wf0, 0.8)
+                finally:
+                    for _ in range(held):
+                        mgr_wf._oneshot_sem.release()
+
+        # 2. await_soft_cancel_drain rejects tainted=true before quiescence probe
+        loop = asyncio.get_running_loop()
+        r_drain = Repl(tier="mathlib")
+        r_drain.state = ReplState.SOFT_CANCELLING
+        r_drain.base_initialized, r_drain.base_env_id = True, 0
+        r_drain.proc = mock.MagicMock(returncode=None)  # type: ignore[assignment]
+        t_tainted: asyncio.Future[Any] = loop.create_future()
+        t_tainted.set_result(({"env": 0, "tainted": True, "messages": []}, 0.01))
+        r_drain._inflight_read_task = t_tainted  # type: ignore[assignment]
+        r_drain.send_raw_dict = mock.AsyncMock(side_effect=AssertionError("quiescence probe must not run"))  # type: ignore[method-assign]
+        self.assertFalse(await r_drain.await_soft_cancel_drain(0.2))
+        self.assertEqual(r_drain.state, ReplState.RETIRING)
+        self.assertTrue(r_drain.retire_requested)
+
+        # 4. #check "declaration uses 'sorry'" & unused-var sorryCount NOT marked sorry across server/client/adapter
+        bench_dir = str(_shims.REPO_ROOT / "bench")
+        if bench_dir not in sys.path:
+            sys.path.insert(0, bench_dir)
+        import api_adapter as aa  # type: ignore[import-not-found]
+
+        info_sorry = {"env": 0, "messages": [{"severity": "info", "data": "\"declaration uses 'sorry'\" : String"}]}
+        warn_unused = {"env": 0, "messages": [{"severity": "warning", "data": "unused variable `sorryCount`"}]}
+        warn_sorry = {"env": 0, "messages": [{"severity": "warning", "data": "declaration uses 'sorry'"}]}
+        warn_curly = {"env": 0, "messages": [{"severity": "warning", "data": "declaration uses \u2018sorry\u2019"}]}
+        for clean_payload in (info_sorry, warn_unused):
+            self.assertEqual(summarize_lean_payload(clean_payload), (False, 0))
+            self.assertFalse(has_sorry(clean_payload))  # type: ignore[arg-type]
+            self.assertTrue(is_valid(clean_payload))  # type: ignore[arg-type]
+            self.assertEqual(ReplResponse(id="c", response=clean_payload).analyze().status, SnippetStatus.valid)
+            self.assertEqual(aa.classify_response_item({"id": "c", "response": clean_payload}, 200)[:2], (aa.OUTCOME_VALID, False))
+        for real_sorry in (warn_sorry, warn_curly):
+            self.assertEqual(summarize_lean_payload(real_sorry), (False, 1))
+            self.assertTrue(has_sorry(real_sorry))  # type: ignore[arg-type]
+            self.assertEqual(ReplResponse(id="s", response=real_sorry).analyze().status, SnippetStatus.sorry)
+            self.assertEqual(aa.classify_response_item({"id": "s", "response": real_sorry}, 200)[:2], (aa.OUTCOME_SORRY, True))
+
+        # 5. bench/api_adapter.py rejects duplicate outgoing custom_ids before sending /verify
+        adapter = aa.KiminaClient(aa.AdapterConfig(api_mode="kimina_v1", endpoint="/verify"))
+        adapter.pool.request_json = mock.MagicMock(side_effect=AssertionError("HTTP must not be called on duplicate IDs"))  # type: ignore[method-assign]
+        with self.assertRaises(ValueError):
+            adapter.verify_batch([aa.ProofSnippet("dup_1", "example : True := trivial"), aa.ProofSnippet("dup_1", "example : False := sorry")])
+
+        # 8. heartbeat_limit classification consistency (error-only, both phrases, decoded == raw-cache)
+        hb_cases = [
+            ({"env": 0, "messages": [{"severity": "error", "data": "(deterministic) timeout at `simp`"}]}, ("heartbeat_limit", False)),
+            ({"env": 0, "messages": [{"severity": "error", "data": "maximum number of heartbeats has been reached"}]}, ("heartbeat_limit", False)),
+            ({"env": 0, "messages": [{"severity": "info", "data": "(deterministic) timeout"}, {"severity": "error", "data": "type mismatch"}]}, ("lean_error", False)),
+            ({"env": 0, "messages": [{"severity": "warning", "data": "maximum number of heartbeats"}, {"severity": "error", "data": "unknown identifier"}]}, ("lean_error", False)),
+        ]
+        for payload, expected in hb_cases:
+            has_e, s_cnt = summarize_lean_payload(payload)
+            self.assertEqual(_classify_lean_payload_outcome(payload), expected)
+            self.assertEqual(_classify_raw_cached_outcome(dumps_bytes(payload), has_e, s_cnt), expected)
+
+        # 9. Diagnostics(heartbeats=None) accepted by TypedDict and ReplResponse
+        diag_none = Diagnostics(heartbeats=None)
+        self.assertIsNone(diag_none["heartbeats"])
+        rr_hb = ReplResponse.model_validate({"id": "hb_null", "response": {"env": 0, "messages": []}, "diagnostics": {"repl_uuid": "u1", "heartbeats": None}})
+        self.assertIsNone(rr_hb.diagnostics["heartbeats"])  # type: ignore[index]
+
+        # 10. bwrap fail-closed when requested and missing bwrap or launch_spec
+        os.environ["LEAN_SERVER_USE_BWRAP"] = "1"
+        r_no_spec = Repl(tier="mathlib", launch_spec=None)
+        with self.assertRaises(ReplError):
+            await r_no_spec.start()
+        with mock.patch("server.lean_env.shutil.which", return_value=None):
+            r_no_bwrap = Repl(tier="mathlib", launch_spec=_shims.make_test_spec(self.repl_bin, self.proj, ndjson=True))
+            with self.assertRaises(ReplError):
+                await r_no_bwrap.start()
+        cfg_bw = Settings(host="127.0.0.1", port=0, environment=Environment.prod, repl_path=self.repl_bin, project_dir=self.proj, max_repls=1)
+        app_bw = create_app(cfg_bw, launch_spec_override=None)
+        os.environ["LEAN_SERVER_SKIP_LAUNCH_SPEC"] = "1"
+        with self.assertRaises(RuntimeError):
+            async with app_bw.router.lifespan_context(app_bw):
+                pass
+        os.environ.pop("LEAN_SERVER_USE_BWRAP", None)
+        os.environ.pop("LEAN_SERVER_SKIP_LAUNCH_SPEC", None)
+
+        # 11. Drain vacates rank when no waiters need warmed Tier-1 worker, and hands off when a waiter exists
+        spec_dr = _shims.make_test_spec(self.repl_bin, self.proj, ndjson=True, fp="fp_dr")
+        mgr_dr = Manager(max_repls=2, launch_spec=spec_dr)
+        mgr_dr._ensure_primitives()
+        try:
+            mgr_dr.begin_drain(30.0)
+            rank_idle = mgr_dr._tier1_free_ranks.pop(0)
+            mgr_dr._tier1_bg_inflight += 1
+            await mgr_dr._bg_warm_tier1_rank(rank_idle)
+            self.assertIn(rank_idle, mgr_dr._tier1_free_ranks)
+            self.assertEqual(mgr_dr._tier1_slots[rank_idle], WorkerSlotState.VACANT)
+            self.assertEqual(mgr_dr._live_tier1_count(), 0)
+
+            rank_wait = mgr_dr._tier1_free_ranks.pop(0)
+            waiter_fut: asyncio.Future[Any] = loop.create_future()
+            import heapq as _hq2
+            _hq2.heappush(mgr_dr._tier1_waiter_heap, (1.0, 1, True, waiter_fut))
+            mgr_dr._tier1_bg_inflight += 1
+            await mgr_dr._bg_warm_tier1_rank(rank_wait)
+            self.assertTrue(waiter_fut.done())
+            handed = waiter_fut.result()
+            self.assertTrue(handed.is_running)
+            await mgr_dr.release_repl(handed)
+        finally:
+            await mgr_dr.cleanup()
 
 
 if __name__ == "__main__":

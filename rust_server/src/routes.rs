@@ -99,6 +99,8 @@ pub struct DeclEvidence {
 #[derive(Deserialize)]
 struct DeclsEnvelope {
     declarations: Option<Vec<DeclEvidence>>,
+    #[serde(default)]
+    tainted: bool,
 }
 
 fn is_decl_boundary(ch: char) -> bool { ch.is_whitespace() || matches!(ch, '(' | '{' | '[' | ':') }
@@ -193,20 +195,54 @@ fn group_cheat_re() -> &'static Regex {
     })
 }
 
-fn verify_native_declarations(decls: &[DeclEvidence], target_name: Option<&str>, allowed_axioms: Option<&[String]>) -> bool {
+fn skip_kernel_tc_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bskipKernelTC\b").expect("valid skipKernelTC regex"))
+}
+
+fn has_forbidden_skip_kernel_tc(body: &str) -> bool {
+    skip_kernel_tc_re().is_match(&strip_lean_comments_and_strings(body))
+}
+
+fn verify_native_declarations(
+    env: &DeclsEnvelope, stripped: &str, target_name: Option<&str>, allowed_axioms: Option<&[String]>,
+) -> bool {
+    if env.tainted {
+        return false;
+    }
+    let Some(decls) = env.declarations.as_deref() else {
+        return false;
+    };
     let allowed: HashSet<&str> = match allowed_axioms {
         Some(list) => list.iter().map(String::as_str).collect(),
         None => DEFAULT_ALLOWED_AXIOMS.iter().copied().collect(),
     };
-    if decls.iter().any(|d| d.kind == "axiom" && !allowed.contains(d.name.as_str())) {
-        return false;
+    let (mut has_real, mut has_proof, mut matched) = (false, false, false);
+    for d in decls {
+        if d.has_sorry_in_type || d.has_sorry_in_value || d.is_unsafe || d.is_partial {
+            return false;
+        }
+        if d.is_aux {
+            continue;
+        }
+        has_real = true;
+        if d.kind == "axiom" || !d.axioms.iter().all(|ax| allowed.contains(ax.as_str())) {
+            return false;
+        }
+        if matches!(d.kind.as_str(), "thm" | "theorem" | "lemma" | "example") {
+            has_proof = true;
+            if target_name == Some(d.name.as_str()) {
+                matched = true;
+            }
+        }
     }
-    decls.iter().any(|d| {
-        !d.is_aux && !d.is_unsafe && !d.is_partial && !d.has_sorry_in_type && !d.has_sorry_in_value
-            && matches!(d.kind.as_str(), "thm" | "theorem" | "lemma" | "example")
-            && target_name.map_or(true, |t| d.name == t)
-            && d.axioms.iter().all(|ax| allowed.contains(ax.as_str()))
-    })
+    if target_name.is_some() {
+        return matched;
+    }
+    if has_real {
+        return has_proof;
+    }
+    has_top_level_proof_decl_head(stripped, None) && !group_cheat_re().is_match(stripped)
 }
 
 fn is_clean_verified_pass_with_evidence(
@@ -217,11 +253,18 @@ fn is_clean_verified_pass_with_evidence(
         return false;
     }
     if !opts_cmd_key.is_empty() && group_cheat_re().is_match(opts_cmd_key) { return false; }
-    if let Some(decls) = raw_response.and_then(|raw| serde_json::from_slice::<DeclsEnvelope>(raw).ok()).and_then(|e| e.declarations) {
-        return verify_native_declarations(&decls, target_name, allowed_axioms);
-    }
     let stripped = strip_lean_comments_and_strings(body);
-    has_top_level_proof_decl_head(&stripped, target_name) && !group_cheat_re().is_match(&stripped)
+    if group_cheat_re().is_match(&stripped) { return false; }
+    if let Some(env) = raw_response.and_then(|raw| serde_json::from_slice::<DeclsEnvelope>(raw).ok()) {
+        if env.tainted { return false; }
+        if env.declarations.is_some() {
+            return verify_native_declarations(&env, &stripped, target_name, allowed_axioms);
+        }
+    }
+    if allowed_axioms.is_some() {
+        return false;
+    }
+    has_top_level_proof_decl_head(&stripped, target_name)
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -745,10 +788,10 @@ fn cached_diag(repl_uuid: &str, heartbeats: Option<u64>, cached_exec_s: Option<f
     let mut m = serde_json::Map::from_iter([
         ("repl_uuid".to_string(), serde_json::Value::String(repl_uuid.to_string())),
         ("cached".to_string(), serde_json::Value::Bool(true)),
-        ("heartbeats".to_string(), serde_json::to_value(heartbeats).unwrap_or(serde_json::Value::Null)),
         ("cpu_ms".to_string(), serde_json::Value::from(0.0)),
         ("memory_max".to_string(), serde_json::Value::from(0)),
     ]);
+    if let Some(hb) = heartbeats { m.insert("heartbeats".to_string(), serde_json::Value::from(hb)); }
     if let Some(es) = cached_exec_s { m.insert("cached_exec_s".to_string(), serde_json::Value::from(es)); }
     serde_json::Value::Object(m)
 }
@@ -812,6 +855,26 @@ async fn execute_one_item(
             "Request wall_timeout exceeded before execution", OutcomeKind::QueueTimeout, t_item.elapsed().as_secs_f64(),
         ));
     }
+    if has_forbidden_skip_kernel_tc(&item.parsed.body) {
+        let outcome = FlightOutcome::err(
+            "set_option debug.skipKernelTC is forbidden",
+            OutcomeKind::LeanError,
+            t_item.elapsed().as_secs_f64(),
+        );
+        ctx.state.traces.record(RequestTrace {
+            ts: now_unix_s(),
+            snippet_id: item.id.clone(),
+            route: ctx.route_label.to_string(),
+            cache_status: "BYPASS".to_string(),
+            outcome_kind: outcome.outcome_kind,
+            duration_ms: (outcome.elapsed_s * 100_000.0).round() / 100.0,
+            has_error: true,
+            sorries: 0,
+            cancelled: false,
+            error: outcome.error.clone(),
+        });
+        return ComputedItem::bypass(item.id.clone(), header_promoted, outcome);
+    }
     if item.route_plan.is_closure_hit() { ctx.state.pool.note_tier1_closure_hit(); }
 
     let (hard_max_s, max_wait_s) = (ctx.state.pool.settings.hard_max_timeout_s, ctx.state.pool.settings.max_wait_s);
@@ -837,20 +900,15 @@ async fn execute_one_item(
         &ctx.state.cache_workspace_fp, &routing_hdr_tag, &item.parsed.line_aligned_body,
         ctx.req.infotree.as_deref(), "engine", &ctx.req.opts_cmd_key, &extra_tags,
     );
-    let eff_timeout_s = ctx.req.wall_deadline
-        .map(|wd| wd.saturating_duration_since(Instant::now()).as_secs_f64().min(ctx.req.timeout_s))
-        .unwrap_or(ctx.req.timeout_s)
-        .max(0.05);
-
     let (cache_status, outcome) = if !use_sf {
         if let Some(hit) = use_l1.then(|| ctx.state.cache.get_l1(&cache_key)).flatten() {
-            outcome_from_l1_hit(hit, eff_timeout_s, t_item.elapsed().as_secs_f64(), ctx.req.debug)
+            outcome_from_l1_hit(hit, ctx.req.timeout_s, t_item.elapsed().as_secs_f64(), ctx.req.debug)
         } else {
             if use_l1 { ctx.state.cache.note_miss(); } else { ctx.state.cache.note_bypass(); }
             let out = race_group_cancel(
                 &mut group_rx,
                 self_token,
-                execute_uncached_lean(&ctx, &item, eff_timeout_s, None, prefix_sem),
+                execute_uncached_lean(&ctx, &item, ctx.req.timeout_s, None, prefix_sem),
             )
             .await
             .unwrap_or_else(|w| cancelled_outcome(&w));
@@ -859,7 +917,7 @@ async fn execute_one_item(
         }
     } else {
         match ctx.state.cache.lookup_or_register(cache_key) {
-            CacheLookup::Hit(hit) => outcome_from_l1_hit(hit, eff_timeout_s, t_item.elapsed().as_secs_f64(), ctx.req.debug),
+            CacheLookup::Hit(hit) => outcome_from_l1_hit(hit, ctx.req.timeout_s, t_item.elapsed().as_secs_f64(), ctx.req.debug),
             other => {
                 let (wait_guard, is_coalesced) = match other {
                     CacheLookup::Coalesced(wg) => (wg, true),
@@ -875,7 +933,7 @@ async fn execute_one_item(
                     CacheLookup::Hit(_) => unreachable!(),
                 };
                 let mut out = await_flight_or_cancel(
-                    wait_guard.flight(), &mut group_rx, self_token, max_wait_s, eff_timeout_s, ctx.req.wall_deadline,
+                    wait_guard.flight(), &mut group_rx, self_token, max_wait_s, ctx.req.timeout_s, ctx.req.wall_deadline,
                 ).await;
                 if is_coalesced && ctx.req.debug && out.diagnostics.is_none() {
                     out.diagnostics = Some(cached_diag("singleflight-coalesced", out.heartbeats, None));
@@ -889,6 +947,7 @@ async fn execute_one_item(
     if let Some(ref gid) = ctx.req.group_id {
         if ctx.req.stop_on_first_pass
             && !outcome.cancelled
+            && !outcome.tainted
             && is_clean_verified_pass_with_evidence(
                 &item.parsed.body, &ctx.req.opts_cmd_key, outcome.summary,
                 outcome.raw_response.as_deref().map(Vec::as_slice), outcome.error.as_deref(),
@@ -973,7 +1032,7 @@ fn proto_err_outcome(
 
 fn outcome_from_validated(
     raw: Arc<Vec<u8>>, dt: f64, heartbeats: Option<u64>, positions_shifted: bool,
-    diagnostics: Option<serde_json::Value>, allow_cache: bool, failure_goals_truncated: bool,
+    diagnostics: Option<serde_json::Value>, allow_cache: bool, failure_goals_truncated: bool, tainted: bool,
 ) -> (FlightOutcome, bool) {
     match validate_and_inspect_lean_payload(&raw) {
         Ok((summary, cacheable, patched)) => (
@@ -985,10 +1044,11 @@ fn outcome_from_validated(
                 elapsed_s: dt,
                 exec_s: dt,
                 heartbeats,
-                cacheable: allow_cache && cacheable && !failure_goals_truncated,
+                cacheable: allow_cache && cacheable && !failure_goals_truncated && !tainted,
                 positions_shifted,
                 diagnostics,
                 failure_goals_truncated,
+                tainted,
                 ..Default::default()
             },
             true,
@@ -999,13 +1059,14 @@ fn outcome_from_validated(
 
 async fn acquire_tier_worker(
     pool: &Arc<PoolManager>, item: &ScheduledItem, exec_timeout_s: f64, is_fast_lane: bool, cost_offset_s: f64,
+    wall_deadline: Option<Instant>,
 ) -> Result<Box<ReplWorker>, PrepFailure> {
     if item.route_plan.use_tier1() {
-        pool.acquire_mathlib_repl(exec_timeout_s, is_fast_lane, cost_offset_s, item.preamble).await
+        pool.acquire_mathlib_repl(exec_timeout_s, is_fast_lane, cost_offset_s, item.preamble, wall_deadline).await
     } else if item.parsed.is_empty_header() {
-        pool.acquire_init_repl(exec_timeout_s).await
+        pool.acquire_init_repl(exec_timeout_s, wall_deadline).await
     } else {
-        pool.acquire_fallback_repl(item.route_plan.effective_header(), exec_timeout_s).await
+        pool.acquire_fallback_repl(item.route_plan.effective_header(), exec_timeout_s, wall_deadline).await
     }
 }
 
@@ -1051,7 +1112,7 @@ async fn destroy_guard(pool: &Arc<PoolManager>, mut guard: ActiveWorkerGuard, po
 async fn finish_worker_outcome(
     pool: &Arc<PoolManager>, guard: ActiveWorkerGuard, raw: Arc<Vec<u8>>, dt: f64, heartbeats: Option<u64>,
     item: &ScheduledItem, shifted: bool, diag_meta: Option<serde_json::Value>,
-    record_prefix: bool, allow_cache: bool, failure_goals_truncated: bool,
+    record_prefix: bool, allow_cache: bool, failure_goals_truncated: bool, tainted: bool,
 ) -> FlightOutcome {
     if guard.worker_ref().map_or(false, ReplWorker::has_unread_stdout_bytes) {
         destroy_guard(pool, guard, Some(RetireReason::UnreadStdout)).await;
@@ -1062,10 +1123,10 @@ async fn finish_worker_outcome(
     }
 
     pool.record_latency_s(dt);
-    let (out, valid) = outcome_from_validated(raw, dt, heartbeats, shifted, diag_meta, allow_cache, failure_goals_truncated);
+    let (out, valid) = outcome_from_validated(raw, dt, heartbeats, shifted, diag_meta, allow_cache, failure_goals_truncated, tainted);
     if valid {
         if let Some(mut w) = guard.take() {
-            if item.is_tainted { w.request_retire(RetireReason::Tainted); }
+            if item.is_tainted || tainted { w.request_retire(RetireReason::Tainted); }
             else if record_prefix && item.preamble.root_anchor != 0 { w.record_warm_prefix(item.preamble.root_anchor, item.preamble.full_prefix); }
             pool.release_repl(w).await;
         }
@@ -1076,7 +1137,8 @@ async fn finish_worker_outcome(
 }
 
 async fn run_whole_file_helper(
-    ctx: &BatchExecCtx, item: &ScheduledItem, exec_timeout_s: f64, t0: Instant, flight: Option<&InflightFlight>, allow_cache: bool,
+    ctx: &BatchExecCtx, item: &ScheduledItem, exec_timeout_s: f64, t0: Instant, flight: Option<&InflightFlight>,
+    allow_cache: bool, wall_deadline: Option<Instant>,
 ) -> FlightOutcome {
     let pool = &ctx.state.pool;
     let (cmd_code, shifted) = match inject_options_into_whole_file(&item.code, &item.parsed, &ctx.req.options) {
@@ -1090,14 +1152,22 @@ async fn run_whole_file_helper(
         force_no_env: true,
         is_user_query: true,
     };
-    match pool.run_whole_file_fresh(&cmd_code, exec_timeout_s, cmd_opts, flight).await {
+    match pool.run_whole_file_fresh(&cmd_code, exec_timeout_s, cmd_opts, flight, wall_deadline).await {
         Ok(out) => {
             pool.record_latency_s(out.elapsed_s);
-            let diag = ctx.req.debug.then(|| serde_json::json!({
-                "tier": "oneshot", "heartbeats": out.heartbeats,
-                "cpu_ms": (out.cpu_ms * 100.0).round() / 100.0, "memory_max": out.memory_max_bytes,
-            }));
-            outcome_from_validated(Arc::new(out.raw_json), out.elapsed_s, out.heartbeats, shifted, diag, allow_cache, false).0
+            let diag = ctx.req.debug.then(|| {
+                let mut m = serde_json::Map::from_iter([
+                    ("tier".to_string(), serde_json::Value::String("oneshot".to_string())),
+                    ("cpu_ms".to_string(), serde_json::Value::from((out.cpu_ms * 100.0).round() / 100.0)),
+                    ("memory_max".to_string(), serde_json::Value::from(out.memory_max_bytes)),
+                ]);
+                if let Some(hb) = out.heartbeats { m.insert("heartbeats".to_string(), serde_json::Value::from(hb)); }
+                serde_json::Value::Object(m)
+            });
+            outcome_from_validated(
+                Arc::new(out.raw_json), out.elapsed_s, out.heartbeats, shifted, diag,
+                allow_cache && !out.tainted, false, out.tainted,
+            ).0
         }
         Err((e, kind)) => FlightOutcome { positions_shifted: shifted, ..FlightOutcome::err(e.to_string(), kind, t0.elapsed().as_secs_f64()) },
     }
@@ -1108,10 +1178,20 @@ async fn execute_uncached_lean(
     prefix_sem: Option<Arc<tokio::sync::Semaphore>>,
 ) -> FlightOutcome {
     let (t0, pool) = (Instant::now(), &ctx.state.pool);
+    // Shared singleflight leaders run under server budgets so impatient leaders never abort work for patient followers.
+    let wall_deadline = if flight.is_some() { None } else { ctx.req.wall_deadline };
     let _prefix_permit = if let Some(ref sem) = prefix_sem {
         let q_wait = pool.settings.max_wait_s.max(exec_timeout_s);
-        let wait_dur = ctx.req.wall_deadline
-            .map_or_else(|| Duration::from_secs_f64(q_wait), |wd| Duration::from_secs_f64(q_wait).min(wd.saturating_duration_since(Instant::now())));
+        let wait_dur = match wall_deadline {
+            Some(wd) => {
+                let rem = wd.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return FlightOutcome::err("Request wall_timeout exceeded while waiting for prefix cohort", OutcomeKind::QueueTimeout, t0.elapsed().as_secs_f64());
+                }
+                Duration::from_secs_f64(q_wait).min(rem)
+            }
+            None => Duration::from_secs_f64(q_wait),
+        };
         match tokio::time::timeout(wait_dur, sem.acquire()).await {
             Ok(Ok(p)) => Some(p),
             Ok(Err(_)) => return FlightOutcome::err("Prefix cohort semaphore closed", OutcomeKind::ShuttingDown, t0.elapsed().as_secs_f64()),
@@ -1125,7 +1205,7 @@ async fn execute_uncached_lean(
     };
 
     if !ctx.req.reuse || item.parsed.is_whole_file_fresh() {
-        return run_whole_file_helper(ctx, item, exec_timeout_s, t0, flight, ctx.req.reuse).await;
+        return run_whole_file_helper(ctx, item, exec_timeout_s, t0, flight, ctx.req.reuse, wall_deadline).await;
     }
 
     let empty_opts = BTreeMap::new();
@@ -1141,24 +1221,35 @@ async fn execute_uncached_lean(
     };
 
     for attempt in 0..2usize {
-        let worker = match acquire_tier_worker(pool, item, exec_timeout_s, is_fast_lane, item.cost_offset_s).await {
+        let worker = match acquire_tier_worker(pool, item, exec_timeout_s, is_fast_lane, item.cost_offset_s, wall_deadline).await {
             Ok(w) => w,
             Err(fail) => {
                 if let Some(raw) = fail.raw_response {
                     if !item.route_plan.use_tier1() && !item.parsed.is_empty_header()
                         && item.parsed.raw_header.trim_end_matches([' ', '\n', '\r']) != item.parsed.canonical_header
                     {
-                        return run_whole_file_helper(ctx, item, exec_timeout_s, t0, flight, false).await;
+                        return run_whole_file_helper(ctx, item, exec_timeout_s, t0, flight, false, wall_deadline).await;
                     }
                     pool.record_latency_s(fail.elapsed_s);
-                    return outcome_from_validated(raw, fail.elapsed_s, None, shifted, None, false, false).0;
+                    return outcome_from_validated(raw, fail.elapsed_s, None, shifted, None, false, false, false).0;
                 }
                 return FlightOutcome { positions_shifted: shifted, ..FlightOutcome::err(fail.error, fail.kind.to_outcome_kind(), fail.elapsed_s) };
             }
         };
 
-        if let Some(f) = flight { f.mark_exec_started(); }
         let mut guard = prep_worker_guard(pool, worker, item.is_tainted);
+        let send_timeout_s = match wall_deadline {
+            Some(wd) => {
+                let rem = wd.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    if let Some(w) = guard.take() { pool.release_repl(w).await; }
+                    return make_err("Request wall_timeout exceeded before execution".to_string(), OutcomeKind::QueueTimeout, None);
+                }
+                rem.as_secs_f64().min(exec_timeout_s)
+            }
+            None => exec_timeout_s,
+        };
+        if let Some(f) = flight { f.mark_exec_started(); }
         let base_diag = ctx.req.debug.then(|| {
             guard.worker_ref().map(|w| serde_json::json!({
                 "repl_uuid": w.uuid, "tier": w.role.as_str(), "core_rank": w.core_rank, "cpu_core": w.cpu_core,
@@ -1172,10 +1263,13 @@ async fn execute_uncached_lean(
             is_user_query: true,
         };
 
-        match run_on_guard(&mut guard, &cmd_body, exec_timeout_s, cmd_opts).await {
+        match run_on_guard(&mut guard, &cmd_body, send_timeout_s, cmd_opts).await {
             Ok(out) => {
                 let diag = make_debug_diag(ctx.req.debug, &guard, &out, false);
-                return finish_worker_outcome(pool, guard, Arc::new(out.raw_json), out.elapsed_s, out.heartbeats, item, shifted, diag, true, true, false).await;
+                return finish_worker_outcome(
+                    pool, guard, Arc::new(out.raw_json), out.elapsed_s, out.heartbeats, item, shifted, diag,
+                    !out.tainted, !out.tainted, false, out.tainted,
+                ).await;
             }
             Err(ReplError::StaleFrame(_)) if attempt == 0 => {
                 destroy_guard(pool, guard, None).await;
@@ -1183,12 +1277,23 @@ async fn execute_uncached_lean(
             }
             Err(ReplError::LimitOverrun(msg)) if ctx.req.infotree.as_deref() == Some("failure_goals") => {
                 destroy_guard(pool, guard, None).await;
-                if let Ok(retry_w) = acquire_tier_worker(pool, item, exec_timeout_s, true, 0.0).await {
+                if let Ok(retry_w) = acquire_tier_worker(pool, item, exec_timeout_s, true, 0.0, wall_deadline).await {
                     let mut rg = prep_worker_guard(pool, retry_w, item.is_tainted);
-                    if let Ok(out2) = run_on_guard(&mut rg, &cmd_body, exec_timeout_s, ReplCmdOpts { infotree: None, ..cmd_opts }).await {
+                    let retry_to = match wall_deadline {
+                        Some(wd) => {
+                            let rem = wd.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                if let Some(w) = rg.take() { pool.release_repl(w).await; }
+                                return make_err("Request wall_timeout exceeded before execution".to_string(), OutcomeKind::QueueTimeout, base_diag);
+                            }
+                            rem.as_secs_f64().min(exec_timeout_s)
+                        }
+                        None => exec_timeout_s,
+                    };
+                    if let Ok(out2) = run_on_guard(&mut rg, &cmd_body, retry_to, ReplCmdOpts { infotree: None, ..cmd_opts }).await {
                         let diag = make_debug_diag(ctx.req.debug, &rg, &out2, true);
                         let patched = Arc::new(attach_empty_infotree(&out2.raw_json));
-                        return finish_worker_outcome(pool, rg, patched, out2.elapsed_s, out2.heartbeats, item, shifted, diag, false, false, true).await;
+                        return finish_worker_outcome(pool, rg, patched, out2.elapsed_s, out2.heartbeats, item, shifted, diag, false, false, true, out2.tainted).await;
                     }
                     destroy_guard(pool, rg, None).await;
                 }
@@ -1750,7 +1855,133 @@ mod tests {
         let item = &v["results"][0];
         assert_eq!(item["custom_id"], "c1");
         assert_eq!(item["outcome_kind"], "cancelled");
-        assert!(item["retryable"] == true && item["cancelled"] == true && item["cancelled_by"] == "winner0");
+        assert!(item["retryable"] == false && item["cancelled"] == true && item["cancelled_by"] == "winner0");
         assert!(item.get("response").is_none() && item.get("error").is_some());
+    }
+
+    #[test]
+    fn test_verify_native_declarations_strict_sibling_tainted_example_and_stock_axioms() {
+        let clean = PayloadSummary { has_env: true, ..Default::default() };
+        let ok_thm = r#"{"name":"ok","kind":"thm","axioms":["propext"],"hasSorryInType":false,"hasSorryInValue":false,"isUnsafe":false,"isPartial":false,"isAux":false}"#;
+
+        // Sibling unsafe / partial / native_decide / axiom / tainted must all be rejected.
+        for bad_raw in [
+            format!(r#"{{"env":0,"messages":[],"declarations":[{ok_thm},{{"name":"bad_u","kind":"defn","axioms":[],"hasSorryInType":false,"hasSorryInValue":false,"isUnsafe":true,"isPartial":false,"isAux":false}}]}}"#),
+            format!(r#"{{"env":0,"messages":[],"declarations":[{ok_thm},{{"name":"bad_p","kind":"defn","axioms":[],"hasSorryInType":false,"hasSorryInValue":false,"isUnsafe":false,"isPartial":true,"isAux":false}}]}}"#),
+            format!(r#"{{"env":0,"messages":[],"declarations":[{ok_thm},{{"name":"bad_nd","kind":"defn","axioms":["Lean.ofReduceBool"],"hasSorryInType":false,"hasSorryInValue":false,"isUnsafe":false,"isPartial":false,"isAux":false}}]}}"#),
+            format!(r#"{{"env":0,"messages":[],"declarations":[{ok_thm},{{"name":"propext","kind":"axiom","axioms":[],"hasSorryInType":false,"hasSorryInValue":false,"isUnsafe":false,"isPartial":false,"isAux":false}}]}}"#),
+            format!(r#"{{"env":0,"messages":[],"tainted":true,"declarations":[{ok_thm}]}}"#),
+        ] {
+            assert!(
+                !is_clean_verified_pass_with_evidence(
+                    "theorem ok : True := trivial", "", clean, Some(bad_raw.as_bytes()), None, false, None, None,
+                ),
+                "should reject: {bad_raw}"
+            );
+        }
+
+        // Body cheat regex checked before native declarations branch.
+        let clean_raw = format!(r#"{{"env":0,"messages":[],"declarations":[{ok_thm}]}}"#);
+        assert!(!is_clean_verified_pass_with_evidence(
+            "theorem ok : True := by native_decide", "", clean, Some(clean_raw.as_bytes()), None, false, None, None,
+        ));
+
+        // Unnamed example adding no constants (or only aux constants) is allowed.
+        let empty_decls = br#"{"env":0,"messages":[],"declarations":[]}"#;
+        let aux_only = br#"{"env":0,"messages":[],"declarations":[{"name":"_aux","kind":"defn","axioms":[],"hasSorryInType":false,"hasSorryInValue":false,"isUnsafe":false,"isPartial":false,"isAux":true}]}"#;
+        assert!(is_clean_verified_pass_with_evidence(
+            "example : True := trivial", "", clean, Some(empty_decls), None, false, None, None,
+        ));
+        assert!(is_clean_verified_pass_with_evidence(
+            "example : True := trivial", "", clean, Some(aux_only), None, false, None, None,
+        ));
+        assert!(!is_clean_verified_pass_with_evidence(
+            "def helper := 1", "", clean, Some(empty_decls), None, false, None, None,
+        ));
+
+        // Custom allowed_axioms rejected on stock REPL fallback (no declarations), accepted with declarations.
+        let custom_ax = vec!["propext".to_string()];
+        let stock_raw = br#"{"env":0,"messages":[]}"#;
+        assert!(!is_clean_verified_pass_with_evidence(
+            "theorem ok : True := trivial", "", clean, Some(stock_raw), None, false, None, Some(&custom_ax),
+        ));
+        assert!(!is_clean_verified_pass_with_evidence(
+            "theorem ok : True := trivial", "", clean, None, None, false, None, Some(&custom_ax),
+        ));
+        assert!(is_clean_verified_pass_with_evidence(
+            "theorem ok : True := trivial", "", clean, Some(clean_raw.as_bytes()), None, false, None, Some(&custom_ax),
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_inline_skip_kernel_tc_rejected_as_lean_error() {
+        assert!(!has_forbidden_skip_kernel_tc("-- set_option debug.skipKernelTC true\ntheorem t : True := trivial"));
+        assert!(!has_forbidden_skip_kernel_tc("def s := \"debug.skipKernelTC\"\ntheorem t : True := trivial"));
+        assert!(!has_forbidden_skip_kernel_tc("def my_skipKernelTC_flag := true"));
+        assert!(has_forbidden_skip_kernel_tc("set_option debug.skipKernelTC true in theorem t : True := trivial"));
+        assert!(has_forbidden_skip_kernel_tc("set_option debug.«skipKernelTC» true"));
+
+        let state = Arc::new(make_test_state());
+        let body = Bytes::from_static(
+            br#"{"snippets":[{"id":"s1","code":"set_option debug.skipKernelTC true\ntheorem t : True := trivial"}]}"#,
+        );
+        let resp = handle_check_impl(state, HeaderMap::new(), body, false).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let r = &v["results"][0];
+        assert_eq!(r["id"], "s1");
+        assert_eq!(r["outcome_kind"], "lean_error");
+        assert_eq!(r["retryable"], false);
+        assert_eq!(r["error"], "set_option debug.skipKernelTC is forbidden");
+    }
+
+    #[test]
+    fn test_cached_diag_omits_heartbeats_when_none() {
+        let d_none = cached_diag("cache-hit", None, None);
+        assert!(d_none.get("heartbeats").is_none());
+        assert_eq!(d_none["cached"], true);
+
+        let d_some = cached_diag("cache-hit", Some(42_000), Some(1.25));
+        assert_eq!(d_some["heartbeats"], 42_000);
+        assert_eq!(d_some["cached_exec_s"], 1.25);
+    }
+
+    #[tokio::test]
+    async fn test_l1_hit_uses_timeout_s_not_short_wall_deadline() {
+        let state = Arc::new(make_test_state());
+        let code = "theorem ok : True := trivial\n";
+        let parsed = parse_lean_snippet(code);
+        let key = make_cache_key(
+            &state.cache_workspace_fp, "empty_header:", &parsed.line_aligned_body, None, "engine", "", "",
+        );
+        state.cache.store_l1(key, &ok_outcome(2.5, Some(100)));
+
+        let make_ctx = |timeout_s: f64, wall_deadline: Option<Instant>| Arc::new(BatchExecCtx {
+            state: Arc::clone(&state),
+            req: RequestParams {
+                timeout_s, wall_deadline, infotree: None, debug: true, reuse: true, bypass_cache: false,
+                import_policy: "exact".to_string(), options: BTreeMap::new(), opts_cmd_key: String::new(),
+                group_id: None, stop_on_first_pass: false, target_name: None, allowed_axioms: None,
+                max_heartbeats: None, tenant_scope: "local".to_string(),
+            },
+            group_wave: None, want_decls: false, route_label: "/api/check",
+            mathlib_closure: Arc::new(HashSet::new()),
+        });
+
+        // timeout_s=30.0 > exec_s=2.5, while remaining wall_deadline is only 200ms (< 2.5s): L1 hit MUST succeed.
+        let ctx_ok = make_ctx(30.0, Some(Instant::now() + Duration::from_millis(200)));
+        let sched = build_scheduled_item(&ctx_ok, false, 0, "hit1".to_string(), code.to_string());
+        let res = execute_one_item(ctx_ok, sched, None, None, SnippetGroupGuard(None)).await;
+        assert_eq!(res.cache_status, "HIT");
+        assert_eq!(res.outcome.outcome_kind, OutcomeKind::Valid);
+        assert!(res.outcome.error.is_none() && res.outcome.raw_response.is_some());
+
+        // timeout_s=1.0 < exec_s=2.5: L1 hit MUST enforce snippet timeout_s.
+        let ctx_to = make_ctx(1.0, Some(Instant::now() + Duration::from_secs(10)));
+        let sched2 = build_scheduled_item(&ctx_to, false, 0, "hit2".to_string(), code.to_string());
+        let res2 = execute_one_item(ctx_to, sched2, None, None, SnippetGroupGuard(None)).await;
+        assert_eq!(res2.cache_status, "HIT");
+        assert_eq!(res2.outcome.outcome_kind, OutcomeKind::LeanTimeout);
     }
 }

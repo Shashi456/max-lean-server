@@ -97,6 +97,7 @@ pub struct ReplCommandOutput {
     pub cpu_ms: f64,
     pub memory_max_bytes: u64,
     pub prefix_reused_cmds: Option<u64>,
+    pub tainted: bool,
 }
 
 #[derive(Debug)]
@@ -443,7 +444,15 @@ impl ReplWorker {
     }
 
     pub fn is_running(&mut self) -> bool {
-        !self.is_dead_phase() && self.child.as_mut().map_or(false, |c| matches!(c.try_wait(), Ok(None)))
+        if self.is_dead_phase() { return false; }
+        #[cfg(unix)]
+        {
+            self.child.as_ref().and_then(Child::id).map_or(false, |pid| !child_exited_unreaped(pid as libc::pid_t))
+        }
+        #[cfg(not(unix))]
+        {
+            self.child.as_mut().map_or(false, |c| matches!(c.try_wait(), Ok(None)))
+        }
     }
 
     pub fn is_exhausted(&self) -> bool {
@@ -841,6 +850,7 @@ impl ReplWorker {
             cpu_ms,
             memory_max_bytes: (self.last_anon_rss_kb as u64).saturating_mul(1024),
             prefix_reused_cmds: frame.prefix_reused_cmds,
+            tainted: frame.tainted,
         })
     }
 
@@ -946,11 +956,6 @@ impl ReplWorker {
         }
     }
 
-    #[cfg(unix)]
-    fn child_reaped(&mut self, missing: bool) -> bool {
-        self.child.as_mut().map_or(missing, |c| matches!(c.try_wait(), Ok(Some(_))))
-    }
-
     pub async fn close(&mut self) {
         self.phase = WorkerPhase::Closed;
         self.stdin.take();
@@ -958,22 +963,21 @@ impl ReplWorker {
         self.cancel_write_fd.take();
         #[cfg(unix)]
         {
-            let pgid = self.pgid.take().or_else(|| self.child.as_ref().and_then(Child::id).and_then(|p| i32::try_from(p).ok()));
-            if let Some(pg) = pgid.filter(|&p| p > 0) {
-                // Signal -pgid only while the child is unreaped to prevent PID/PGID reuse races.
-                if !self.child_reaped(true) {
-                    let neg_pgid = -(pg as libc::pid_t);
-                    unsafe { libc::kill(neg_pgid, libc::SIGTERM); }
-                    let wait_deadline = Instant::now() + Duration::from_millis(150);
-                    while Instant::now() < wait_deadline {
-                        if child_exited_unreaped(pg as libc::pid_t) { break; }
-                        tokio::time::sleep(Duration::from_millis(15)).await;
-                    }
-                    unsafe { libc::kill(neg_pgid, libc::SIGKILL); }
-                    if let Some(child) = self.child.as_mut() {
-                        let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
-                    }
+            let unreaped_pid = self.child.as_ref().and_then(Child::id).and_then(|p| i32::try_from(p).ok());
+            let pgid = self.pgid.take().or(unreaped_pid);
+            if let Some(pg) = pgid.filter(|&p| p > 0 && unreaped_pid.is_some()) {
+                // Signal -pgid BEFORE reaping so the leader PID pins the PGID and descendants cannot escape.
+                let neg_pgid = -(pg as libc::pid_t);
+                unsafe { libc::kill(neg_pgid, libc::SIGTERM); }
+                let wait_deadline = Instant::now() + Duration::from_millis(150);
+                while Instant::now() < wait_deadline {
+                    if child_exited_unreaped(pg as libc::pid_t) { break; }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
                 }
+                unsafe { libc::kill(neg_pgid, libc::SIGKILL); }
+            }
+            if let Some(child) = self.child.as_mut() {
+                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
             }
         }
         #[cfg(not(unix))]
@@ -992,7 +996,7 @@ impl Drop for ReplWorker {
         self.phase = WorkerPhase::Closed;
         #[cfg(unix)]
         if let Some(pg) = self.pgid.take().filter(|&p| p > 0) {
-            if !self.child_reaped(false) {
+            if self.child.as_ref().and_then(Child::id).is_some() {
                 unsafe { libc::kill(-(pg as libc::pid_t), libc::SIGKILL); }
             }
         }
@@ -1103,5 +1107,47 @@ mod tests {
         let ok_raw = r#"{"env":0,"messages":[],"infotree":[{"kind":"TacticInfo","node":{"goalsBefore":["⊢ True"]}}]}"#.as_bytes();
         let ok_v: serde_json::Value = serde_json::from_slice(&project_failure_goals_from_infotree(ok_raw)).unwrap();
         assert_eq!(ok_v["infotree"].as_array().unwrap().len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_close_kills_descendants_even_after_leader_exited() {
+        let spec = Arc::new(ReplLaunchSpec::test_stub(vec![0]));
+        let mut worker = ReplWorker::new(String::new(), WorkerRole::Oneshot, spec, 1, 0, None, None, false);
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 >/dev/null 2>&1 & echo $!; exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().expect("spawn sh");
+        let pid = child.id().expect("leader pid");
+        let mut stdout = child.stdout.take().expect("stdout");
+        let mut out_str = String::new();
+        stdout.read_to_string(&mut out_str).await.expect("read grandchild pid");
+        let grandchild_pid: libc::pid_t = out_str.trim().parse().expect("numeric grandchild pid");
+
+        worker.pid = Some(pid);
+        worker.pgid = i32::try_from(pid).ok();
+        worker.child = Some(child);
+        worker.phase = WorkerPhase::Idle;
+
+        // Wait until leader has exited (zombie, unreaped) while grandchild is still alive.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !child_exited_unreaped(pid as libc::pid_t) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(child_exited_unreaped(pid as libc::pid_t));
+        assert!(!worker.is_running());
+        assert_eq!(unsafe { libc::kill(grandchild_pid, 0) }, 0, "grandchild should still be alive before close");
+
+        worker.close().await;
+
+        let kill_deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < kill_deadline && unsafe { libc::kill(grandchild_pid, 0) } == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_ne!(unsafe { libc::kill(grandchild_pid, 0) }, 0, "grandchild must be terminated by close()");
     }
 }

@@ -20,7 +20,7 @@ from kimina_client import CommandResponse, Diagnostics, Error, Infotree
 from loguru import logger
 
 from .header_parser import has_command_side_effects
-from .lean_env import ALLOWED_BASE_ENV_KEYS, build_bwrap_prefix, close_fd, collect_descendant_pids, is_repro_profile, set_process_tree_affinity
+from .lean_env import ALLOWED_BASE_ENV_KEYS, build_bwrap_prefix, close_fd, collect_descendant_pids, is_bwrap_requested, is_repro_profile, set_process_tree_affinity
 from .settings import LeanError, ReplError, StaleWorkerFrameError, dumps_bytes, dumps_newline_frame, get_env, is_valid_env_id, loads_bytes_strict_repl, settings
 
 DEFAULT_STREAM_LIMIT, DEFAULT_ANON_RSS_MAX_MB, DEFAULT_FAILURE_GOALS_MAX_BYTES = 16 * 1024 * 1024, 2048, 65536
@@ -286,6 +286,9 @@ class Repl:
             self._clear_inflight()
             return _retire()
         self._clear_inflight()
+        if isinstance(resp, dict) and resp.get("tainted") is True:
+            self.request_retire("taint")
+            return _retire()
         if not isinstance(resp, dict) or not self.is_running or self.protocol_violation or resp.get("dirty") is True or not (resp.get("cancelled") is True or (resp.get("env") == self.base_env_id and "message" not in resp)) or self.has_unread_stdout_bytes():
             return _retire()
         if sys.platform == "linux" and self.pid is not None:
@@ -321,6 +324,7 @@ class Repl:
             raise ReplError(f"Cannot start REPL in state {self.state.value}")
         self.state, loop, self._closed, self._using_bwrap = ReplState.STARTING, asyncio.get_running_loop(), False, False
         self._stderr_chunks.clear()
+        bwrap_req = is_bwrap_requested()
         if self.launch_spec is not None:
             sa = list(self.launch_spec.args)
             raw_args = [a for i, a in enumerate(sa) if not (a == "--load-dynlib" or a.startswith("--load-dynlib=") or (i > 0 and sa[i - 1] == "--load-dynlib"))] if self._is_repro_profile else sa
@@ -330,11 +334,17 @@ class Repl:
             cwd, child_env = self.launch_spec.project_dir, dict(self.launch_spec.env)
             if self._is_repro_profile:
                 child_env.pop("LEAN_SERVER_PRECOMPILED_SO", None)
-            if get_env("LEAN_SERVER_USE_BWRAP", "0") == "1" or (get_env("LEAN_SERVER_SANDBOX_MODE", "") or "").strip().lower() == "bwrap":
+            if bwrap_req:
                 extra_ro = (*(raw_args[i + 1] for i, a in enumerate(raw_args[:-1]) if a == "--load-dynlib"), *(a.split("=", 1)[1] for a in raw_args if a.startswith("--load-dynlib=") and a.split("=", 1)[1]), *(p for p in (get_env("LEAN_SERVER_SANDBOX_EXTRA_RO", "") or "").split(":") if p))
-                if bwrap := build_bwrap_prefix(project_dir=self.launch_spec.project_dir, repl_bin=self.launch_spec.repl_bin, lean_sysroot=getattr(self.launch_spec, "lean_sysroot", ""), lean_path=child_env.get("LEAN_PATH", ""), ld_library_path=child_env.get("LD_LIBRARY_PATH", ""), extra_ro_paths=extra_ro, unshare_pid=True):
-                    cmd, self._using_bwrap = [*bwrap, *cmd], True
+                bwrap = build_bwrap_prefix(project_dir=self.launch_spec.project_dir, repl_bin=self.launch_spec.repl_bin, lean_sysroot=getattr(self.launch_spec, "lean_sysroot", ""), lean_path=child_env.get("LEAN_PATH", ""), ld_library_path=child_env.get("LD_LIBRARY_PATH", ""), extra_ro_paths=extra_ro, unshare_pid=True)
+                if not bwrap:
+                    self.state, self._closed = ReplState.CLOSED, True
+                    raise ReplError("bwrap sandbox requested, but 'bwrap' binary is unavailable")
+                cmd, self._using_bwrap = [*bwrap, *cmd], True
         else:
+            if bwrap_req:
+                self.state, self._closed = ReplState.CLOSED, True
+                raise ReplError("bwrap sandbox requested, but launch_spec is missing")
             child_env = {k: v for k, v in os.environ.items() if k in ALLOWED_BASE_ENV_KEYS or k.startswith("MIMALLOC_")}
             child_env.setdefault("LEAN_NUM_THREADS", "1")
             direct = get_env("LEAN_SERVER_DIRECT_REPL") == "1" or not ((settings.project_dir / "lakefile.lean").exists() or (settings.project_dir / "lakefile.toml").exists())
@@ -476,7 +486,9 @@ class Repl:
             input_cmd["infotree"] = ("failure_goals" if self.supports_failure_goals else "original") if requested_fg else it_val
         if include_decls and self.supports_declarations and not is_header:
             input_cmd["includeDecls"] = True
-        if max_heartbeats is not None and max_heartbeats > 0 and self.supports_max_heartbeats and not is_header:
+        if max_heartbeats is not None and max_heartbeats > 0 and not is_header:
+            if not self.supports_max_heartbeats:
+                raise LeanError("Worker REPL does not support per-command max_heartbeats")
             input_cmd["maxHeartbeats"] = int(max_heartbeats)
         expected_rid: str | None = None
         if self.supports_rid_echo:

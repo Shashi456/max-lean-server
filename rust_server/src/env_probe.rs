@@ -445,7 +445,7 @@ impl Settings {
             header_alias_enabled,
             prefix_batch_k: env.usize(&["PREFIX_BATCH_K"], 4).max(1),
             allow_legacy_repl: env.bool("ALLOW_LEGACY_REPL", false),
-            use_result_fd: env.bool("RESULT_FD", true),
+            use_result_fd: env.bool("USE_RESULT_FD", env.bool("RESULT_FD", false)),
             extra_dotenv: env.extra,
         }
     }
@@ -1455,5 +1455,20 @@ LEAN_SERVER_API_KEY=\"secret#123\" # keep hash inside quotes
         assert!(s.resolve_default_options().is_err());
         s.default_options_raw = r#"{"autoImplicit": false}"#.to_string();
         assert_eq!(s.resolve_default_options().unwrap().get("autoImplicit"), Some(&OptionValue::Bool(false)));
+    }
+
+    #[test]
+    fn test_use_result_fd_flag_default_and_alias() {
+        let eval_flag = |dotenv_txt: &str| {
+            let (dotenv, extra) = parse_dotenv_str(dotenv_txt);
+            let env = EnvSrc { dotenv, extra };
+            env.bool("USE_RESULT_FD", env.bool("RESULT_FD", false))
+        };
+        if std::env::var("LEAN_SERVER_USE_RESULT_FD").is_err() && std::env::var("LEAN_SERVER_RESULT_FD").is_err() {
+            assert!(!eval_flag(""));
+            assert!(eval_flag("LEAN_SERVER_USE_RESULT_FD=1\n"));
+            assert!(eval_flag("LEAN_SERVER_RESULT_FD=1\n"));
+            assert!(!eval_flag("LEAN_SERVER_USE_RESULT_FD=0\nLEAN_SERVER_RESULT_FD=1\n"));
+        }
     }
 }

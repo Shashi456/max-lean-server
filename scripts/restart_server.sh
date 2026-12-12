@@ -40,6 +40,10 @@ if command -v systemctl >/dev/null 2>&1 && [ "${KIMINA_USE_SYSTEMD_DEFAULT:-0}" 
   $SUDO systemctl restart "${SYSTEMD_DEFAULT_UNIT}"
   systemctl show -p MainPID --value "${SYSTEMD_DEFAULT_UNIT}" > "$PID_FILE"
 else
+  if [ "$(id -u)" -eq 0 ]; then
+    echo "ERROR: Refusing to execute ad-hoc fallback (systemd-run/nohup) as root; run as a non-root user or set KIMINA_USE_SYSTEMD_DEFAULT=1 to restart ${SYSTEMD_DEFAULT_UNIT}." >&2
+    exit 1
+  fi
   if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "${UNIT_NAME}.service" 2>/dev/null; then
     $SUDO systemctl stop "${UNIT_NAME}.service" 2>/dev/null || true
   fi
@@ -71,7 +75,7 @@ else
     COMMON_PROPS=(
       --unit="$UNIT_NAME"
       --slice=kimina-lean.slice
-      --property="User=${USER:-$(id -un)}"
+      --property="User=$(id -un)"
       --property="Group=$(id -gn)"
       --property="WorkingDirectory=$REPO_DIR"
       --property="Environment=HOME=$HOME"

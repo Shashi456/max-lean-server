@@ -1,8 +1,8 @@
 diff --git a/REPL/Frontend.lean b/REPL/Frontend.lean
-index 81575ed..a8eae05 100644
+index 81575ed..dd747a5 100644
 --- a/REPL/Frontend.lean
 +++ b/REPL/Frontend.lean
-@@ -9,18 +9,986 @@ open Lean Elab
+@@ -9,18 +9,1064 @@ open Lean Elab
  
  namespace Lean.Elab.IO
  
@@ -66,7 +66,55 @@ index 81575ed..a8eae05 100644
 +    return none
 +  | _ => none
 +
++private def isSetOptionKind (k : Name) : Bool :=
++  k == `Lean.Parser.Command.set_option ||
++  k == `Lean.Parser.Term.set_option ||
++  k == `Lean.Parser.Tactic.set_option
++
++private def setOptionValueArg (stx : Syntax) : Syntax :=
++  if stx.getNumArgs >= 4 then stx.getArg 3 else stx.getArg 2
++
++private partial def findForbiddenSetOption?
++    (stx : Syntax) (maxHbCeiling? : Option Nat) : Option String :=
++  match stx with
++  | .node _ kind args =>
++    let selfErr? : Option String :=
++      if isSetOptionKind kind then
++        match firstIdent? (stx.getArg 1) with
++        | none => none
++        | some optName =>
++          let s := optName.eraseMacroScopes.toString
++          let valArg := setOptionValueArg stx
++          if s == "debug.skipKernelTC" || s.endsWith ".skipKernelTC" then
++            if firstBoolToken? valArg != some false then
++              some "set_option debug.skipKernelTC is forbidden"
++            else
++              none
++          else if s == "maxHeartbeats" then
++            match maxHbCeiling? with
++            | some ceiling =>
++              if ceiling > 0 then
++                match firstNatLit? valArg with
++                | none => some s!"set_option {s} exceeds allowed budget ({ceiling})"
++                | some v =>
++                  if v == 0 || v > ceiling then
++                    some s!"set_option {s} {v} exceeds allowed budget ({ceiling})"
++                  else
++                    none
++              else
++                none
++            | none => none
++          else
++            none
++      else
++        none
++    match selfErr? with
++    | some err => some err
++    | none => args.findSome? (findForbiddenSetOption? · maxHbCeiling?)
++  | _ => none
++
 +private def isDangerousSetOption (stx : Syntax) (forPrefix : Bool) (maxHbCeiling? : Option Nat) : Bool :=
++  let valArg := setOptionValueArg stx
 +  match firstIdent? (stx.getArg 1) with
 +  | none => true
 +  | some optName =>
@@ -80,13 +128,13 @@ index 81575ed..a8eae05 100644
 +    if forPrefix then
 +      isMaxHb || isSkipTC || isWarnSorry || isAsync || isProfiler || isCmdSnaps
 +    else if isSkipTC then
-+      firstBoolToken? (stx.getArg 2) != some false
++      firstBoolToken? valArg != some false
 +    else if isWarnSorry then
-+      firstBoolToken? (stx.getArg 2) != some true
++      firstBoolToken? valArg != some true
 +    else if isAsync then
-+      firstBoolToken? (stx.getArg 2) != some false
++      firstBoolToken? valArg != some false
 +    else if isMaxHb then
-+      match firstNatLit? (stx.getArg 2) with
++      match firstNatLit? valArg with
 +      | none => true
 +      | some v =>
 +        v == 0 || match maxHbCeiling? with
@@ -134,8 +182,9 @@ index 81575ed..a8eae05 100644
 +    (stx : Syntax) (forPrefix : Bool) (maxHbCeiling? : Option Nat) : Bool :=
 +  match stx with
 +  | .node _ kind args =>
-+    if kind == `Lean.Parser.Command.set_option then
-+      isDangerousSetOption stx forPrefix maxHbCeiling?
++    if isSetOptionKind kind then
++      isDangerousSetOption stx forPrefix maxHbCeiling? ||
++      args.any (isTaintedCmdSyntaxAux · forPrefix maxHbCeiling?)
 +    else if kind == `Lean.Parser.Attr.simple then
 +      match firstIdent? stx with
 +      | some attrName => isTaintedAttrName attrName
@@ -263,6 +312,18 @@ index 81575ed..a8eae05 100644
 +    allMsgs := allMsgs ++ parseMsgs
 +    if isProcessTaintedCmdSyntax stx maxHeartbeats? then
 +      sawTainted := true
++    if let some errMsg := findForbiddenSetOption? stx maxHeartbeats? then
++      sawTainted := true
++      allMsgs := allMsgs.add {
++        fileName := inputCtx.fileName
++        severity := MessageSeverity.error
++        pos      := inputCtx.fileMap.toPosition beginPos
++        data     := errMsg
++      }
++      cmds := cmds.push stx
++      if Parser.isTerminalCommand stx then
++        break
++      continue
 +
 +    let cmdStateRef ← IO.mkRef { cmdState with
 +      messages := .empty, traceState := {}, snapshotTasks := #[] }
@@ -815,6 +876,23 @@ index 81575ed..a8eae05 100644
 +    if cmdPrefixTainted then
 +      stillMatching := false
 +      recordState := .poisoned
++    if let some errMsg := findForbiddenSetOption? stx maxHeartbeats? then
++      stillMatching := false
++      sawTainted := true
++      recordState := .poisoned
++      pstate := nextPState
++      allMsgs := allMsgs ++ parseMsgs
++      allMsgs := allMsgs.add {
++        fileName := inputCtx.fileName
++        severity := MessageSeverity.error
++        pos      := inputCtx.fileMap.toPosition beginPos
++        data     := errMsg
++      }
++      cmds := cmds.push stx
++      if Parser.isTerminalCommand stx then
++        break
++      stepIdx := stepIdx + 1
++      continue
 +    -- Parser recovery diagnostics depend on the lookahead token following the command;
 +    -- stop recording at diagnostics without discarding earlier error-free preamble steps.
 +    if parseMsgs.hasUnreported then
@@ -994,7 +1072,7 @@ index 81575ed..a8eae05 100644
  
  /--
  Process some text input, with or without an existing command state.
-@@ -34,10 +1002,22 @@ Returns:
+@@ -34,10 +1080,22 @@ Returns:
  3. List of messages
  4. List of info trees
  -/
@@ -1020,7 +1098,7 @@ index 81575ed..a8eae05 100644
    enableInitializersExecution
    let fileName   := fileName.getD "<input>"
    let inputCtx   := Parser.mkInputContext input fileName
-@@ -45,13 +1025,52 @@ def processInput (input : String) (cmdState? : Option Command.State)
+@@ -45,13 +1103,52 @@ def processInput (input : String) (cmdState? : Option Command.State)
    match cmdState? with
    | none => do
      -- Split the processing into two phases to prevent self-reference in proofs in tactic mode

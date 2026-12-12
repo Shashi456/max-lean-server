@@ -34,7 +34,9 @@ _GROUP_CHEAT_RE = re.compile(
     r"|\bunsafe\b|\bimplemented_by\b|\bextern\b|\bcsimp\b|\btrustCompiler\b"
     r"|\baddDecl\b|\baddDeclWithoutChecking\b|\bdoCheck\b|\brun_cmd\b|\brun_elab\b|\brun_meta\b|\brun_tac\b|\bby_elab\b)"
 )
-_HEARTBEAT_ERR_NEEDLES = ("deterministic timeout", "maximum number of heartbeats")
+_BLOCKED_INLINE_RE = re.compile(r"\bskipKernelTC\b")
+_HEARTBEAT_ERR_NEEDLES = ("(deterministic) timeout", "deterministic timeout", "maximum number of heartbeats")
+_HEARTBEAT_ERR_NEEDLES_B = tuple(tok.encode("ascii") for tok in _HEARTBEAT_ERR_NEEDLES)
 _RETRYABLE_OUTCOMES = frozenset({"queue_timeout", "overloaded", "worker_crash", "protocol_error", "shutting_down"})
 _TRACE_META_KEYS = ("_trace_has_err", "_trace_sorries", "_header_error", "_uncacheable")
 
@@ -97,7 +99,19 @@ def _classify_raw_cached_outcome(raw_bytes: bytes, has_err: bool, sorry_cnt: int
     if not has_err:
         return ("sorry", False) if sorry_cnt > 0 else ("valid", False)
     low_b = raw_bytes.lower()
-    return ("heartbeat_limit", False) if (b"deterministic timeout" in low_b or b"maximum number of heartbeats" in low_b) else ("lean_error", False)
+    if b"\\u" not in low_b and not any(tok in low_b for tok in _HEARTBEAT_ERR_NEEDLES_B):
+        return "lean_error", False
+    try:
+        decoded = loads_bytes(raw_bytes)
+    except Exception:
+        return "lean_error", False
+    return _classify_lean_payload_outcome(decoded) if isinstance(decoded, dict) else ("lean_error", False)
+
+
+def _blocked_inline_item(sid: str, parsed: ParsedSnippet) -> dict[str, Any] | None:
+    if _BLOCKED_INLINE_RE.search(strip_lean_comments_and_strings(parsed.body)) is not None:
+        return _err_item(sid, 0.0, "Blocked unsafe Lean option/directive: skipKernelTC", outcome_kind="lean_error", retryable=False)
+    return None
 
 
 def _pop_trace_meta(item: dict[str, Any]) -> bytes | None:
@@ -218,6 +232,8 @@ def _is_clean_verified_pass(item: dict[str, Any], parsed: ParsedSnippet, opts_cm
             return _validate_native_declarations(decls, parsed, target_name=target_name, allowed_axioms=allowed_axioms)
     elif "_trace_has_err" not in item or bool(item.get("_trace_has_err")) or int(item.get("_trace_sorries") or 0) > 0:
         return False
+    if allowed_axioms is not None:
+        return False
     stripped = strip_lean_comments_and_strings(parsed.body).strip()
     if not stripped or _GROUP_CHEAT_RE.search(stripped) is not None or _DECL_KW_RE.search(stripped) is None:
         return False
@@ -279,7 +295,7 @@ async def _run_fresh_whole_file(ctx: _ExecCtx, snippet: Snippet, parsed: ParsedS
             return _err_item(snippet.id, 0.0, "Request deadline expired before Lean execution", repl_uuid, outcome_kind="queue_timeout", retryable=True)
         q_to, eff_to = rem, min(eff_to, rem)
     try:
-        cmd_resp, elapsed, diag = await ctx.manager.run_whole_file_fresh(snippet_id=snippet.id, code=wf_code, timeout=eff_to, infotree=ctx.infotree, debug=ctx.debug, include_decls=ctx.need_decls, max_heartbeats=ctx.max_heartbeats, queue_timeout=q_to, on_exec_start=on_exec_start)
+        cmd_resp, elapsed, diag = await ctx.manager.run_whole_file_fresh(snippet_id=snippet.id, code=wf_code, timeout=eff_to, infotree=ctx.infotree, debug=ctx.debug, include_decls=ctx.need_decls, max_heartbeats=ctx.max_heartbeats, queue_timeout=q_to, wall_deadline=wall_deadline, on_exec_start=on_exec_start)
         if not is_header_fallback:
             ctx.manager.record_snippet_latency(elapsed)
     except (TimeoutError, LeanExecTimeoutError):
@@ -302,6 +318,8 @@ async def _execute_single_uncached(
     pre_tier1: tuple[bool, bool] | None = None, pre_cost: tuple[bool, bool, float] | None = None,
     pre_prefix: tuple[int, int, float, float] | None = None, on_exec_start: Callable[[], None] | None = None, cancel_reason_fn: Callable[[], str] | None = None,
 ) -> dict[str, Any]:
+    if (blocked := _blocked_inline_item(snippet.id, parsed)) is not None:
+        return blocked
     if not reuse or parsed.routing_mode == RoutingMode.WHOLE_FILE_FRESH:
         return await _run_fresh_whole_file(ctx, snippet, parsed, timeout=timeout, wall_deadline=wall_deadline, on_exec_start=on_exec_start)
     mgr = ctx.manager
@@ -416,6 +434,8 @@ async def _execute_single_with_cache(
     ctx: _ExecCtx, snippet: Snippet, parsed: ParsedSnippet, *,
     pre_tier1: tuple[bool, bool] | None = None, pre_cost: tuple[bool, bool, float] | None = None, pre_prefix: tuple[int, int, float, float] | None = None,
 ) -> tuple[dict[str, Any], str]:
+    if (blocked := _blocked_inline_item(snippet.id, parsed)) is not None:
+        return blocked, "BYPASS"
     mgr, cache = ctx.manager, ctx.cache
     is_t1, is_promoted = pre_tier1 if pre_tier1 is not None else _resolve_tier1(parsed, mgr, ctx.import_policy)
 
@@ -434,7 +454,8 @@ async def _execute_single_with_cache(
     use_shared_sf = cache.singleflight_enabled and eligible
 
     async def _compute_for_flight(flight: InflightFlight) -> RawVerifyOutcome:
-        raw_item = await _run_uncached(max(ctx.timeout, cache.server_max_timeout) if use_shared_sf else ctx.timeout, True, on_exec_start=flight.mark_executing, cancel_reason_fn=lambda: "timeout" if flight.timed_out_waiters > 0 else "cancelled", use_wall=None if use_shared_sf else ctx.wall_deadline)
+        is_shared = use_shared_sf and flight.shared
+        raw_item = await _run_uncached(max(ctx.timeout, cache.server_max_timeout) if is_shared else ctx.timeout, True, on_exec_start=flight.mark_executing, cancel_reason_fn=lambda: "timeout" if flight.timed_out_waiters > 0 else "cancelled", use_wall=None if is_shared else ctx.wall_deadline)
         exec_s, diag, shifted = float(raw_item.get("time", 0.0)), raw_item.get("diagnostics"), bool(raw_item.get("positions_shifted", False))
         if not raw_item.get("_header_error") and not raw_item.get("_uncacheable") and raw_item.get("error") is None and isinstance(resp := raw_item.get("response"), dict) and "message" not in resp and resp.get("cancelled") is not True and resp.get("dirty") is not True and resp.get("tainted") is not True and is_valid_env_id(resp.get("env")):
             return RawVerifyOutcome(payload=resp, is_cacheable=True, exec_s=exec_s, positions_shifted=shifted, diagnostics=diag)
@@ -505,6 +526,8 @@ async def run_checks_dicts(
         raise HTTPException(422, str(exc)) from exc
     if group_id is not None and not group_id.strip():
         raise HTTPException(422, "group_id cannot be empty or whitespace-only")
+    if max_heartbeats is not None and not getattr(getattr(manager.launch_spec, "capabilities", None), "max_heartbeats", False):
+        raise HTTPException(422, "Active REPL does not support per-request max_heartbeats")
 
     norm_group = normalize_group_id(group_id)
     has_group, auto_stop, allow_hist = bool(norm_group), bool(norm_group and stop_on_first_pass), bool(group_join and not bypass_cache)

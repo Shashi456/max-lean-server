@@ -30,6 +30,14 @@ def is_repro_profile(profile: str | None = None) -> bool:
     return ((get_env("LEAN_SERVER_PROFILE", "throughput") or "throughput") if profile is None else profile).strip().lower() in REPRO_PROFILES
 
 
+def is_bwrap_requested() -> bool:
+    return (
+        (get_env("LEAN_SERVER_USE_BWRAP", "0") or "").strip().lower() in ("1", "true", "yes", "on")
+        or (get_env("LEAN_SERVER_SANDBOX_MODE", "") or "").strip().lower() == "bwrap"
+        or (get_env("SANDBOX_MODE", "") or "").strip().lower() == "bwrap"
+    )
+
+
 def close_fd(fd: int | None) -> None:
     if fd is not None:
         try:

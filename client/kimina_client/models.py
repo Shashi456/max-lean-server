@@ -18,7 +18,7 @@ else:
 from pydantic import BaseModel, Field, StrictInt, StrictStr, model_validator
 
 logger = logging.getLogger("kimina-client")
-_SORRY_WARN_TEXTS = ("declaration uses 'sorry'", "declaration uses `sorry`", "using '#exit' to interrupt Lean", "using 'exit' to interrupt Lean")
+_SORRY_WARN_TEXTS = ("declaration uses 'sorry'", "declaration uses `sorry`", "declaration uses \u2018sorry\u2019", "using '#exit' to interrupt Lean", "using 'exit' to interrupt Lean")
 _KNOWN_NON_ERROR_SEVERITIES = frozenset({"info", "information", "warning", "trace"})
 _RETRYABLE_OUTCOME_KINDS = frozenset({"queue_timeout", "overloaded", "worker_crash", "protocol_error", "shutting_down"})
 
@@ -180,9 +180,9 @@ class Diagnostics(TypedDict, total=False):
     cpu_max: float
     cpu_ms: float
     memory_max: float
-    heartbeats: int
-    prefix_reused_cmds: int
-    failure_goals_status: str
+    heartbeats: int | None
+    prefix_reused_cmds: int | None
+    failure_goals_status: str | None
 
 
 class CommandResponse(TypedDict):
@@ -212,7 +212,8 @@ def is_error(response: CommandResponse | Error) -> bool:
 
 def has_sorry(response: CommandResponse | Error) -> bool:
     return bool(response.get("sorries")) or any(
-        any(w in str(m.get("data") or "") for w in _SORRY_WARN_TEXTS)
+        str(m.get("severity") or "").strip().lower() == "warning"
+        and any(w in str(m.get("data") or "") for w in _SORRY_WARN_TEXTS)
         for m in (response.get("messages") or []) if isinstance(m, dict)
     )
 

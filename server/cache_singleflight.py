@@ -16,7 +16,7 @@ from .settings import LeanExecTimeoutError, QueueTimeoutError, dumps_bytes, is_v
 
 SEMANTICS_VERSION = 4
 _VOLATILE_KEYS = ("id", "custom_id", "diagnostics", "repl_uuid", "time")
-_SORRY_WARN_SNIPPETS = ("declaration uses 'sorry'", "declaration uses `sorry`", "using '#exit' to interrupt Lean", "using 'exit' to interrupt Lean")
+_SORRY_WARN_SNIPPETS = ("declaration uses 'sorry'", "declaration uses `sorry`", "declaration uses \u2018sorry\u2019", "using '#exit' to interrupt Lean", "using 'exit' to interrupt Lean")
 _KNOWN_NON_ERROR_SEVERITIES = frozenset({"info", "information", "warning", "trace"})
 _STAT_KEYS = ("hits", "misses", "singleflight_coalesced", "singleflight_cancelled", "bypassed", "ineligible", "oversized_skipped", "stale_gen_skipped", "stores", "evictions", "uncacheable_errors", "timeout_budget_rejected")
 
@@ -42,7 +42,7 @@ def summarize_lean_payload(payload: dict[str, Any]) -> tuple[bool, int]:
         else:
             if (sev := str(m.get("severity") or "").strip().lower()) == "error" or sev not in _KNOWN_NON_ERROR_SEVERITIES:
                 has_err = True
-            if any(w in str(m.get("data") or "") for w in _SORRY_WARN_SNIPPETS):
+            elif sev == "warning" and any(w in str(m.get("data") or "") for w in _SORRY_WARN_SNIPPETS):
                 has_sorry_warn = True
     sorry_cnt = len(sorries) if isinstance(sorries := payload.get("sorries"), list) else 0
     return has_err, (1 if (sorry_cnt == 0 and has_sorry_warn) else sorry_cnt)
@@ -128,6 +128,7 @@ class InflightFlight:
     total_waiters: int = 1
     cancelled: bool = False
     timed_out_waiters: int = 0
+    shared: bool = False
 
     def mark_executing(self) -> None:
         if not self.exec_started.is_set():
@@ -220,13 +221,24 @@ class VerificationCacheSingleflight:
             return apply_line_offset(loads_bytes(raw or dumps_bytes(clean)) if (clone or clean is None) else clean, header_line_count), status
 
         async def _call_direct() -> RawVerifyOutcome:
-            return await compute_fn(InflightFlight(key=key, generation=self.generation)) if pass_flight else await asyncio.wait_for(compute_fn(), timeout=eff_to)
+            if pass_flight:
+                return await compute_fn(InflightFlight(key=key, generation=self.generation, shared=False))
+            direct_to = eff_to
+            if wall_deadline is not None:
+                if (rem_d := wall_deadline - time.monotonic()) <= 0.0:
+                    raise QueueTimeoutError("Request deadline expired before Lean execution")
+                direct_to = min(direct_to, rem_d)
+            return await asyncio.wait_for(compute_fn(), timeout=direct_to)
+
+        def _finish_direct(res_d: RawVerifyOutcome) -> tuple[Any, str]:
+            if raw_ok and res_d.is_cacheable:
+                return _finish(*self._prepare_and_store(key, res_d, False), "BYPASS")
+            return _finish(res_d.payload, None, False, 0, False, res_d.exec_s, res_d.positions_shifted, _extract_heartbeats(res_d.payload, res_d.diagnostics), res_d.diagnostics, "BYPASS")
 
         if bypass_cache or not self.enabled or not eligible:
             self.stats.bypassed += int(bypass_cache or not self.enabled)
             self.stats.ineligible += int(not (bypass_cache or not self.enabled))
-            res_d = await _call_direct()
-            return _finish(*self._prepare_and_store(key, res_d, False), "BYPASS") if (raw_ok and res_d.is_cacheable) else _finish(res_d.payload, None, False, 0, False, res_d.exec_s, res_d.positions_shifted, _extract_heartbeats(res_d.payload), res_d.diagnostics, "BYPASS")
+            return _finish_direct(await _call_direct())
 
         if self.cache_enabled and (cached := self._lru.get(key)) is not None:
             raw_b, has_err, sorry_cnt, cached_exec_s, cached_shifted, cached_hb = cached
@@ -249,10 +261,10 @@ class VerificationCacheSingleflight:
             self.stats.singleflight_coalesced += 1
         elif (flight is None and len(self._inflight) >= self.max_inflight_keys) or (live and flight is not None and flight.active_waiters >= self.max_waiters_per_key):
             self.stats.ineligible += 1
-            return apply_line_offset((await _call_direct()).payload, header_line_count), "BYPASS"
+            return _finish_direct(await _call_direct())
         else:
             self.stats.misses += 1
-            status, f_gen, holder = "MISS", self.generation, InflightFlight(key=key, generation=self.generation)
+            status, f_gen, holder = "MISS", self.generation, InflightFlight(key=key, generation=self.generation, shared=True)
             if not pass_flight:
                 holder.mark_executing()
 
