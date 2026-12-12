@@ -361,24 +361,19 @@ fn is_ident_word_char(ch: char) -> bool {
 
 pub fn strip_lean_comments_and_strings(text: &str) -> String {
     let (bytes, n) = (text.as_bytes(), text.len());
-    let (mut out, mut i, mut depth, mut interp_stack, mut prev_ch, mut prev_ident_bang) = (
-        String::with_capacity(n),
-        0usize,
-        0usize,
-        Vec::<usize>::new(),
-        None::<char>,
-        false,
-    );
+    let (mut out, mut i, mut depth, mut interp_stack, mut prev_ch, mut prev_ident_bang) =
+        (String::with_capacity(n), 0usize, 0usize, Vec::<usize>::new(), None::<char>, false);
 
     while i < n {
         if depth > 0 {
+            prev_ident_bang = false;
             if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'-' {
-                depth += 1; i += 2; prev_ch = Some('-'); prev_ident_bang = false;
+                depth += 1; i += 2; prev_ch = Some('-');
             } else if i + 1 < n && bytes[i] == b'-' && bytes[i + 1] == b'/' {
-                depth -= 1; i += 2; prev_ident_bang = false;
+                depth -= 1; i += 2;
                 if depth == 0 { out.push(' '); prev_ch = Some(' '); } else { prev_ch = Some('/'); }
             } else {
-                if bytes[i] == b'\n' { out.push('\n'); prev_ch = Some('\n'); prev_ident_bang = false; }
+                if bytes[i] == b'\n' { out.push('\n'); prev_ch = Some('\n'); }
                 i += 1;
             }
             continue;
@@ -392,9 +387,7 @@ pub fn strip_lean_comments_and_strings(text: &str) -> String {
                 i += ch.len_utf8();
                 if ch == '»' { break; }
             }
-            prev_ch = Some('»');
-            prev_ident_bang = false;
-            continue;
+            prev_ch = Some('»'); prev_ident_bang = false; continue;
         }
         if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'-' {
             depth = 1; i += 2; prev_ch = Some('-'); prev_ident_bang = false; continue;
@@ -431,10 +424,9 @@ pub fn strip_lean_comments_and_strings(text: &str) -> String {
             prev_ch = Some('\''); prev_ident_bang = false; continue;
         }
         if bytes[i] == b'"' {
-            let is_interp = prev_ident_bang;
+            let is_interp = std::mem::replace(&mut prev_ident_bang, false);
             out.push('"'); i += 1;
             consume_lean_str_segment(text, bytes, &mut i, &mut out, &mut interp_stack, &mut prev_ch, is_interp);
-            prev_ident_bang = false;
             continue;
         }
         if !interp_stack.is_empty() && bytes[i] == b'{' {
@@ -443,8 +435,7 @@ pub fn strip_lean_comments_and_strings(text: &str) -> String {
         }
         if !interp_stack.is_empty() && bytes[i] == b'}' {
             let closed = interp_stack.last_mut().map_or(false, |top| { *top = top.saturating_sub(1); *top == 0 });
-            i += 1;
-            prev_ident_bang = false;
+            i += 1; prev_ident_bang = false;
             if closed {
                 interp_stack.pop(); out.push(' ');
                 consume_lean_str_segment(text, bytes, &mut i, &mut out, &mut interp_stack, &mut prev_ch, true);
@@ -551,17 +542,9 @@ pub fn inject_options_into_whole_file(
         } else {
             0
         };
-        let pref = if last_line.bytes().all(|b| b == b' ') {
-            raw_hdr[..line_start].to_string()
-        } else {
-            raw_hdr.to_string()
-        };
-        let suff = if col_off > 0 {
-            format!("{}{tail_after}", " ".repeat(col_off))
-        } else {
-            tail_after.to_string()
-        };
-        (pref, suff)
+        let pref = if last_line.bytes().all(|b| b == b' ') { &raw_hdr[..line_start] } else { raw_hdr };
+        let suff = if col_off > 0 { format!("{}{tail_after}", " ".repeat(col_off)) } else { tail_after.to_string() };
+        (pref.to_string(), suff)
     } else {
         let lines: Vec<&str> = code.split_inclusive('\n').collect();
         let (mut insert_after, mut block_depth) = (0usize, 0usize);
@@ -643,13 +626,25 @@ pub fn parse_lakefile_toml_options(txt: &str) -> BTreeMap<String, OptionValue> {
     out
 }
 
+fn lake_lean_opt_regexes() -> &'static [(&'static str, Regex)] {
+    static RES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
+    RES.get_or_init(|| {
+        LAKE_LEAN_OPTIONS
+            .iter()
+            .map(|&name| {
+                let esc = regex::escape(name);
+                let pat = format!(r"(?:`{esc}\s*,\s*(?:(?:[A-Za-z0-9_.]*\.)?ofBool\s+)?|{esc}\s*=\s*)(true|false)\b");
+                (name, Regex::new(&pat).expect("valid lake option regex"))
+            })
+            .collect()
+    })
+}
+
 pub fn parse_lakefile_lean_src_options(txt: &str) -> BTreeMap<String, OptionValue> {
     let mut out = BTreeMap::new();
     let stripped = strip_lean_comments_and_strings(txt);
-    for opt_name in LAKE_LEAN_OPTIONS {
-        let esc = regex::escape(opt_name);
-        let pat = format!(r"(?:`{esc}\s*,\s*(?:(?:[A-Za-z0-9_.]*\.)?ofBool\s+)?|{esc}\s*=\s*)(true|false)\b");
-        if let Some(m) = Regex::new(&pat).ok().and_then(|re| re.captures(&stripped)).and_then(|c| c.get(1)) {
+    for (opt_name, re) in lake_lean_opt_regexes() {
+        if let Some(m) = re.captures(&stripped).and_then(|c| c.get(1)) {
             out.insert((*opt_name).to_string(), OptionValue::Bool(m.as_str() == "true"));
         }
     }

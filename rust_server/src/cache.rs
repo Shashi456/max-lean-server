@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, watch};
 use tracing::warn;
 
-use crate::env_probe::{blake2b_bytes, hex_encode, now_unix_s, Blake2bHasher};
+use crate::env_probe::{blake2b_hex, now_unix_s, Blake2bHasher};
 use crate::lexer::strip_lean_comments_and_strings;
 
 pub const SEMANTICS_VERSION: u32 = 4;
@@ -25,9 +25,7 @@ const SORRY_WARN_SNIPPETS: &[&str] = &[
 ];
 
 const HEARTBEAT_ERR_SNIPPETS: &[&str] = &[
-    "deterministic timeout",
-    "(deterministic) timeout",
-    "maximum number of heartbeats",
+    "deterministic timeout", "(deterministic) timeout", "maximum number of heartbeats",
 ];
 
 fn effectful_command_re() -> &'static Regex {
@@ -51,8 +49,7 @@ fn effectful_command_re() -> &'static Regex {
 }
 
 pub fn is_effectful_or_tainted_command(code: &str) -> bool {
-    let stripped = strip_lean_comments_and_strings(code);
-    effectful_command_re().is_match(&stripped)
+    effectful_command_re().is_match(&strip_lean_comments_and_strings(code))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -90,15 +87,7 @@ impl OutcomeKind {
     }
 
     pub fn is_retryable(self) -> bool {
-        matches!(
-            self,
-            Self::QueueTimeout
-                | Self::Overloaded
-                | Self::WorkerCrash
-                | Self::ProtocolError
-                | Self::Cancelled
-                | Self::ShuttingDown
-        )
+        matches!(self, Self::QueueTimeout | Self::Overloaded | Self::WorkerCrash | Self::ProtocolError | Self::Cancelled | Self::ShuttingDown)
     }
 }
 
@@ -111,16 +100,13 @@ pub struct PayloadSummary {
 }
 
 impl PayloadSummary {
+    pub fn err() -> Self { Self { has_error: true, ..Default::default() } }
+
     pub fn classify_outcome(self) -> OutcomeKind {
-        if self.has_heartbeat_limit {
-            OutcomeKind::HeartbeatLimit
-        } else if self.has_error || !self.has_env {
-            OutcomeKind::LeanError
-        } else if self.sorry_count > 0 {
-            OutcomeKind::Sorry
-        } else {
-            OutcomeKind::Valid
-        }
+        if self.has_heartbeat_limit { OutcomeKind::HeartbeatLimit }
+        else if self.has_error || !self.has_env { OutcomeKind::LeanError }
+        else if self.sorry_count > 0 { OutcomeKind::Sorry }
+        else { OutcomeKind::Valid }
     }
 }
 
@@ -146,9 +132,9 @@ struct PayloadLite {
     dirty: bool,
 }
 
-fn contains_heartbeat_limit(s: &str) -> bool {
+fn contains_any_icase(s: &str, needles: &[&str]) -> bool {
     let low = s.to_ascii_lowercase();
-    HEARTBEAT_ERR_SNIPPETS.iter().any(|pat| low.contains(pat))
+    needles.iter().any(|pat| low.contains(pat))
 }
 
 pub fn validate_and_inspect_lean_payload(
@@ -175,29 +161,19 @@ pub fn validate_and_inspect_lean_payload(
     }
 
     let mut has_error = !has_env || msg_str_opt.is_some();
-    let mut has_heartbeat_limit = msg_str_opt.map_or(false, contains_heartbeat_limit);
+    let mut has_heartbeat_limit = msg_str_opt.map_or(false, |s| contains_any_icase(s, HEARTBEAT_ERR_SNIPPETS));
     let mut sorry_count = p.sorries.len();
     for m in &p.messages {
         if m.severity.eq_ignore_ascii_case("error") {
             has_error = true;
-            if !has_heartbeat_limit
-                && m.data.as_str().map_or(false, contains_heartbeat_limit)
-            {
+            if !has_heartbeat_limit && m.data.as_str().map_or(false, |d| contains_any_icase(d, HEARTBEAT_ERR_SNIPPETS)) {
                 has_heartbeat_limit = true;
             }
         } else if m.severity.eq_ignore_ascii_case("warning") {
-            if sorry_count == 0
-                && m.data.as_str().map_or(false, |d| {
-                    let low = d.to_ascii_lowercase();
-                    SORRY_WARN_SNIPPETS.iter().any(|pat| low.contains(pat))
-                })
-            {
+            if sorry_count == 0 && m.data.as_str().map_or(false, |d| contains_any_icase(d, SORRY_WARN_SNIPPETS)) {
                 sorry_count = 1;
             }
-        } else if !["info", "information", "trace"]
-            .iter()
-            .any(|s| m.severity.eq_ignore_ascii_case(s))
-        {
+        } else if !["info", "information", "trace"].iter().any(|s| m.severity.eq_ignore_ascii_case(s)) {
             has_error = true;
         }
     }
@@ -205,23 +181,13 @@ pub fn validate_and_inspect_lean_payload(
     let patched = msg_str_opt.filter(|_| p.messages.is_empty()).and_then(|msg_text| {
         let mut val: serde_json::Value = serde_json::from_slice(raw_json).ok()?;
         let obj = val.as_object_mut()?;
-        if obj.contains_key("messages") {
-            return None;
-        }
-        obj.insert(
-            "messages".to_string(),
-            serde_json::json!([{ "severity": "error", "data": msg_text }]),
-        );
+        if obj.contains_key("messages") { return None; }
+        obj.insert("messages".to_string(), serde_json::json!([{ "severity": "error", "data": msg_text }]));
         serde_json::to_vec(&val).ok()
     });
 
     Ok((
-        PayloadSummary {
-            has_error,
-            sorry_count,
-            has_env,
-            has_heartbeat_limit,
-        },
+        PayloadSummary { has_error, sorry_count, has_env, has_heartbeat_limit },
         msg_str_opt.is_none() && has_env,
         patched,
     ))
@@ -230,26 +196,16 @@ pub fn validate_and_inspect_lean_payload(
 pub fn summarize_lean_payload(raw_json: &[u8]) -> PayloadSummary {
     validate_and_inspect_lean_payload(raw_json)
         .map(|(sum, _, _)| sum)
-        .unwrap_or(PayloadSummary {
-            has_error: true,
-            sorry_count: 0,
-            has_env: false,
-            has_heartbeat_limit: false,
-        })
+        .unwrap_or_else(|_| PayloadSummary::err())
 }
 
 pub fn splice_json_object_field_f64(raw_obj: &[u8], key: &str, val: f64) -> Vec<u8> {
     let trimmed = raw_obj.trim_ascii();
-    let safe_val = if val.is_finite() {
-        (val * 1_000_000.0).round() / 1_000_000.0
-    } else {
-        0.0
-    };
+    let safe_val = if val.is_finite() { (val * 1_000_000.0).round() / 1_000_000.0 } else { 0.0 };
     let mut ryu_buf = ryu::Buffer::new();
     let num = ryu_buf.format_finite(safe_val);
     let is_obj = trimmed.len() >= 2 && trimmed[0] == b'{' && trimmed[trimmed.len() - 1] == b'}';
-    let mut out =
-        Vec::with_capacity(if is_obj { trimmed.len() } else { 2 } + key.len() + num.len() + 8);
+    let mut out = Vec::with_capacity(if is_obj { trimmed.len() } else { 2 } + key.len() + num.len() + 8);
     if is_obj {
         let inner = trimmed[1..trimmed.len() - 1].trim_ascii();
         out.extend_from_slice(&trimmed[..trimmed.len() - 1]);
@@ -267,24 +223,12 @@ pub fn splice_json_object_field_f64(raw_obj: &[u8], key: &str, val: f64) -> Vec<
 pub type CacheKey = [u8; 16];
 
 pub fn make_cache_key(
-    workspace_fp: &str,
-    routing_header_tag: &str,
-    line_aligned_body: &str,
-    infotree: Option<&str>,
-    import_policy: &str,
-    opts_cmd_key: &str,
-    extra_tags: &str,
+    workspace_fp: &str, routing_header_tag: &str, line_aligned_body: &str, infotree: Option<&str>,
+    import_policy: &str, opts_cmd_key: &str, extra_tags: &str,
 ) -> CacheKey {
     let mut h = Blake2bHasher::new(16);
     let sem_tag = format!("sem={SEMANTICS_VERSION}|pol={import_policy}|opts={opts_cmd_key}{extra_tags}");
-    for p in [
-        workspace_fp,
-        routing_header_tag,
-        line_aligned_body,
-        infotree.unwrap_or(""),
-        "0",
-        &sem_tag,
-    ] {
+    for p in [workspace_fp, routing_header_tag, line_aligned_body, infotree.unwrap_or(""), "0", &sem_tag] {
         h.update(&(p.len() as u64).to_le_bytes());
         h.update(p.as_bytes());
     }
@@ -295,19 +239,15 @@ pub fn make_cache_key(
 
 pub fn make_tenant_scope(auth_header: &str, tenant_tag: &str) -> String {
     let (a, t) = (auth_header.trim(), tenant_tag.trim());
-    if a.is_empty() && t.is_empty() {
-        return "local".to_string();
-    }
-    hex_encode(&blake2b_bytes(format!("{a}|{t}").as_bytes(), 8))
+    if a.is_empty() && t.is_empty() { return "local".to_string(); }
+    blake2b_hex(format!("{a}|{t}").as_bytes(), 8)
 }
 
 pub fn normalize_group_id(raw: &str) -> String {
     let g = raw.trim();
-    if g.chars().count() <= 96 {
-        return g.to_string();
-    }
+    if g.chars().count() <= 96 { return g.to_string(); }
     let prefix: String = g.chars().take(64).collect();
-    format!("{prefix}#{}", hex_encode(&blake2b_bytes(g.as_bytes(), 12)))
+    format!("{prefix}#{}", blake2b_hex(g.as_bytes(), 12))
 }
 
 #[derive(Debug, Clone)]
@@ -380,28 +320,19 @@ struct LruInner {
 
 impl LruInner {
     fn new(max_entries: usize, max_bytes: usize, max_entry_bytes: usize) -> Self {
-        Self {
-            max_entries: max_entries.max(1),
-            max_bytes: max_bytes.max(1024),
-            max_entry_bytes,
-            ..Default::default()
-        }
+        Self { max_entries: max_entries.max(1), max_bytes: max_bytes.max(1024), max_entry_bytes, ..Default::default() }
     }
 
     fn detach(&mut self, idx: usize) {
         let Some(n) = self.nodes[idx].as_mut() else { return };
         let (prev, next) = (n.prev.take(), n.next.take());
         if let Some(p) = prev {
-            if let Some(pn) = self.nodes[p].as_mut() {
-                pn.next = next;
-            }
+            if let Some(pn) = self.nodes[p].as_mut() { pn.next = next; }
         } else {
             self.head = next;
         }
         if let Some(nx) = next {
-            if let Some(nn) = self.nodes[nx].as_mut() {
-                nn.prev = prev;
-            }
+            if let Some(nn) = self.nodes[nx].as_mut() { nn.prev = prev; }
         } else {
             self.tail = prev;
         }
@@ -410,9 +341,7 @@ impl LruInner {
     fn push_back(&mut self, idx: usize) {
         let old_tail = self.tail.replace(idx);
         if let Some(t) = old_tail {
-            if let Some(tn) = self.nodes[t].as_mut() {
-                tn.next = Some(idx);
-            }
+            if let Some(tn) = self.nodes[t].as_mut() { tn.next = Some(idx); }
         } else {
             self.head = Some(idx);
         }
@@ -431,9 +360,7 @@ impl LruInner {
 
     fn put(&mut self, key: CacheKey, val: CachedValue) -> PutOutcome {
         let bsz = val.raw_response.len() + 80;
-        if bsz > self.max_entry_bytes {
-            return PutOutcome::SkippedOversized;
-        }
+        if bsz > self.max_entry_bytes { return PutOutcome::SkippedOversized; }
         if let Some(&idx) = self.map.get(&key) {
             self.detach(idx);
             if let Some(n) = self.nodes[idx].as_mut() {
@@ -483,6 +410,12 @@ pub enum FlightPhase {
     Abandoned,
 }
 
+impl FlightPhase {
+    fn is_terminal(&self) -> bool {
+        matches!(self, Self::Done(_) | Self::Failed(_) | Self::Abandoned)
+    }
+}
+
 struct FlightState {
     phase: FlightPhase,
     waiters: usize,
@@ -499,23 +432,18 @@ impl InflightFlight {
     fn new() -> Self {
         let (gen_tx, gen_rx) = watch::channel(0u64);
         Self {
-            state: Mutex::new(FlightState {
-                phase: FlightPhase::Spawning,
-                waiters: 1,
-                abort_handle: None,
-            }),
+            state: Mutex::new(FlightState { phase: FlightPhase::Spawning, waiters: 1, abort_handle: None }),
             gen_tx,
             gen_rx,
         }
     }
 
-    pub fn phase(&self) -> FlightPhase {
-        self.state.lock().phase.clone()
+    fn bump_gen(&self) {
+        let _ = self.gen_tx.send_modify(|g| *g = g.wrapping_add(1));
     }
 
-    pub fn subscribe(&self) -> watch::Receiver<u64> {
-        self.gen_rx.clone()
-    }
+    pub fn phase(&self) -> FlightPhase { self.state.lock().phase.clone() }
+    pub fn subscribe(&self) -> watch::Receiver<u64> { self.gen_rx.clone() }
 
     pub fn set_abort_handle(&self, handle: tokio::task::AbortHandle) {
         let mut st = self.state.lock();
@@ -527,7 +455,7 @@ impl InflightFlight {
         st.abort_handle = Some(handle);
         if matches!(st.phase, FlightPhase::Spawning) {
             st.phase = FlightPhase::Queued;
-            let _ = self.gen_tx.send_modify(|g| *g = g.wrapping_add(1));
+            self.bump_gen();
         }
     }
 
@@ -535,18 +463,13 @@ impl InflightFlight {
         let mut st = self.state.lock();
         if matches!(st.phase, FlightPhase::Spawning | FlightPhase::Queued) {
             st.phase = FlightPhase::Running { started: Instant::now() };
-            let _ = self.gen_tx.send_modify(|g| *g = g.wrapping_add(1));
+            self.bump_gen();
         }
     }
 
     fn try_add_waiter(&self) -> bool {
         let mut st = self.state.lock();
-        if st.waiters > 0
-            && !matches!(
-                st.phase,
-                FlightPhase::Done(_) | FlightPhase::Failed(_) | FlightPhase::Abandoned
-            )
-        {
+        if st.waiters > 0 && !st.phase.is_terminal() {
             st.waiters += 1;
             true
         } else {
@@ -557,22 +480,17 @@ impl InflightFlight {
     fn release_waiter(&self) -> bool {
         let mut st = self.state.lock();
         st.waiters = st.waiters.saturating_sub(1);
-        if st.waiters == 0 {
-            let abort_h = if !matches!(st.phase, FlightPhase::Done(_) | FlightPhase::Failed(_)) {
-                st.phase = FlightPhase::Abandoned;
-                let _ = self.gen_tx.send_modify(|g| *g = g.wrapping_add(1));
-                st.abort_handle.take()
-            } else {
-                None
-            };
-            drop(st);
-            if let Some(h) = abort_h {
-                h.abort();
-            }
-            true
+        if st.waiters > 0 { return false; }
+        let abort_h = if !matches!(st.phase, FlightPhase::Done(_) | FlightPhase::Failed(_)) {
+            st.phase = FlightPhase::Abandoned;
+            self.bump_gen();
+            st.abort_handle.take()
         } else {
-            false
-        }
+            None
+        };
+        drop(st);
+        if let Some(h) = abort_h { h.abort(); }
+        true
     }
 }
 
@@ -585,22 +503,16 @@ pub struct LeaderFlightGuard {
 
 impl Drop for LeaderFlightGuard {
     fn drop(&mut self) {
-        if self.completed {
-            return;
-        }
-        self.inflight_map
-            .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.flight));
+        if self.completed { return; }
+        self.inflight_map.remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.flight));
         let mut st = self.flight.state.lock();
-        if !matches!(
-            st.phase,
-            FlightPhase::Done(_) | FlightPhase::Failed(_) | FlightPhase::Abandoned
-        ) {
+        if !st.phase.is_terminal() {
             st.phase = FlightPhase::Failed(Arc::new(FlightOutcome::err(
                 "Singleflight leader terminated",
                 OutcomeKind::WorkerCrash,
                 0.0,
             )));
-            let _ = self.flight.gen_tx.send_modify(|g| *g = g.wrapping_add(1));
+            self.flight.bump_gen();
         }
     }
 }
@@ -613,28 +525,19 @@ pub struct WaiterGuard {
 }
 
 impl WaiterGuard {
-    pub fn flight(&self) -> &Arc<InflightFlight> {
-        &self.flight
-    }
+    pub fn flight(&self) -> &Arc<InflightFlight> { &self.flight }
 }
 
 impl Drop for WaiterGuard {
     fn drop(&mut self) {
-        if std::mem::replace(&mut self.released, true) {
-            return;
-        }
-        let flight = &self.flight;
+        if std::mem::replace(&mut self.released, true) { return; }
         let mut seen = false;
         let _ = self.inflight_map.remove_if(&self.key, |_, v| {
-            if !Arc::ptr_eq(v, flight) {
-                return false;
-            }
+            if !Arc::ptr_eq(v, &self.flight) { return false; }
             seen = true;
             v.release_waiter()
         });
-        if !seen {
-            let _ = flight.release_waiter();
-        }
+        if !seen { let _ = self.flight.release_waiter(); }
     }
 }
 
@@ -684,12 +587,7 @@ pub enum CacheLookup {
 }
 
 impl VerificationCacheSingleflight {
-    pub fn new(
-        max_entries: usize,
-        max_bytes: usize,
-        cache_enabled: bool,
-        singleflight_enabled: bool,
-    ) -> Self {
+    pub fn new(max_entries: usize, max_bytes: usize, cache_enabled: bool, singleflight_enabled: bool) -> Self {
         Self {
             lru: Mutex::new(LruInner::new(max_entries, max_bytes, 2 * 1024 * 1024)),
             inflight: Arc::new(DashMap::new()),
@@ -699,105 +597,61 @@ impl VerificationCacheSingleflight {
         }
     }
 
-    pub fn cache_enabled(&self) -> bool {
-        self.cache_enabled
-    }
-    pub fn singleflight_enabled(&self) -> bool {
-        self.singleflight_enabled
-    }
+    pub fn cache_enabled(&self) -> bool { self.cache_enabled }
+    pub fn singleflight_enabled(&self) -> bool { self.singleflight_enabled }
+    pub fn note_miss(&self) { self.c.misses.fetch_add(1, Ordering::Relaxed); }
+    pub fn note_bypass(&self) { self.c.bypasses.fetch_add(1, Ordering::Relaxed); }
 
     pub fn get_l1(&self, key: &CacheKey) -> Option<CachedValue> {
-        if !self.cache_enabled {
-            return None;
-        }
+        if !self.cache_enabled { return None; }
         let hit = self.lru.lock().get(key);
-        if hit.is_some() {
-            self.c.hits.fetch_add(1, Ordering::Relaxed);
-        }
+        if hit.is_some() { self.c.hits.fetch_add(1, Ordering::Relaxed); }
         hit
     }
 
-    pub fn note_miss(&self) {
-        self.c.misses.fetch_add(1, Ordering::Relaxed);
-    }
-
     pub fn store_l1(&self, key: CacheKey, outcome: &FlightOutcome) {
-        if !self.cache_enabled
-            || !outcome.cacheable
-            || outcome.cancelled
-            || outcome.error.is_some()
-            || outcome.failure_goals_truncated
+        if !self.cache_enabled || !outcome.cacheable || outcome.cancelled
+            || outcome.error.is_some() || outcome.failure_goals_truncated
         {
             return;
         }
-        let Some(raw) = &outcome.raw_response else {
-            return;
+        let Some(raw) = &outcome.raw_response else { return };
+        if !validate_and_inspect_lean_payload(raw).map_or(false, |(_, ok, _)| ok) { return; }
+        let exec_s = [outcome.exec_s, outcome.elapsed_s].into_iter().find(|&v| v.is_finite() && v > 0.0).unwrap_or(0.0);
+        let val = CachedValue {
+            raw_response: Arc::clone(raw),
+            summary: outcome.summary,
+            exec_s,
+            heartbeats: outcome.heartbeats,
+            positions_shifted: outcome.positions_shifted,
         };
-        if validate_and_inspect_lean_payload(raw).map_or(false, |(_, ok, _)| ok) {
-            let exec_s = if outcome.exec_s > 0.0 && outcome.exec_s.is_finite() {
-                outcome.exec_s
-            } else if outcome.elapsed_s.is_finite() && outcome.elapsed_s >= 0.0 {
-                outcome.elapsed_s
-            } else {
-                0.0
-            };
-            match self.lru.lock().put(
-                key,
-                CachedValue {
-                    raw_response: Arc::clone(raw),
-                    summary: outcome.summary,
-                    exec_s,
-                    heartbeats: outcome.heartbeats,
-                    positions_shifted: outcome.positions_shifted,
-                },
-            ) {
-                PutOutcome::Stored { evicted } => {
-                    self.c.stores.fetch_add(1, Ordering::Relaxed);
-                    if evicted > 0 {
-                        self.c.evictions.fetch_add(evicted as u64, Ordering::Relaxed);
-                    }
-                }
-                PutOutcome::SkippedOversized => {
-                    self.c.oversized_skips.fetch_add(1, Ordering::Relaxed);
-                }
+        match self.lru.lock().put(key, val) {
+            PutOutcome::Stored { evicted } => {
+                self.c.stores.fetch_add(1, Ordering::Relaxed);
+                if evicted > 0 { self.c.evictions.fetch_add(evicted as u64, Ordering::Relaxed); }
             }
+            PutOutcome::SkippedOversized => { self.c.oversized_skips.fetch_add(1, Ordering::Relaxed); }
         }
     }
 
     fn make_waiter(&self, key: CacheKey, flight: Arc<InflightFlight>) -> WaiterGuard {
-        WaiterGuard {
-            key,
-            flight,
-            inflight_map: Arc::clone(&self.inflight),
-            released: false,
-        }
+        WaiterGuard { key, flight, inflight_map: Arc::clone(&self.inflight), released: false }
     }
 
-    fn register_leader(
-        &self,
-        key: CacheKey,
-        put: impl FnOnce(Arc<InflightFlight>),
-    ) -> CacheLookup {
-        if let Some(hit) = self.get_l1(&key) {
-            return CacheLookup::Hit(hit);
-        }
+    fn register_leader(&self, key: CacheKey, put: impl FnOnce(Arc<InflightFlight>)) -> CacheLookup {
+        if let Some(hit) = self.get_l1(&key) { return CacheLookup::Hit(hit); }
         let flight = Arc::new(InflightFlight::new());
         put(Arc::clone(&flight));
         self.c.misses.fetch_add(1, Ordering::Relaxed);
         let leader = LeaderFlightGuard {
-            key,
-            flight: Arc::clone(&flight),
-            inflight_map: Arc::clone(&self.inflight),
-            completed: false,
+            key, flight: Arc::clone(&flight), inflight_map: Arc::clone(&self.inflight), completed: false,
         };
         let waiter = self.make_waiter(key, Arc::clone(&flight));
         CacheLookup::Leader(flight, leader, waiter)
     }
 
     pub fn lookup_or_register(&self, key: CacheKey) -> CacheLookup {
-        if let Some(hit) = self.get_l1(&key) {
-            return CacheLookup::Hit(hit);
-        }
+        if let Some(hit) = self.get_l1(&key) { return CacheLookup::Hit(hit); }
         match self.inflight.entry(key) {
             Entry::Occupied(mut occ) => {
                 let existing = Arc::clone(occ.get());
@@ -805,84 +659,39 @@ impl VerificationCacheSingleflight {
                     self.c.coalesced.fetch_add(1, Ordering::Relaxed);
                     return CacheLookup::Coalesced(self.make_waiter(key, existing));
                 }
-                self.register_leader(key, |f| {
-                    occ.insert(f);
-                })
+                self.register_leader(key, |f| { occ.insert(f); })
             }
-            Entry::Vacant(vac) => self.register_leader(key, |f| {
-                vac.insert(f);
-            }),
+            Entry::Vacant(vac) => self.register_leader(key, |f| { vac.insert(f); }),
         }
     }
 
-    pub fn finish_flight(
-        &self,
-        key: CacheKey,
-        mut leader_guard: LeaderFlightGuard,
-        outcome: Arc<FlightOutcome>,
-    ) {
+    pub fn finish_flight(&self, key: CacheKey, mut leader_guard: LeaderFlightGuard, outcome: Arc<FlightOutcome>) {
         leader_guard.completed = true;
-        let not_abandoned = {
-            let st = leader_guard.flight.state.lock();
-            !matches!(
-                st.phase,
-                FlightPhase::Abandoned | FlightPhase::Done(_) | FlightPhase::Failed(_)
-            )
-        };
-        if !not_abandoned {
-            return;
-        }
-        // Ownership fence: verify this flight still owns the inflight map entry BEFORE publishing to L1.
-        let owned = self
-            .inflight
-            .remove_if(&key, |_, v| Arc::ptr_eq(v, &leader_guard.flight))
-            .is_some();
-        if owned {
+        if leader_guard.flight.state.lock().phase.is_terminal() { return; }
+        // Ownership fence: confirm map entry still belongs to this flight before publishing to L1.
+        if self.inflight.remove_if(&key, |_, v| Arc::ptr_eq(v, &leader_guard.flight)).is_some() {
             self.store_l1(key, &outcome);
         }
         let mut st = leader_guard.flight.state.lock();
         if !matches!(st.phase, FlightPhase::Abandoned) {
             let ok = outcome.error.is_none() && !outcome.cancelled && outcome.cacheable;
-            st.phase = if ok {
-                FlightPhase::Done(outcome)
-            } else {
-                FlightPhase::Failed(outcome)
-            };
-            let _ = leader_guard
-                .flight
-                .gen_tx
-                .send_modify(|g| *g = g.wrapping_add(1));
+            st.phase = if ok { FlightPhase::Done(outcome) } else { FlightPhase::Failed(outcome) };
+            leader_guard.flight.bump_gen();
         }
-    }
-
-    pub fn note_bypass(&self) {
-        self.c.bypasses.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn stats(&self) -> CacheStats {
         let inflight = self.inflight.len();
         let g = self.lru.lock();
-        let (coalesced, bypassed) = (
-            self.c.coalesced.load(Ordering::Relaxed),
-            self.c.bypasses.load(Ordering::Relaxed),
-        );
+        let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let (coalesced, bypassed) = (load(&self.c.coalesced), load(&self.c.bypasses));
         CacheStats {
-            entries: g.cur_entries,
-            max_entries: g.max_entries,
-            bytes: g.cur_bytes,
-            max_bytes: g.max_bytes,
-            inflight,
-            hits: self.c.hits.load(Ordering::Relaxed),
-            misses: self.c.misses.load(Ordering::Relaxed),
-            coalesced,
-            singleflight_coalesced: coalesced,
-            bypasses: bypassed,
-            bypassed,
-            stores: self.c.stores.load(Ordering::Relaxed),
-            oversized_skips: self.c.oversized_skips.load(Ordering::Relaxed),
-            evictions: self.c.evictions.load(Ordering::Relaxed),
-            cache_enabled: self.cache_enabled,
-            singleflight_enabled: self.singleflight_enabled,
+            entries: g.cur_entries, max_entries: g.max_entries, bytes: g.cur_bytes, max_bytes: g.max_bytes,
+            inflight, hits: load(&self.c.hits), misses: load(&self.c.misses),
+            coalesced, singleflight_coalesced: coalesced, bypasses: bypassed, bypassed,
+            stores: load(&self.c.stores), oversized_skips: load(&self.c.oversized_skips),
+            evictions: load(&self.c.evictions),
+            cache_enabled: self.cache_enabled, singleflight_enabled: self.singleflight_enabled,
         }
     }
 }
@@ -922,53 +731,38 @@ impl RequestTraceRing {
         let write_errs = Arc::new(AtomicU64::new(0));
         let path = telemetry_jsonl_path.trim();
         let (tx_opt, thread_opt) = if !path.is_empty() {
-            let path = path.to_string();
-            let err_ctr = Arc::clone(&write_errs);
+            let (path, err_ctr) = (path.to_string(), Arc::clone(&write_errs));
             let (tx, mut rx) = mpsc::channel::<String>(4096);
             let handle = std::thread::spawn(move || {
                 let open_log = |p: &str| OpenOptions::new().create(true).append(true).open(p);
+                let log_err = |msg: &str, e: std::io::Error| {
+                    warn!(path = %path, error = %e, "{msg}");
+                    err_ctr.fetch_add(1, Ordering::Relaxed);
+                };
                 let mut file = match open_log(&path) {
                     Ok(f) => f,
-                    Err(e) => {
-                        warn!(path = %path, error = %e, "Failed to open telemetry JSONL log file");
-                        err_ctr.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
+                    Err(e) => { log_err("Failed to open telemetry JSONL log file", e); return; }
                 };
                 let mut cur_bytes = file.metadata().map_or(0, |m| m.len());
                 while let Some(line) = rx.blocking_recv() {
                     if max_file_bytes > 0 && cur_bytes >= max_file_bytes {
                         let _ = file.flush();
-                        let rotated = format!("{path}.1");
-                        if let Err(e) = fs::rename(&path, &rotated) {
-                            warn!(path = %path, error = %e, "Failed to rotate telemetry JSONL file");
-                            err_ctr.fetch_add(1, Ordering::Relaxed);
+                        if let Err(e) = fs::rename(&path, format!("{path}.1")) {
+                            log_err("Failed to rotate telemetry JSONL file", e);
                         } else {
                             match open_log(&path) {
-                                Ok(new_f) => {
-                                    file = new_f;
-                                    cur_bytes = 0;
-                                }
-                                Err(e) => {
-                                    warn!(path = %path, error = %e, "Failed to reopen rotated telemetry JSONL file");
-                                    err_ctr.fetch_add(1, Ordering::Relaxed);
-                                    return;
-                                }
+                                Ok(new_f) => { file = new_f; cur_bytes = 0; }
+                                Err(e) => { log_err("Failed to reopen rotated telemetry JSONL file", e); return; }
                             }
                         }
                     }
-                    let line_bytes = line.len() as u64 + 1;
                     if let Err(e) = writeln!(file, "{line}") {
-                        warn!(path = %path, error = %e, "Telemetry JSONL write error");
-                        err_ctr.fetch_add(1, Ordering::Relaxed);
+                        log_err("Telemetry JSONL write error", e);
                     } else {
-                        cur_bytes = cur_bytes.saturating_add(line_bytes);
+                        cur_bytes = cur_bytes.saturating_add(line.len() as u64 + 1);
                     }
                 }
-                if let Err(e) = file.flush() {
-                    warn!(path = %path, error = %e, "Telemetry JSONL flush error on shutdown");
-                    err_ctr.fetch_add(1, Ordering::Relaxed);
-                }
+                if let Err(e) = file.flush() { log_err("Telemetry JSONL flush error on shutdown", e); }
             });
             (Some(tx), Some(handle))
         } else {
@@ -985,11 +779,8 @@ impl RequestTraceRing {
     }
 
     pub fn record(&self, mut trace: RequestTrace) {
-        if trace.ts <= 0.0 {
-            trace.ts = now_unix_s();
-        }
-        let tx_opt = self.jsonl_tx.lock().clone();
-        if let Some(tx) = tx_opt {
+        if trace.ts <= 0.0 { trace.ts = now_unix_s(); }
+        if let Some(tx) = self.jsonl_tx.lock().clone() {
             if let Ok(line) = serde_json::to_string(&trace) {
                 if tx.try_send(line).is_err() {
                     self.dropped_traces_total.fetch_add(1, Ordering::Relaxed);
@@ -997,17 +788,13 @@ impl RequestTraceRing {
             }
         }
         let mut g = self.ring.lock();
-        if g.len() >= self.cap {
-            g.pop_front();
-        }
+        if g.len() >= self.cap { g.pop_front(); }
         g.push_back(trace);
     }
 
     pub fn flush_and_shutdown(&self) {
         self.jsonl_tx.lock().take();
-        if let Some(handle) = self.writer_thread.lock().take() {
-            let _ = handle.join();
-        }
+        if let Some(handle) = self.writer_thread.lock().take() { let _ = handle.join(); }
     }
 
     pub fn stats(&self) -> TraceStats {
@@ -1035,12 +822,8 @@ mod tests {
 
     #[test]
     fn test_splice_json_object_field_f64() {
-        let parsed: serde_json::Value = serde_json::from_slice(&splice_json_object_field_f64(
-            br#"{"env":0,"messages":[]}"#,
-            "time",
-            0.0123456,
-        ))
-        .unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&splice_json_object_field_f64(br#"{"env":0,"messages":[]}"#, "time", 0.0123456)).unwrap();
         assert_eq!(parsed["env"], 0);
         assert!((parsed["time"].as_f64().unwrap() - 0.012346).abs() < 1e-9);
         let parsed_e: serde_json::Value =
@@ -1050,15 +833,22 @@ mod tests {
 
     #[test]
     fn test_cache_key_determinism_and_comment_safe_nondet() {
-        assert!(is_effectful_or_tainted_command("def f := IO.monoMsNow"));
-        assert!(is_effectful_or_tainted_command("import Std\n#eval Std.Time.Timestamp.now"));
-        assert!(is_effectful_or_tainted_command("example : True := by\n  run_tac pure ()\n  trivial"));
-        assert!(is_effectful_or_tainted_command("run_meta pure ()"));
-        assert!(is_effectful_or_tainted_command("def t := Task.spawn fun () => ()"));
-        assert!(!is_effectful_or_tainted_command("theorem t : 1 = 1 := rfl"));
-        assert!(!is_effectful_or_tainted_command("-- #eval IO.sleep unsafe\ntheorem t : 1 = 1 := rfl"));
-        assert!(!is_effectful_or_tainted_command("/- Task.spawn run_tac -/\ntheorem t : 1 = 1 := rfl"));
-
+        for s in [
+            "def f := IO.monoMsNow",
+            "import Std\n#eval Std.Time.Timestamp.now",
+            "example : True := by\n  run_tac pure ()\n  trivial",
+            "run_meta pure ()",
+            "def t := Task.spawn fun () => ()",
+        ] {
+            assert!(is_effectful_or_tainted_command(s));
+        }
+        for s in [
+            "theorem t : 1 = 1 := rfl",
+            "-- #eval IO.sleep unsafe\ntheorem t : 1 = 1 := rfl",
+            "/- Task.spawn run_tac -/\ntheorem t : 1 = 1 := rfl",
+        ] {
+            assert!(!is_effectful_or_tainted_command(s));
+        }
         let k1 = make_cache_key("ws1", "cached_header:import Mathlib", "\ntheorem t : True := trivial", None, "exact", "", "");
         let k2 = make_cache_key("ws1", "cached_header:import Mathlib", "\ntheorem t : True := trivial", None, "exact", "", "");
         let k3 = make_cache_key("ws1", "cached_header:import Mathlib", "\ntheorem t : True := trivial", Some("full"), "exact", "", "");
@@ -1070,33 +860,24 @@ mod tests {
     fn test_lru_eviction_and_exec_s_budget_metadata() {
         let mut lru = LruInner::new(2, 1024, 512);
         let v = |b: &[u8], exec_s: f64| CachedValue {
-            raw_response: Arc::new(b.to_vec()),
-            summary: PayloadSummary::default(),
-            exec_s,
-            heartbeats: Some(1234),
-            positions_shifted: false,
+            raw_response: Arc::new(b.to_vec()), summary: PayloadSummary::default(),
+            exec_s, heartbeats: Some(1234), positions_shifted: false,
         };
         let (k1, k2, k3, k4) = ([1u8; 16], [2u8; 16], [3u8; 16], [4u8; 16]);
         assert_eq!(lru.put(k1, v(b"{\"env\":0}", 12.5)), PutOutcome::Stored { evicted: 0 });
         assert_eq!(lru.put(k2, v(b"{\"env\":1}", 1.0)), PutOutcome::Stored { evicted: 0 });
         let hit1 = lru.get(&k1).unwrap();
-        assert!((hit1.exec_s - 12.5).abs() < 1e-9);
-        assert_eq!(hit1.heartbeats, Some(1234));
+        assert!((hit1.exec_s - 12.5).abs() < 1e-9 && hit1.heartbeats == Some(1234));
         assert_eq!(lru.put(k3, v(b"{\"env\":2}", 2.0)), PutOutcome::Stored { evicted: 1 });
         assert!(lru.get(&k2).is_none() && lru.get(&k1).is_some() && lru.get(&k3).is_some());
-        let big = vec![b'x'; 600];
-        assert_eq!(lru.put(k4, v(&big, 0.1)), PutOutcome::SkippedOversized);
+        assert_eq!(lru.put(k4, v(&vec![b'x'; 600], 0.1)), PutOutcome::SkippedOversized);
 
         let cache = VerificationCacheSingleflight::new(16, 4096, true, true);
-        let huge_payload = format!(
-            "{{\"env\":0,\"messages\":[{{\"severity\":\"info\",\"data\":\"{}\"}}]}}",
-            "a".repeat(3 * 1024 * 1024)
-        );
+        let huge = format!("{{\"env\":0,\"messages\":[{{\"severity\":\"info\",\"data\":\"{}\"}}]}}", "a".repeat(3 * 1024 * 1024));
         let out = FlightOutcome {
-            raw_response: Some(Arc::new(huge_payload.into_bytes())),
-            summary: PayloadSummary { has_error: false, sorry_count: 0, has_env: true, has_heartbeat_limit: false },
-            cacheable: true,
-            ..Default::default()
+            raw_response: Some(Arc::new(huge.into_bytes())),
+            summary: PayloadSummary { has_env: true, ..Default::default() },
+            cacheable: true, ..Default::default()
         };
         cache.store_l1(k4, &out);
         let st = cache.stats();
@@ -1111,14 +892,11 @@ mod tests {
             CacheLookup::Leader(f, l, w) => (f, l, w),
             _ => panic!("expected leader"),
         };
-        // All waiters drop -> flight becomes Abandoned and is evicted from inflight map.
         drop(waiter1);
         let out = Arc::new(FlightOutcome {
             raw_response: Some(Arc::new(br#"{"env":0,"messages":[]}"#.to_vec())),
-            summary: PayloadSummary { has_error: false, sorry_count: 0, has_env: true, has_heartbeat_limit: false },
-            exec_s: 0.2,
-            cacheable: true,
-            ..Default::default()
+            summary: PayloadSummary { has_env: true, ..Default::default() },
+            exec_s: 0.2, cacheable: true, ..Default::default()
         });
         cache.finish_flight(key, leader1, out);
         assert!(cache.get_l1(&key).is_none());
@@ -1126,35 +904,22 @@ mod tests {
 
     #[test]
     fn test_trace_ring_jsonl_flush_and_rotation() {
-        let dir = std::env::temp_dir().join(format!(
-            "max_lean_trace_test_{}_{}",
-            std::process::id(),
-            crate::env_probe::random_hex(4)
-        ));
+        let dir = std::env::temp_dir().join(format!("max_lean_trace_test_{}_{}", std::process::id(), crate::env_probe::random_hex(4)));
         fs::create_dir_all(&dir).unwrap();
         let log_path = dir.join("traces.jsonl");
         let ring = RequestTraceRing::new(64, log_path.to_str().unwrap(), 120);
         for i in 0..4 {
             ring.record(RequestTrace {
-                ts: 1.0 + i as f64,
-                snippet_id: format!("s{i}"),
-                route: "/api/check".to_string(),
-                cache_status: "MISS".to_string(),
-                outcome_kind: OutcomeKind::Valid,
-                duration_ms: 5.0,
-                has_error: false,
-                sorries: 0,
-                cancelled: false,
-                error: None,
+                ts: 1.0 + i as f64, snippet_id: format!("s{i}"), route: "/api/check".to_string(),
+                cache_status: "MISS".to_string(), outcome_kind: OutcomeKind::Valid,
+                duration_ms: 5.0, has_error: false, sorries: 0, cancelled: false, error: None,
             });
         }
         ring.flush_and_shutdown();
         let st = ring.stats();
         assert_eq!((st.dropped_traces_total, st.write_errors_total), (0, 0));
-        assert!(log_path.is_file());
-        assert!(dir.join("traces.jsonl.1").is_file());
+        assert!(log_path.is_file() && dir.join("traces.jsonl.1").is_file());
 
-        // Bad path increments write_errors_total instead of failing silently.
         let bad_ring = RequestTraceRing::new(64, dir.to_str().unwrap(), 1024);
         bad_ring.flush_and_shutdown();
         assert!(bad_ring.stats().write_errors_total >= 1);

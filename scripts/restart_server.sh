@@ -64,6 +64,8 @@ else
 
   cd "$REPO_DIR"
   printf '\n=== restart %s (runtime=%s port=%s) ===\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$RUNTIME" "$PORT" >> "$LOG_FILE"
+  LAUNCH_CMD=("$VENV_PY" -m server)
+  [ "$RUNTIME" = "rust" ] && LAUNCH_CMD=("$RUST_BIN")
   if command -v systemd-run >/dev/null 2>&1 && [ -f /etc/systemd/system/kimina-lean.slice ]; then
     $SUDO systemctl reset-failed "${UNIT_NAME}.service" 2>/dev/null || true
     COMMON_PROPS=(
@@ -86,22 +88,13 @@ else
       --property="KillSignal=SIGTERM"
       --property="TimeoutStopSec=120"
     )
-    if [ "$RUNTIME" = "rust" ]; then
-      $SUDO systemd-run "${COMMON_PROPS[@]}" \
-        /bin/bash -c 'exec "$1" >> "$2" 2>&1' _ "$RUST_BIN" "$LOG_FILE" >/dev/null
-    else
-      $SUDO systemd-run "${COMMON_PROPS[@]}" \
-        /bin/bash -c 'exec "$1" -m server >> "$2" 2>&1' _ "$VENV_PY" "$LOG_FILE" >/dev/null
-    fi
+    $SUDO systemd-run "${COMMON_PROPS[@]}" \
+      /bin/bash -c 'log="$1"; shift; exec "$@" >> "$log" 2>&1' _ "$LOG_FILE" "${LAUNCH_CMD[@]}" >/dev/null
     sleep 0.2
     systemctl show -p MainPID --value "${UNIT_NAME}.service" > "$PID_FILE"
   else
     ulimit -n 65536 2>/dev/null || true
-    if [ "$RUNTIME" = "rust" ]; then
-      nohup "$RUST_BIN" >> "$LOG_FILE" 2>&1 < /dev/null &
-    else
-      nohup "$VENV_PY" -m server >> "$LOG_FILE" 2>&1 < /dev/null &
-    fi
+    nohup "${LAUNCH_CMD[@]}" >> "$LOG_FILE" 2>&1 < /dev/null &
     echo $! > "$PID_FILE"
   fi
 fi

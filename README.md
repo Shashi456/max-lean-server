@@ -142,7 +142,7 @@ Compiles the 15-root Mathlib tactic closure (`984` C-level modules, `~18 s` on 3
   --opt-flags "-O3 -march=native" \
   --jobs 32 --benchmark-ab
 
-# Enable in .env (automatically disabled under LEAN_SERVER_PROFILE=repro; fail-soft if missing):
+# Auto-discovered by default (LEAN_SERVER_NATIVE_TACTICS=auto; disabled under repro), or pin explicitly in .env:
 echo "LEAN_SERVER_PRECOMPILED_SO=$(ls -1t native_tactics/libmathlib_tactics_*.so | head -n1)" >> .env
 ```
 
@@ -398,7 +398,7 @@ Copy [`.env.example`](.env.example) to `.env` to configure either the Python or 
 | `LEAN_SERVER_HEADER_ALIAS` | `mathlib-first-closure` | Set `exact` or `off` to disable `Mathlib`-first transitive closure aliasing. |
 | `LEAN_SERVER_CACHE_ENABLED` / `LEAN_SERVER_SINGLEFLIGHT` | `1` / `1` | Independently toggle L1 result caching and in-flight request coalescing (`X-Bypass-Cache: 1` per request). |
 | `LEAN_SERVER_API_KEY` | unset | Constant-time Bearer token auth (**required** whenever exposing off `127.0.0.1`). |
-| `LEAN_SERVER_USE_BWRAP` | `0` | Set `1` to wrap every worker subprocess in a `bubblewrap` network/filesystem sandbox (supported by both Python and Rust; Rust also accepts `LEAN_SERVER_SANDBOX_MODE=bwrap`). |
+| `LEAN_SERVER_USE_BWRAP` | `0` | Set `1` (or `LEAN_SERVER_SANDBOX_MODE=bwrap`) to wrap every worker subprocess in a `bubblewrap` network/filesystem sandbox (supported by both Python and Rust). |
 
 ---
 

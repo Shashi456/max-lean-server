@@ -18,23 +18,19 @@ SEMANTICS_VERSION = 4
 _VOLATILE_KEYS = ("id", "custom_id", "diagnostics", "repl_uuid", "time")
 _SORRY_WARN_SNIPPETS = ("declaration uses 'sorry'", "declaration uses `sorry`", "using '#exit' to interrupt Lean", "using 'exit' to interrupt Lean")
 _KNOWN_NON_ERROR_SEVERITIES = frozenset({"info", "information", "warning", "trace"})
-_STAT_KEYS = (
-    "hits", "misses", "singleflight_coalesced", "singleflight_cancelled", "bypassed",
-    "ineligible", "oversized_skipped", "stale_gen_skipped", "stores", "evictions",
-    "uncacheable_errors", "timeout_budget_rejected",
-)
+_STAT_KEYS = ("hits", "misses", "singleflight_coalesced", "singleflight_cancelled", "bypassed", "ineligible", "oversized_skipped", "stale_gen_skipped", "stores", "evictions", "uncacheable_errors", "timeout_budget_rejected")
 
 
 class FlightState(str, Enum):
-    QUEUED = "queued"
-    EXECUTING = "executing"
-    COMPLETED = "completed"
-    CANCELLING = "cancelling"
-    ABORTED = "aborted"
+    QUEUED, EXECUTING, COMPLETED, CANCELLING, ABORTED = "queued", "executing", "completed", "cancelling", "aborted"
 
 
 def is_deterministic_for_cache(code: str) -> bool:
     return not has_command_side_effects(code)
+
+
+def _extract_heartbeats(payload: Any, diag: dict[str, Any] | None = None) -> int | None:
+    return next((int(src["heartbeats"]) for src in (payload, diag) if isinstance(src, dict) and isinstance(src.get("heartbeats"), int)), None)
 
 
 def summarize_lean_payload(payload: dict[str, Any]) -> tuple[bool, int]:
@@ -63,12 +59,7 @@ def build_batch_trace_event(*, endpoint: str, results: list[dict[str, Any]], cac
         elif isinstance(resp := item.get("response"), dict):
             has_err, s_cnt = summarize_lean_payload(resp)
             err_cnt, sorry_cnt = err_cnt + int(has_err), sorry_cnt + s_cnt
-    return {
-        "ts": round(time.time(), 4), "endpoint": endpoint, "batch_size": len(results), "wall_ms": round(wall_ms, 3), "lean_exec_ms": round(lean_exec_ms, 3),
-        "cache_status": cache_status, "bypass_cache": bypass_cache, "import_policy": import_policy, "promoted": promoted_cnt, "timeout_s": timeout_s,
-        "infotree": getattr(infotree, "value", str(infotree)) if infotree is not None else None, "errors": err_cnt, "sorries": sorry_cnt,
-        "lean_version": lean_version, "fingerprint": fingerprint,
-    }
+    return {"ts": round(time.time(), 4), "endpoint": endpoint, "batch_size": len(results), "wall_ms": round(wall_ms, 3), "lean_exec_ms": round(lean_exec_ms, 3), "cache_status": cache_status, "bypass_cache": bypass_cache, "import_policy": import_policy, "promoted": promoted_cnt, "timeout_s": timeout_s, "infotree": getattr(infotree, "value", str(infotree)) if infotree is not None else None, "errors": err_cnt, "sorries": sorry_cnt, "lean_version": lean_version, "fingerprint": fingerprint}
 
 
 def make_cache_key(workspace_fingerprint: str, canonical_header: str, body: str, infotree_type: str | None = None, all_tactics: bool = False, extra_options: str = "") -> bytes:
@@ -159,12 +150,9 @@ class VerificationCacheSingleflight:
         self.stats: Any = SimpleNamespace(**dict.fromkeys(_STAT_KEYS, 0))
 
     @property
-    def enabled(self) -> bool:
-        return self.cache_enabled or self.singleflight_enabled
-
+    def enabled(self) -> bool: return self.cache_enabled or self.singleflight_enabled
     @enabled.setter
-    def enabled(self, val: bool) -> None:
-        self.cache_enabled = self.singleflight_enabled = bool(val)
+    def enabled(self, val: bool) -> None: self.cache_enabled = self.singleflight_enabled = bool(val)
 
     def clear(self) -> None:
         self.generation, self.current_bytes = self.generation + 1, 0
@@ -174,15 +162,13 @@ class VerificationCacheSingleflight:
     async def close_and_join(self, timeout: float = 5.0) -> None:
         self.generation, self.current_bytes = self.generation + 1, 0
         self._lru.clear()
-        tasks: list[asyncio.Task[Any]] = []
+        tasks = []
         for flight in list(self._inflight.values()):
-            flight.cancelled = True
-            flight.state = FlightState.ABORTED
+            flight.cancelled, flight.state = True, FlightState.ABORTED
             if flight.task is not None:
                 tasks.append(flight.task)
         self._inflight.clear()
-        tasks.extend(self._cancelling_tasks)
-        uniq = list(dict.fromkeys(tasks))
+        uniq = list(dict.fromkeys([*tasks, *self._cancelling_tasks]))
         for t in uniq:
             if not t.done():
                 t.cancel()
@@ -194,26 +180,11 @@ class VerificationCacheSingleflight:
         self._cancelling_tasks.clear()
 
     def get_stats(self) -> dict[str, int]:
-        return {
-            **vars(self.stats),
-            "entries": len(self._lru),
-            "bytes": self.current_bytes,
-            "inflight_keys": len(self._inflight),
-            "cancelling_tasks": len(self._cancelling_tasks),
-            "generation": self.generation,
-            "cache_enabled": int(self.cache_enabled),
-            "singleflight_enabled": int(self.singleflight_enabled),
-        }
+        return {**vars(self.stats), "entries": len(self._lru), "bytes": self.current_bytes, "inflight_keys": len(self._inflight), "cancelling_tasks": len(self._cancelling_tasks), "generation": self.generation, "cache_enabled": int(self.cache_enabled), "singleflight_enabled": int(self.singleflight_enabled)}
 
     def _prepare_and_store(self, key: bytes, res: RawVerifyOutcome, can_store: bool) -> _PrepTuple:
-        exec_s = max(0.0, float(res.exec_s))
-        pos_shifted = bool(res.positions_shifted)
-        diag = res.diagnostics
-        hb: int | None = None
-        if isinstance(res.payload, dict) and isinstance(res.payload.get("heartbeats"), int):
-            hb = int(res.payload["heartbeats"])
-        elif isinstance(diag, dict) and isinstance(diag.get("heartbeats"), int):
-            hb = int(diag["heartbeats"])
+        exec_s, pos_shifted, diag = max(0.0, float(res.exec_s)), bool(res.positions_shifted), res.diagnostics
+        hb = _extract_heartbeats(res.payload, diag)
         if not res.is_cacheable:
             self.stats.uncacheable_errors += 1
             return res.payload, None, True, 0, False, exec_s, pos_shifted, hb, diag
@@ -238,49 +209,24 @@ class VerificationCacheSingleflight:
                         self.stats.evictions += 1
         return clean, raw, has_err, sorry_cnt, True, exec_s, pos_shifted, hb, diag
 
-    async def execute(
-        self,
-        *,
-        key: bytes,
-        header_line_count: int = 0,
-        timeout: float | None,
-        bypass_cache: bool,
-        eligible: bool = True,
-        return_raw_bytes: bool = False,
-        queue_timeout: float | None = None,
-        wall_deadline: float | None = None,
-        compute_fn: Callable[..., Awaitable[RawVerifyOutcome]],
-        pass_flight: bool = False,
-        out_meta: FlightMeta | None = None,
-    ) -> tuple[Any, str]:
-        eff_to = min(timeout, self.server_max_timeout) if timeout is not None else self.server_max_timeout
-        raw_ok = return_raw_bytes and header_line_count == 0
+    async def execute(self, *, key: bytes, header_line_count: int = 0, timeout: float | None, bypass_cache: bool, eligible: bool = True, return_raw_bytes: bool = False, queue_timeout: float | None = None, wall_deadline: float | None = None, compute_fn: Callable[..., Awaitable[RawVerifyOutcome]], pass_flight: bool = False, out_meta: FlightMeta | None = None) -> tuple[Any, str]:
+        eff_to, raw_ok = (min(timeout, self.server_max_timeout) if timeout is not None else self.server_max_timeout), (return_raw_bytes and header_line_count == 0)
 
-        def _fill_meta(exec_s: float, pos_shifted: bool, hb: int | None, diag: dict[str, Any] | None) -> None:
+        def _finish(clean: dict[str, Any] | None, raw: bytes | None, has_err: bool, sorry_cnt: int, cacheable: bool, exec_s: float, pos_shifted: bool, hb: int | None, diag: dict[str, Any] | None, status: str, *, clone: bool = False) -> tuple[Any, str]:
             if out_meta is not None:
-                out_meta.exec_s = exec_s
-                out_meta.positions_shifted = pos_shifted
-                out_meta.heartbeats = hb
-                out_meta.diagnostics = diag
+                out_meta.exec_s, out_meta.positions_shifted, out_meta.heartbeats, out_meta.diagnostics = exec_s, pos_shifted, hb, diag
+            if raw_ok and cacheable and raw is not None:
+                return CachedRawResult(raw, has_err, sorry_cnt, exec_s, pos_shifted, hb, diag), status
+            return apply_line_offset(loads_bytes(raw or dumps_bytes(clean)) if (clone or clean is None) else clean, header_line_count), status
 
         async def _call_direct() -> RawVerifyOutcome:
-            if pass_flight:
-                detached = InflightFlight(key=key, generation=self.generation)
-                return await compute_fn(detached)
-            return await asyncio.wait_for(compute_fn(), timeout=eff_to)
+            return await compute_fn(InflightFlight(key=key, generation=self.generation)) if pass_flight else await asyncio.wait_for(compute_fn(), timeout=eff_to)
 
         if bypass_cache or not self.enabled or not eligible:
             self.stats.bypassed += int(bypass_cache or not self.enabled)
             self.stats.ineligible += int(not (bypass_cache or not self.enabled))
-            res_direct = await _call_direct()
-            hb_dir = int(res_direct.payload["heartbeats"]) if (isinstance(res_direct.payload, dict) and isinstance(res_direct.payload.get("heartbeats"), int)) else None
-            _fill_meta(res_direct.exec_s, res_direct.positions_shifted, hb_dir, res_direct.diagnostics)
-            if raw_ok and res_direct.is_cacheable:
-                clean_d, raw_d, he_d, sc_d, _, ex_d, ps_d, hb_d, dg_d = self._prepare_and_store(key, res_direct, False)
-                if raw_d is not None:
-                    return CachedRawResult(raw_d, he_d, sc_d, ex_d, ps_d, hb_d, dg_d), "BYPASS"
-                return apply_line_offset(clean_d, header_line_count), "BYPASS"
-            return apply_line_offset(res_direct.payload, header_line_count), "BYPASS"
+            res_d = await _call_direct()
+            return _finish(*self._prepare_and_store(key, res_d, False), "BYPASS") if (raw_ok and res_d.is_cacheable) else _finish(res_d.payload, None, False, 0, False, res_d.exec_s, res_d.positions_shifted, _extract_heartbeats(res_d.payload), res_d.diagnostics, "BYPASS")
 
         if self.cache_enabled and (cached := self._lru.get(key)) is not None:
             raw_b, has_err, sorry_cnt, cached_exec_s, cached_shifted, cached_hb = cached
@@ -289,48 +235,32 @@ class VerificationCacheSingleflight:
                 raise LeanExecTimeoutError(f"Lean REPL command timed out in {timeout} seconds")
             self._lru.move_to_end(key)
             self.stats.hits += 1
-            _fill_meta(cached_exec_s, cached_shifted, cached_hb, None)
-            if raw_ok:
-                return CachedRawResult(raw_b, has_err, sorry_cnt, cached_exec_s, cached_shifted, cached_hb, None), "HIT"
-            return apply_line_offset(loads_bytes(raw_b), header_line_count), "HIT"
+            return _finish(None, raw_b, has_err, sorry_cnt, True, cached_exec_s, cached_shifted, cached_hb, None, "HIT")
 
         if not self.singleflight_enabled:
             self.stats.misses += 1
             miss_gen = self.generation
-            res_miss = await _call_direct()
-            clean, raw, has_err, sorry_cnt, cacheable, exec_s, pos_shifted, hb, diag = self._prepare_and_store(key, res_miss, self.generation == miss_gen)
-            _fill_meta(exec_s, pos_shifted, hb, diag)
-            if raw_ok and cacheable and raw is not None:
-                return CachedRawResult(raw, has_err, sorry_cnt, exec_s, pos_shifted, hb, diag), "MISS"
-            return apply_line_offset(clean, header_line_count), "MISS"
+            return _finish(*self._prepare_and_store(key, await _call_direct(), self.generation == miss_gen), "MISS")
 
         flight = self._inflight.get(key)
         live = flight is not None and not flight.cancelled and flight.task is not None and not flight.task.done()
         if live and flight is not None and flight.generation == self.generation and flight.active_waiters < self.max_waiters_per_key:
-            flight.active_waiters, flight.total_waiters = flight.active_waiters + 1, flight.total_waiters + 1
+            flight.active_waiters, flight.total_waiters, status = flight.active_waiters + 1, flight.total_waiters + 1, "COALESCE"
             self.stats.singleflight_coalesced += 1
-            status = "COALESCE"
         elif (flight is None and len(self._inflight) >= self.max_inflight_keys) or (live and flight is not None and flight.active_waiters >= self.max_waiters_per_key):
             self.stats.ineligible += 1
-            res_ov = await _call_direct()
-            return apply_line_offset(res_ov.payload, header_line_count), "BYPASS"
+            return apply_line_offset((await _call_direct()).payload, header_line_count), "BYPASS"
         else:
             self.stats.misses += 1
-            status, f_gen = "MISS", self.generation
-            holder = InflightFlight(key=key, generation=f_gen)
+            status, f_gen, holder = "MISS", self.generation, InflightFlight(key=key, generation=self.generation)
             if not pass_flight:
                 holder.mark_executing()
 
             async def _runner() -> _PrepTuple:
                 try:
-                    if pass_flight:
-                        res = await compute_fn(holder)
-                    else:
-                        res = await asyncio.wait_for(compute_fn(), timeout=self.server_max_timeout)
-                    can_store = (not holder.cancelled) and self.generation == f_gen and (self._inflight.get(key) is holder)
-                    prep = self._prepare_and_store(key, res, can_store)
-                    holder.meta = FlightMeta(exec_s=prep[5], positions_shifted=prep[6], diagnostics=prep[8], heartbeats=prep[7])
-                    holder.state = FlightState.COMPLETED
+                    res = await (compute_fn(holder) if pass_flight else asyncio.wait_for(compute_fn(), timeout=self.server_max_timeout))
+                    prep = self._prepare_and_store(key, res, (not holder.cancelled) and self.generation == f_gen and (self._inflight.get(key) is holder))
+                    holder.meta, holder.state = FlightMeta(exec_s=prep[5], positions_shifted=prep[6], diagnostics=prep[8], heartbeats=prep[7]), FlightState.COMPLETED
                     return prep
                 except BaseException:
                     holder.state = FlightState.ABORTED
@@ -351,44 +281,36 @@ class VerificationCacheSingleflight:
             if pass_flight and not flight.exec_started.is_set() and not flight.task.done():
                 q_lim = queue_timeout
                 if wall_deadline is not None:
-                    rem_wall = wall_deadline - time.monotonic()
-                    if rem_wall <= 0:
+                    if (rem_wall := wall_deadline - time.monotonic()) <= 0:
                         raise QueueTimeoutError("Request deadline expired while waiting in queue")
                     q_lim = rem_wall if q_lim is None else min(q_lim, rem_wall)
                 wait_exec = asyncio.create_task(flight.exec_started.wait())
-                wait_task = asyncio.shield(flight.task)
                 try:
-                    done, _ = await asyncio.wait({wait_exec, wait_task}, timeout=q_lim, return_when=asyncio.FIRST_COMPLETED)
+                    done, _ = await asyncio.wait({wait_exec, asyncio.shield(flight.task)}, timeout=q_lim, return_when=asyncio.FIRST_COMPLETED)
                 finally:
                     if not wait_exec.done():
                         wait_exec.cancel()
                 if not done:
                     raise QueueTimeoutError(f"Timed out after {round(q_lim or 0.0, 3)}s waiting in queue for Lean worker")
-
             if flight.task.done():
                 prep_res = flight.task.result()
             else:
-                if pass_flight and flight.exec_started_at > 0.0:
-                    exec_elapsed = max(0.0, time.monotonic() - flight.exec_started_at)
-                    base_exec_budget = timeout if timeout is not None else self.server_max_timeout
-                    rem_exec = base_exec_budget - exec_elapsed
-                else:
-                    rem_exec = eff_to
+                rem_exec = ((timeout if timeout is not None else self.server_max_timeout) - max(0.0, time.monotonic() - flight.exec_started_at)) if (pass_flight and flight.exec_started_at > 0.0) else eff_to
                 if wall_deadline is not None:
                     rem_exec = min(rem_exec, wall_deadline - time.monotonic())
+                to_label = timeout if timeout is not None else eff_to
                 if rem_exec <= 0.0:
                     flight.timed_out_waiters += 1
-                    raise LeanExecTimeoutError(f"Lean REPL command timed out in {timeout if timeout is not None else eff_to} seconds")
+                    raise LeanExecTimeoutError(f"Lean REPL command timed out in {to_label} seconds")
                 try:
                     prep_res = await asyncio.wait_for(asyncio.shield(flight.task), timeout=rem_exec)
                 except asyncio.TimeoutError:
                     flight.timed_out_waiters += 1
-                    raise LeanExecTimeoutError(f"Lean REPL command timed out in {timeout if timeout is not None else eff_to} seconds") from None
+                    raise LeanExecTimeoutError(f"Lean REPL command timed out in {to_label} seconds") from None
         finally:
             flight.active_waiters -= 1
             if flight.active_waiters <= 0 and not flight.task.done():
-                flight.cancelled = True
-                flight.state = FlightState.CANCELLING
+                flight.cancelled, flight.state = True, FlightState.CANCELLING
                 if self._inflight.get(key) is flight:
                     del self._inflight[key]
                 self._cancelling_tasks.add(flight.task)
@@ -399,7 +321,4 @@ class VerificationCacheSingleflight:
         if cacheable and timeout is not None and exec_s > timeout:
             self.stats.timeout_budget_rejected += 1
             raise LeanExecTimeoutError(f"Lean REPL command timed out in {timeout} seconds")
-        _fill_meta(exec_s, pos_shifted, hb, diag if status == "MISS" else None)
-        if raw_ok and cacheable and raw is not None:
-            return CachedRawResult(raw, has_err, sorry_cnt, exec_s, pos_shifted, hb, diag if status == "MISS" else None), status
-        return apply_line_offset(clean if (flight.total_waiters <= 1 and status == "MISS") else loads_bytes(raw or dumps_bytes(clean)), header_line_count), status
+        return _finish(clean, raw, has_err, sorry_cnt, cacheable, exec_s, pos_shifted, hb, diag if status == "MISS" else None, status, clone=not (flight.total_waiters <= 1 and status == "MISS"))

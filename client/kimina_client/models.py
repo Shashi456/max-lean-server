@@ -35,40 +35,32 @@ def _classify_raw_response(raw: Any, *, extended: bool = False) -> Any:
         err: dict[str, Any] = {"message": msg if isinstance(msg, str) else ("" if msg is None else str(msg))}
         if isinstance(msgs := raw.get("messages"), list):
             err["messages"] = msgs
-        if extended and "time" in raw:
-            err["time"] = raw["time"]
-        return err
-    if "env" in raw and raw["env"] is not None and not _is_valid_env(raw["env"]):
+    elif "env" in raw and raw["env"] is not None and not _is_valid_env(raw["env"]):
         err = {"message": f"Invalid REPL env: {raw['env']!r}"}
-        if extended and "time" in raw:
-            err["time"] = raw["time"]
-        return err
-    return raw
+    else:
+        return raw
+    if extended and "time" in raw:
+        err["time"] = raw["time"]
+    return err
 
 
 class OutcomeKind(str, Enum):
-    valid = "valid"
-    sorry = "sorry"
-    lean_error = "lean_error"
-    lean_timeout = "lean_timeout"
-    heartbeat_limit = "heartbeat_limit"
-    queue_timeout = "queue_timeout"
-    overloaded = "overloaded"
-    worker_crash = "worker_crash"
-    protocol_error = "protocol_error"
-    cancelled = "cancelled"
-    shutting_down = "shutting_down"
+    valid, sorry, lean_error, lean_timeout, heartbeat_limit = "valid", "sorry", "lean_error", "lean_timeout", "heartbeat_limit"
+    queue_timeout, overloaded, worker_crash, protocol_error, cancelled, shutting_down = "queue_timeout", "overloaded", "worker_crash", "protocol_error", "cancelled", "shutting_down"
 
 
 class SnippetStatus(str, Enum):
-    valid = "valid"
-    sorry = "sorry"
-    lean_error = "lean_error"
-    repl_error = "repl_error"
-    timeout_error = "timeout_error"
-    queue_timeout = "queue_timeout"
-    cancelled = "cancelled"
-    server_error = "server_error"
+    valid, sorry, lean_error, repl_error, timeout_error, queue_timeout, cancelled, server_error = (
+        "valid", "sorry", "lean_error", "repl_error", "timeout_error", "queue_timeout", "cancelled", "server_error",
+    )
+
+
+_OUTCOME_TO_STATUS: dict[str, SnippetStatus] = {
+    "lean_error": SnippetStatus.lean_error, "heartbeat_limit": SnippetStatus.lean_error,
+    "lean_timeout": SnippetStatus.timeout_error, "queue_timeout": SnippetStatus.queue_timeout,
+    "cancelled": SnippetStatus.cancelled, "protocol_error": SnippetStatus.repl_error,
+    "overloaded": SnippetStatus.server_error, "worker_crash": SnippetStatus.server_error, "shutting_down": SnippetStatus.server_error,
+}
 
 
 class SnippetAnalysis(BaseModel):
@@ -82,11 +74,7 @@ class SnippetAnalysis(BaseModel):
 
 
 class Infotree(str, Enum):
-    full = "full"
-    tactics = "tactics"
-    original = "original"
-    substantive = "substantive"
-    failure_goals = "failure_goals"
+    full, tactics, original, substantive, failure_goals = "full", "tactics", "original", "substantive", "failure_goals"
 
 
 class Code(BaseModel):
@@ -230,23 +218,15 @@ def has_sorry(response: CommandResponse | Error) -> bool:
 
 
 def is_valid(response: CommandResponse | Error) -> bool:
-    if not isinstance(response, dict) or "message" in response:
-        return False
-    if response.get("dirty") is True or response.get("cancelled") is True:
-        return False
-    if not _is_valid_env(response.get("env")):
-        return False
-    return not is_error(response) and not has_sorry(response)
-
-
-def is_sorry(response: CommandResponse | Error) -> bool:
-    if not isinstance(response, dict) or "message" in response:
-        return False
-    if response.get("dirty") is True or response.get("cancelled") is True:
-        return False
-    if not _is_valid_env(response.get("env")):
-        return False
-    return not is_error(response) and has_sorry(response)
+    return (
+        isinstance(response, dict)
+        and "message" not in response
+        and response.get("dirty") is not True
+        and response.get("cancelled") is not True
+        and _is_valid_env(response.get("env"))
+        and not is_error(response)
+        and not has_sorry(response)
+    )
 
 
 U = TypeVar("U", bound="ReplResponse")
@@ -282,67 +262,48 @@ class ReplResponse(BaseModel):
     def require_error_or_response(cls: Type[U], values: Any) -> Any:
         if not isinstance(values, dict):
             return values
-        if not values.get("error") and values.get("response") is None and values.get("cancelled") is not True:
+        has_err, has_resp = bool(values.get("error")), values.get("response") is not None
+        if not has_err and not has_resp and values.get("cancelled") is not True:
             raise ValueError("Either `error` or `response` must be set")
-        if values.get("error") is not None and values.get("response") is not None:
+        if values.get("error") is not None and has_resp:
             raise ValueError("Only one of `error` or `response` can be set")
-        if isinstance(values.get("response"), dict):
-            return {**values, "response": _classify_raw_response(values["response"], extended=False)}
-        return values
+        return {**values, "response": _classify_raw_response(values["response"])} if isinstance(values.get("response"), dict) else values
+
+    def _make_analysis(self, status: SnippetStatus, kind: str, default_ret: bool, prov: dict[str, Any], *, override_retryable: bool = True) -> SnippetAnalysis:
+        ret = (default_ret if self.retryable is None else bool(self.retryable)) if override_retryable else default_ret
+        return SnippetAnalysis(status=status, time=self.time, outcome_kind=kind, retryable=ret, **prov)
 
     def _analyze_response_payload(self, prov: dict[str, Any]) -> SnippetAnalysis:
         if self.response is None:
             raise ValueError(f"`ReplResponse` for ID {self.id!r} has no response or error")
         if "message" in self.response or self.response.get("dirty") is True or self.response.get("cancelled") is True:
-            return SnippetAnalysis(status=SnippetStatus.repl_error, time=self.time, outcome_kind=self.outcome_kind or "protocol_error", retryable=True if self.retryable is None else bool(self.retryable), **prov)
+            return self._make_analysis(SnippetStatus.repl_error, self.outcome_kind or "protocol_error", True, prov)
         if is_error(self.response):
-            return SnippetAnalysis(status=SnippetStatus.lean_error, time=self.time, outcome_kind=self.outcome_kind or "lean_error", retryable=False if self.retryable is None else bool(self.retryable), **prov)
+            return self._make_analysis(SnippetStatus.lean_error, self.outcome_kind or "lean_error", False, prov)
         if not _is_valid_env(self.response.get("env")):
-            return SnippetAnalysis(status=SnippetStatus.repl_error, time=self.time, outcome_kind=self.outcome_kind or "protocol_error", retryable=True if self.retryable is None else bool(self.retryable), **prov)
-        if is_valid(self.response):
-            return SnippetAnalysis(status=SnippetStatus.valid, time=self.time, outcome_kind=self.outcome_kind or "valid", retryable=False if self.retryable is None else bool(self.retryable), **prov)
-        return SnippetAnalysis(status=SnippetStatus.sorry, time=self.time, outcome_kind=self.outcome_kind or "sorry", retryable=False if self.retryable is None else bool(self.retryable), **prov)
+            return self._make_analysis(SnippetStatus.repl_error, self.outcome_kind or "protocol_error", True, prov)
+        return self._make_analysis(SnippetStatus.valid, self.outcome_kind or "valid", False, prov) if is_valid(self.response) else self._make_analysis(SnippetStatus.sorry, self.outcome_kind or "sorry", False, prov)
 
     def analyze(self) -> SnippetAnalysis:
-        prov: dict[str, Any] = {
-            "header_promoted": bool(self.header_promoted),
-            "positions_shifted": bool(self.positions_shifted),
-            "cancelled": bool(self.cancelled),
-        }
+        prov = {"header_promoted": bool(self.header_promoted), "positions_shifted": bool(self.positions_shifted), "cancelled": bool(self.cancelled)}
         kind = self.outcome_kind.strip().lower() if isinstance(self.outcome_kind, str) and self.outcome_kind.strip() else None
-        if kind is not None:
-            ret = (kind in _RETRYABLE_OUTCOME_KINDS) if self.retryable is None else bool(self.retryable)
-            if kind == OutcomeKind.valid.value:
-                if self.response is not None:
-                    return self._analyze_response_payload(prov)
-                return SnippetAnalysis(status=SnippetStatus.repl_error, time=self.time, outcome_kind="protocol_error", retryable=True, **prov)
-            if kind == OutcomeKind.sorry.value:
-                if self.response is not None:
-                    return self._analyze_response_payload(prov)
-                return SnippetAnalysis(status=SnippetStatus.sorry, time=self.time, outcome_kind=kind, retryable=ret, **prov)
-            if kind in (OutcomeKind.lean_error.value, OutcomeKind.heartbeat_limit.value):
-                return SnippetAnalysis(status=SnippetStatus.lean_error, time=self.time, outcome_kind=kind, retryable=ret, **prov)
-            if kind == OutcomeKind.lean_timeout.value:
-                return SnippetAnalysis(status=SnippetStatus.timeout_error, time=self.time, outcome_kind=kind, retryable=ret, **prov)
-            if kind == OutcomeKind.queue_timeout.value:
-                return SnippetAnalysis(status=SnippetStatus.queue_timeout, time=self.time, outcome_kind=kind, retryable=ret, **prov)
-            if kind == OutcomeKind.cancelled.value:
+        if kind in ("valid", "sorry"):
+            if self.response is not None:
+                return self._analyze_response_payload(prov)
+            return self._make_analysis(SnippetStatus.repl_error, "protocol_error", True, prov, override_retryable=False) if kind == "valid" else self._make_analysis(SnippetStatus.sorry, kind, False, prov)
+        if kind is not None and (mapped := _OUTCOME_TO_STATUS.get(kind)) is not None:
+            if kind == "cancelled":
                 prov["cancelled"] = True
-                return SnippetAnalysis(status=SnippetStatus.cancelled, time=self.time, outcome_kind=kind, retryable=ret, **prov)
-            if kind == OutcomeKind.protocol_error.value:
-                return SnippetAnalysis(status=SnippetStatus.repl_error, time=self.time, outcome_kind=kind, retryable=ret, **prov)
-            if kind in (OutcomeKind.overloaded.value, OutcomeKind.worker_crash.value, OutcomeKind.shutting_down.value):
-                return SnippetAnalysis(status=SnippetStatus.server_error, time=self.time, outcome_kind=kind, retryable=ret, **prov)
-
+            return self._make_analysis(mapped, kind, kind in _RETRYABLE_OUTCOME_KINDS, prov)
         if self.cancelled is True:
-            return SnippetAnalysis(status=SnippetStatus.cancelled, time=self.time, outcome_kind="cancelled", retryable=False, **prov)
+            return self._make_analysis(SnippetStatus.cancelled, "cancelled", False, prov, override_retryable=False)
         if self.error is not None:
             low = self.error.lower()
             if any(tok in low for tok in ("waiting for", "queue", "prefix cohort", "deadline expired")):
-                return SnippetAnalysis(status=SnippetStatus.queue_timeout, time=self.time, outcome_kind="queue_timeout", retryable=True, **prov)
+                return self._make_analysis(SnippetStatus.queue_timeout, "queue_timeout", True, prov, override_retryable=False)
             if "timed out" in low or "timeout" in low:
-                return SnippetAnalysis(status=SnippetStatus.timeout_error, time=self.time, outcome_kind="lean_timeout", retryable=False, **prov)
-            return SnippetAnalysis(status=SnippetStatus.server_error, time=self.time, outcome_kind="worker_crash", retryable=True, **prov)
+                return self._make_analysis(SnippetStatus.timeout_error, "lean_timeout", False, prov, override_retryable=False)
+            return self._make_analysis(SnippetStatus.server_error, "worker_crash", True, prov, override_retryable=False)
         return self._analyze_response_payload(prov)
 
 
@@ -412,11 +373,11 @@ class VerifyResponse(BaseModel):
     @classmethod
     def classify_responses(cls, values: Any) -> Any:
         if isinstance(values, dict) and isinstance(raw_results := values.get("results"), list):
-            norm = []
-            for item in raw_results:
-                if isinstance(item, dict) and isinstance(item.get("response"), dict):
-                    norm.append({**item, "response": _classify_raw_response(item["response"], extended=True)})
-                else:
-                    norm.append(item)
-            return {**values, "results": norm}
+            return {
+                **values,
+                "results": [
+                    ({**it, "response": _classify_raw_response(it["response"], extended=True)} if isinstance(it, dict) and isinstance(it.get("response"), dict) else it)
+                    for it in raw_results
+                ],
+            }
         return values

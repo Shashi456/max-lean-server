@@ -26,6 +26,8 @@ HAS_ORJSON: bool = _orjson is not None
 HAS_ORJSON_FRAGMENT: bool = _orjson is not None and hasattr(_orjson, "Fragment")
 _auth_header = APIKeyHeader(name="Authorization", auto_error=False)
 _DOTENV_CACHE: tuple[str, int, int, dict[str, str]] | None = None
+_STRICT_REPL_KEYS = frozenset({"rid", "env", "cancelled", "dirty", "message", "declarations", "tainted"})
+_STRICT_KEY_NEEDLES = tuple(f'"{k}"'.encode("ascii") for k in _STRICT_REPL_KEYS)
 
 
 def parse_dotenv_text(text: str) -> dict[str, str]:
@@ -39,8 +41,7 @@ def parse_dotenv_text(text: str) -> dict[str, str]:
         if "=" not in line:
             continue
         key, raw_val = line.split("=", 1)
-        key = key.strip()
-        if not key:
+        if not (key := key.strip()):
             continue
         val = raw_val.strip()
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
@@ -61,11 +62,10 @@ def load_dotenv_cached(env_file: str | Path = ".env") -> dict[str, str]:
     global _DOTENV_CACHE
     p = Path(env_file)
     try:
-        st = p.stat()
-        rp = str(p.resolve())
+        st, rp = p.stat(), str(p.resolve())
     except OSError:
         return {}
-    if _DOTENV_CACHE is not None and _DOTENV_CACHE[0] == rp and _DOTENV_CACHE[1] == st.st_mtime_ns and _DOTENV_CACHE[2] == st.st_size:
+    if _DOTENV_CACHE is not None and _DOTENV_CACHE[:3] == (rp, st.st_mtime_ns, st.st_size):
         return _DOTENV_CACHE[3]
     try:
         parsed = parse_dotenv_text(p.read_text(encoding="utf-8", errors="replace"))
@@ -78,41 +78,20 @@ def load_dotenv_cached(env_file: str | Path = ".env") -> dict[str, str]:
 def get_env(key: str, default: str | None = None) -> str | None:
     if (val := os.environ.get(key)) is not None:
         return val
-    if (val := load_dotenv_cached().get(key)) is not None:
-        return val
-    return default
+    return load_dotenv_cached().get(key, default)
 
 
 def is_valid_env_id(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
 
-class LeanError(Exception):
-    pass
-
-
-class ReplError(Exception):
-    pass
-
-
-class NoAvailableReplError(Exception):
-    pass
-
-
-class QueueTimeoutError(NoAvailableReplError):
-    pass
-
-
-class ServerDrainingError(NoAvailableReplError):
-    pass
-
-
-class LeanExecTimeoutError(TimeoutError):
-    pass
-
-
-class StaleWorkerFrameError(ReplError):
-    pass
+class LeanError(Exception): pass
+class ReplError(Exception): pass
+class NoAvailableReplError(Exception): pass
+class QueueTimeoutError(NoAvailableReplError): pass
+class ServerDrainingError(NoAvailableReplError): pass
+class LeanExecTimeoutError(TimeoutError): pass
+class StaleWorkerFrameError(ReplError): pass
 
 
 class Environment(str, Enum):
@@ -138,13 +117,11 @@ class Settings(BaseSettings):
     @field_validator("max_repl_mem", mode="before")
     @classmethod
     def _parse_max_mem(cls, v: int | str) -> int:
-        if isinstance(v, bool):
-            raise ValueError("max_repl_mem must be an int or '<number>[M|G]'")
-        if isinstance(v, int):
+        if type(v) is int:
             return v * 1024
-        if not (m := re.fullmatch(r"(\d+)([MmGg])", str(v))):
+        if isinstance(v, bool) or not (m := re.fullmatch(r"(\d+)([MmGg])", str(v))):
             raise ValueError("max_repl_mem must be an int or '<number>[M|G]'")
-        return int(m.group(1)) if m.group(2).lower() == "m" else int(m.group(1)) * 1024
+        return int(m.group(1)) * (1 if m.group(2).lower() == "m" else 1024)
 
     @field_validator("max_repls", mode="before")
     @classmethod
@@ -167,19 +144,18 @@ async def require_key(request: Request, auth: str | None = Depends(_auth_header)
 def dumps_bytes(obj: Any) -> bytes:
     return _orjson.dumps(obj) if _orjson is not None else json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
+
 def dumps_newline_frame(obj: Any, double_newline: bool = True) -> bytes:
     return dumps_bytes(obj) + (b"\n\n" if double_newline else b"\n")
+
 
 def loads_bytes(data: bytes | bytearray | memoryview | str) -> Any:
     raw = data.tobytes() if isinstance(data, memoryview) else data
     return _orjson.loads(raw) if _orjson is not None else json.loads(raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw)
 
+
 def wrap_raw_json_fragment(raw_bytes: bytes) -> Any:
     return _orjson.Fragment(raw_bytes) if (HAS_ORJSON_FRAGMENT and _orjson is not None) else loads_bytes(raw_bytes)
-
-
-_STRICT_REPL_KEYS = frozenset({"rid", "env", "cancelled", "dirty", "message", "declarations", "tainted"})
-_STRICT_KEY_NEEDLES = (b'"rid"', b'"env"', b'"cancelled"', b'"dirty"', b'"message"', b'"declarations"', b'"tainted"')
 
 
 def _strict_repl_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -192,20 +168,14 @@ def _strict_repl_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def loads_bytes_strict_repl(data: bytes | bytearray | memoryview | str) -> Any:
-    if isinstance(data, memoryview):
-        raw_bytes = data.tobytes()
-    elif isinstance(data, str):
-        raw_bytes = data.encode("utf-8")
-    else:
-        raw_bytes = bytes(data)
+    raw_bytes = data.tobytes() if isinstance(data, memoryview) else (data.encode("utf-8") if isinstance(data, str) else bytes(data))
     if b"\\u" in raw_bytes or any(raw_bytes.count(tok) > 1 for tok in _STRICT_KEY_NEEDLES):
         return json.loads(raw_bytes.decode("utf-8"), object_pairs_hook=_strict_repl_pairs_hook)
     return loads_bytes(raw_bytes)
 
 
 def splice_json_object_field(raw_bytes: bytes, key: str, value: Any) -> Any:
-    trimmed = raw_bytes.strip()
-    key_prefix = dumps_bytes(key) + b":"
+    trimmed, key_prefix = raw_bytes.strip(), dumps_bytes(key) + b":"
     if len(trimmed) >= 2 and trimmed[0] == 0x7B and trimmed[-1] == 0x7D and key_prefix not in trimmed:
         inner, field_b = trimmed[1:-1].strip(), key_prefix + dumps_bytes(value)
         return wrap_raw_json_fragment((b"{" + inner + b"," + field_b + b"}") if inner else (b"{" + field_b + b"}"))

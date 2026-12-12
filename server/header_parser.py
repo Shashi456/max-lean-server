@@ -16,13 +16,9 @@ except ImportError:
 
 _OPTION_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*\Z")
 _SAFE_STR_OPTION_RE = re.compile(r"^[A-Za-z0-9_./:-]{1,128}\Z")
-_INTROSPECT_TOKENS = (
-    "#min_imports", "#redundant_imports", "#find_home", "minImports",
-    "header.imports", "moduleNames", "getEnv", "importModules",
-)
+_INTROSPECT_TOKENS = ("#min_imports", "#redundant_imports", "#find_home", "minImports", "header.imports", "moduleNames", "getEnv", "importModules")
 _COMMAND_EFFECT_RE = re.compile(
-    r"(?:#eval\b"
-    r"|\brun_(?:cmd|elab|meta|tac)\b|\bby_elab\b|\belab(?:_rules)?\b"
+    r"(?:#eval\b|\brun_(?:cmd|elab|meta|tac)\b|\bby_elab\b|\belab(?:_rules)?\b"
     r"|\bd?simproc_decl\b|\bdeclare_aesop_rule_sets\b|\bregister_(?:simp_attr|label_attr|option)\b"
     r"|\b(?:builtin_)?initialize\b|\bunsafe\b|\bextern\b|\bimplemented_by\b"
     r"|\bIO\.(?:FS|Process|monoMsNow|monoNanosNow|rand|getEnv|getRandomBytes|asTask|sleep|println)\b"
@@ -99,9 +95,7 @@ class ParsedSnippet:
         if not mathlib_closure:
             return False
         stripped = strip_lean_comments_and_strings(self.body)
-        if any(t in stripped for t in _INTROSPECT_TOKENS) or _COMMAND_EFFECT_RE.search(stripped) is not None:
-            return False
-        return all(c.module in mathlib_closure for c in self.import_clauses[1:])
+        return not any(t in stripped for t in _INTROSPECT_TOKENS) and _COMMAND_EFFECT_RE.search(stripped) is None and all(c.module in mathlib_closure for c in self.import_clauses[1:])
 
     def can_promote_to_mathlib(self, mathlib_closure: Collection[str] | None = None) -> bool:
         return self._has_plain_imports() and (self.is_canonical_mathlib or bool(mathlib_closure and all(c.module in mathlib_closure for c in self.import_clauses)))
@@ -209,7 +203,6 @@ def parse_lean_snippet(code: str) -> ParsedSnippet:
     if has_mod or has_pre or len({c.module for c in clauses}) != len(clauses) or any(not c.is_plain_import for c in clauses):
         canon = [*(["module"] if has_mod else []), *(["prelude"] if has_pre else []), *(c.format_canonical() for c in clauses)]
         return ParsedSnippet(RoutingMode.WHOLE_FILE_FRESH, raw_hdr, "\n".join(canon), tuple(clauses), code, code, 0, 0)
-
     h_lines = raw_hdr.count("\n")
     col_off = (after_trivia - (code.rfind("\n", 0, after_trivia) + 1)) if after_trivia < n else 0
     body = (" " * col_off) + code[after_trivia:]
@@ -255,15 +248,10 @@ def strip_lean_comments_and_strings(text: str) -> str:
                     prev_ch = "\n"
                 i += 1
         elif ch == "«":
-            out.append("«")
-            i += 1
-            while i < n:
-                gch = text[i]
-                out.append(gch)
-                i += 1
-                if gch == "»":
-                    break
-            prev_ch = "»"
+            end = text.find("»", i + 1)
+            nxt = n if end == -1 else end + 1
+            out.append(text[i:nxt])
+            i, prev_ch = nxt, "»"
         elif two == "/-":
             depth, i, prev_ch = 1, i + 2, "-"
         elif two == "--":
@@ -357,10 +345,9 @@ def resolve_mathlib_closure_from_disk(project_dir: str | Path, *, lean_path: str
         visited.add(cur_mod)
         try:
             with src_file.open("rb") as f:
-                head_txt = f.read(524288).decode("utf-8", errors="replace")
+                parsed_mod = parse_lean_snippet(f.read(524288).decode("utf-8", errors="replace"))
         except OSError:
             continue
-        parsed_mod = parse_lean_snippet(head_txt)
         is_mod_file = parsed_mod.canonical_header == "module" or parsed_mod.canonical_header.startswith("module\n")
         for clause in parsed_mod.import_clauses:
             if not (clause.is_meta or (is_mod_file and not clause.is_public)) and clause.module not in closure and has_olean(clause.module):
@@ -382,7 +369,7 @@ def validate_and_format_lean_options(options: Mapping[str, Any] | None) -> tuple
     if not options:
         return "", ()
     cmds, items = [], []
-    for key in sorted(options.keys()):
+    for key in sorted(options):
         if not isinstance(key, str) or not _OPTION_NAME_RE.match(key):
             raise ValueError(f"Invalid Lean option name: {key!r}")
         if key in _BLOCKED_EXACT_OPTIONS or key.startswith(_BLOCKED_OPTION_PREFIXES):
@@ -416,15 +403,12 @@ def inject_options_into_whole_file(code: str, parsed: ParsedSnippet, options: Ma
         return f"{_guard_opt_cmd(cmd_str, code)}\n{code}", True
     if hdr := parsed.raw_header:
         rest, last_nl = code[len(hdr) :], hdr.rfind("\n")
-        if last_nl != -1:
-            hdr_head, tail = hdr[: last_nl + 1], hdr[last_nl + 1 :]
-            if not tail.strip():
-                rest = tail + rest
-                return f"{hdr_head}{_guard_opt_cmd(cmd_str, rest)}\n{rest}", True
+        if last_nl != -1 and not (tail := hdr[last_nl + 1 :]).strip():
+            rest = tail + rest
+            return f"{hdr[: last_nl + 1]}{_guard_opt_cmd(cmd_str, rest)}\n{rest}", True
         col_off = len(hdr) - (last_nl + 1)
         indented_rest = ((" " * col_off) + rest) if (rest and col_off > 0) else rest
         return f"{hdr}\n{_guard_opt_cmd(cmd_str, indented_rest)}\n{indented_rest}", True
-
     parts, stripped_parts = code.split("\n"), strip_lean_comments_and_strings(code).split("\n")
     lines = [p + "\n" for p in parts[:-1]] + ([parts[-1]] if parts[-1] else []) if code else []
     insert_after = 0
@@ -450,18 +434,13 @@ def _flatten_toml_options(obj: Mapping[str, Any], prefix: str = "") -> dict[str,
 
 
 def _strip_hash_comments(text: str) -> str:
-    cleaned_lines = []
+    cleaned = []
     for line in text.splitlines():
         out_ch, quote, esc = [], "", False
         for ch in line:
             if quote:
                 out_ch.append(ch)
-                if esc:
-                    esc = False
-                elif ch == "\\" and quote == '"':
-                    esc = True
-                elif ch == quote:
-                    quote = ""
+                esc, quote = (False, quote) if esc else ((True, quote) if ch == "\\" and quote == '"' else (False, "" if ch == quote else quote))
             elif ch in ('"', "'"):
                 quote = ch
                 out_ch.append(ch)
@@ -469,20 +448,22 @@ def _strip_hash_comments(text: str) -> str:
                 break
             else:
                 out_ch.append(ch)
-        cleaned_lines.append("".join(out_ch))
-    return "\n".join(cleaned_lines)
+        cleaned.append("".join(out_ch))
+    return "\n".join(cleaned)
 
 
 def parse_lakefile_lean_options(project_dir: str | Path) -> dict[str, Any]:
     proj, out = Path(project_dir), {}
     known_bools = ("autoImplicit", "relaxedAutoImplicit", "pp.unicode.fun")
+
+    def _scan_bools(cleaned: str, pat_for: Any) -> None:
+        for opt in known_bools:
+            if m := re.search(pat_for(re.escape(opt)), cleaned):
+                out[opt] = m.group(1) == "true"
+
     if (lean_p := proj / "lakefile.lean").is_file():
         try:
-            cleaned = strip_lean_comments_and_strings(lean_p.read_text(encoding="utf-8", errors="replace"))
-            for opt_name in known_bools:
-                pat = rf"(?:`{re.escape(opt_name)}\s*,\s*\(?\s*(?:(?:Lean\.)?(?:DataValue)?\.ofBool\s+)?|{re.escape(opt_name)}\s*=\s*)(true|false)\b"
-                if m := re.search(pat, cleaned):
-                    out[opt_name] = m.group(1) == "true"
+            _scan_bools(strip_lean_comments_and_strings(lean_p.read_text(encoding="utf-8", errors="replace")), lambda o: rf"(?:`{o}\s*,\s*\(?\s*(?:(?:Lean\.)?(?:DataValue)?\.ofBool\s+)?|{o}\s*=\s*)(true|false)\b")
         except OSError:
             pass
     if (toml_p := proj / "lakefile.toml").is_file():
@@ -500,12 +481,9 @@ def parse_lakefile_lean_options(project_dir: str | Path) -> dict[str, Any]:
                     except ValueError:
                         continue
             flat_top = _flatten_toml_options({k: v for k, v in data.items() if k != "leanOptions"})
-            for opt_name in known_bools:
-                if opt_name in flat_top and opt_name not in out and type(flat_top[opt_name]) is bool:
-                    out[opt_name] = flat_top[opt_name]
+            for opt in known_bools:
+                if opt in flat_top and opt not in out and type(flat_top[opt]) is bool:
+                    out[opt] = flat_top[opt]
         elif txt:
-            cleaned_toml = _strip_hash_comments(txt)
-            for opt_name in known_bools:
-                if m := re.search(rf'(?:"{re.escape(opt_name)}"|{re.escape(opt_name)})\s*=\s*(true|false)\b', cleaned_toml):
-                    out[opt_name] = m.group(1) == "true"
+            _scan_bools(_strip_hash_comments(txt), lambda o: rf'(?:"{o}"|{o})\s*=\s*(true|false)\b')
     return out

@@ -74,14 +74,11 @@ SUDO=""
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bolt_repl.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-stage_install() {
-  if [ -w "$STAGE_DIR" ]; then install -m "$1" "$2" "${3}.tmp" && mv -f "${3}.tmp" "$3"
-  else $SUDO install -m "$1" "$2" "${3}.tmp" && $SUDO mv -f "${3}.tmp" "$3"; fi
+stage_run() {
+  if [ -w "$STAGE_DIR" ]; then "$@"; else $SUDO "$@"; fi
 }
-
-stage_rm() {
-  if [ -w "$STAGE_DIR" ]; then rm -f "$1"
-  else $SUDO rm -f "$1"; fi
+stage_install() {
+  stage_run install -m "$1" "$2" "${3}.tmp" && stage_run mv -f "${3}.tmp" "$3"
 }
 
 echo "=== [1/3] Preparing staging directory ($STAGE_DIR) ==="
@@ -115,7 +112,6 @@ if toml_p.is_file():
     if tomllib is not None:
         tomllib.loads(txt)
     if not all(flag in txt for flag in REQUIRED):
-        m_sec = re.search(r'(?ms)(^\[\[lean_exe\]\][^\[]*?)(?=^\[|\Z)', txt)
         matches = list(re.finditer(r'(?ms)^\[\[lean_exe\]\][^\[]*?(?=^\[|\Z)', txt))
         target = next((m for m in matches if 'name = "repl"' in m.group(0) or 'root = "REPL.Main"' in m.group(0)), matches[0] if matches else None)
         if target is None:
@@ -268,7 +264,7 @@ b2b_out.write_text(f"{src_digest} {bin_digest}\n", encoding="ascii")
 print(f"BOLT verification passed (src={src_digest} bin={bin_digest})")
 PY
 
-stage_rm "$STAGE_DIR/repl.src_b2b"
+stage_run rm -f "$STAGE_DIR/repl.src_b2b"
 stage_install 0755 "$WORK_DIR/repl.bolt" "$STAGE_DIR/repl"
 stage_install 0644 "$WORK_DIR/repl.src_b2b" "$STAGE_DIR/repl.src_b2b"
 ls -lh "$STAGE_DIR/repl" "$STAGE_DIR/repl.src_b2b" ${SO_STAGE:+"$SO_STAGE"}
